@@ -40,7 +40,7 @@ namespace AppManager.Controls
             box.LostFocus += delegate { box.BackColor = Theme.SearchBg; UpdatePlaceholder(); Invalidate(); };
             Controls.Add(box);
             placeholderLabel.BackColor = Color.Transparent;
-            placeholderLabel.ForeColor = Theme.TextTertiary;
+            placeholderLabel.ForeColor = Theme.TextSecondary;
             placeholderLabel.Font = box.Font;
             // 显式关闭自动尺寸：占位文案须撑满输入框高度，才能在 PlaceholderLabel 中垂直居中。
             placeholderLabel.AutoSize = false;

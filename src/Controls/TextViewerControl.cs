@@ -604,7 +604,7 @@ namespace AppManager.Controls
             System.Drawing.Drawing2D.SmoothingMode mode = g.SmoothingMode;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Rectangle seg = Rectangle.Union(markdownTabRect, plainTabRect);
-            using (SolidBrush bg = new SolidBrush(Theme.SegmentBg)) Draw.FillRoundedRect(g, bg, seg, Dpi(7));
+            using (SolidBrush bg = new SolidBrush(Theme.SegmentBg)) Draw.FillRoundedRect(g, bg, seg, Dpi(Theme.RadiusCard));
             Rectangle active = showMarkdown ? markdownTabRect : plainTabRect;
             active.Inflate(-Dpi(2), -Dpi(2));
             using (SolidBrush b = new SolidBrush(Color.White)) Draw.FillRoundedRect(g, b, active, Dpi(Theme.RadiusControl));
@@ -619,8 +619,10 @@ namespace AppManager.Controls
 
         private void DrawPill(Graphics g)
         {
+            Rectangle pill = new Rectangle(prevRect.X, prevRect.Y, prevRect.Width + nextRect.Width, PillH);
+            Draw.DrawShadow(g, pill, PillH / 2, 0.8f);
             using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
-                Draw.FillRoundedRect(g, b, new Rectangle(prevRect.X, prevRect.Y, prevRect.Width + nextRect.Width, PillH), PillH / 2);
+                Draw.FillRoundedRect(g, b, pill, PillH / 2);
             DrawButtonBackground(g, prevRect, false);
             DrawButtonBackground(g, nextRect, false);
             DrawChevron(g, prevRect, true);

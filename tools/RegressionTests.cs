@@ -65,6 +65,7 @@ namespace AppManager
                 Run("backup cards: one wheel notch scrolls the list once from the list, a button or the window", BackupWheel);
                 Run("background status: queued update, disposal race, no handle", StatusRace);
                 Run("rounded path and progress bar: one-pixel fill renders without invalid arcs", RoundedPathNarrow);
+                Run("visual surfaces keep contrast and low-elevation shadows remain visible", VisualSurfaceHierarchy);
                 Run("auto scan: existing shortcut rewrite, periodic fallback and disposal", AutoScanChanges);
                 Run("category removal: hidden toggle, single/batch, reload and rejoin", CategoryRemoval);
                 Run("category removal: override, extra membership and added file", CategoryRemovalSources);
@@ -11185,6 +11186,113 @@ namespace AppManager
                 using (Bitmap bitmap = new Bitmap(bar.Width, bar.Height))
                     bar.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bar.Size));
             }
+        }
+
+        private static void VisualSurfaceHierarchy()
+        {
+            // 容器明度固定为导航层 < 空闲输入 < 内容 < 顶栏 < 卡片，避免不同页面各自反转明暗关系；
+            // 两级导航之间再差一档，集合栏（SidebarSubBg）夹在一级导航与内容区之间。
+            Check(Luminance(Theme.SidebarBg) < Luminance(Theme.SidebarSubBg)
+                && Luminance(Theme.SidebarSubBg) < Luminance(Theme.SearchBg)
+                && Luminance(Theme.SearchBg) < Luminance(Theme.Background)
+                && Luminance(Theme.Background) < Luminance(Theme.TopBarBg)
+                && Luminance(Theme.TopBarBg) < Luminance(Theme.Card), "surface brightness hierarchy is inverted");
+            // 导航面上的线与悬停底必须比导航底色「暗」才看得见（内容面的 Separator 比底色亮，不能用在导航面上）
+            Check(Luminance(Theme.NavDivider) < Luminance(Theme.SidebarBg)
+                && Luminance(Theme.NavEdge) < Luminance(Theme.NavDivider)
+                && Luminance(Theme.NavHover) < Luminance(Theme.SidebarBg)
+                && Luminance(Theme.NavHover) < Luminance(Theme.SidebarSubBg)
+                && Luminance(Theme.NavSegmentBg) < Luminance(Theme.SidebarBg), "nav surface lines or hover are not darker than the nav surface");
+            Check(Contrast(Theme.TextSecondary, Theme.SearchBg) >= 4.5, "search placeholder contrast fell below 4.5:1");
+            Check(Contrast(Theme.TextSecondary, Theme.SidebarBg) >= 4.5, "nav secondary text contrast fell below 4.5:1");
+            Check(Contrast(Theme.AccentText, Theme.SidebarBg) >= 4.5, "nav accent text contrast fell below 4.5:1");
+            using (Controls.SearchField search = new Controls.SearchField())
+            {
+                Label placeholder = (Label)typeof(Controls.SearchField).GetField("placeholderLabel", Private).GetValue(search);
+                Check(placeholder.ForeColor.ToArgb() == Theme.TextSecondary.ToArgb(), "search placeholder returned to disabled-text color");
+            }
+
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Size = new Size(200, 400) })
+            using (Bitmap normal = new Bitmap(sidebar.Width, sidebar.Height))
+            using (Bitmap hot = new Bitmap(sidebar.Width, sidebar.Height))
+            {
+                Type type = typeof(Controls.SidebarControl);
+                Rectangle segment = (Rectangle)type.GetProperty("SegRect", Private).GetValue(sidebar, null);
+                sidebar.DrawToBitmap(normal, new Rectangle(Point.Empty, normal.Size));
+                type.GetField("hoverSegment", Private).SetValue(sidebar, 1);
+                sidebar.DrawToBitmap(hot, new Rectangle(Point.Empty, hot.Size));
+                Point sample = new Point(segment.Right - 10, segment.Y + segment.Height / 2);
+                Check(normal.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavSegmentBg.ToArgb()
+                    && hot.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavHover.ToArgb(), "inactive segment did not repaint its hover surface");
+            }
+
+            // 导航右缘：直接邻接内容区时画边界线 + 内侧短投影；紧邻二级导航（集合栏）时只画一条分隔线。
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Size = new Size(200, 400) })
+            using (Bitmap elevated = new Bitmap(sidebar.Width, sidebar.Height))
+            using (Bitmap adjacent = new Bitmap(sidebar.Width, sidebar.Height))
+            {
+                int dpi = DpiHelper.ForControl(sidebar);
+                int lineW = Math.Max(1, DpiHelper.Scale(1, dpi));
+                int lineX = sidebar.Width - lineW;
+                int shadowX = lineX - Math.Max(1, DpiHelper.Scale(Theme.NavShadowWidth, dpi) / 2);
+                int y = sidebar.Height / 2;   // 列表区中段：右缘只有底色、边界线与投影
+                sidebar.DrawToBitmap(elevated, new Rectangle(Point.Empty, elevated.Size));
+                Check(elevated.GetPixel(lineX, y).ToArgb() == Theme.NavEdge.ToArgb(), "rail edge line next to the content area is missing");
+                Check(Luminance(elevated.GetPixel(shadowX, y)) < Luminance(Theme.SidebarBg), "rail edge lost its inner shadow");
+                Check(elevated.GetPixel(4, y).ToArgb() == Theme.SidebarBg.ToArgb(), "rail shadow leaked away from the edge");
+                sidebar.SubRailVisible = true;
+                sidebar.DrawToBitmap(adjacent, new Rectangle(Point.Empty, adjacent.Size));
+                Check(adjacent.GetPixel(lineX, y).ToArgb() == Theme.NavDivider.ToArgb(), "rail edge next to the second rail is not a divider");
+                Check(adjacent.GetPixel(shadowX, y).ToArgb() == Theme.SidebarBg.ToArgb(), "rail edge next to the second rail still casts a shadow");
+            }
+
+            using (MainForm form = CategoryForm(new AppConfig()))
+            {
+                Panel status = (Panel)typeof(MainForm).GetField("statusBar", Private).GetValue(form);
+                status.Visible = true;
+                status.Size = new Size(400, 44);
+                using (Bitmap bitmap = new Bitmap(status.Width, status.Height))
+                {
+                    status.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                    Check(bitmap.GetPixel(100, 0).ToArgb() == Theme.Separator.ToArgb(), "visible status bar covered its top separator");
+                }
+            }
+
+            // 最外层位于原矩形外 5px。0 强度必须完全透明；常用低强度都保留最外层，不再被 int 截断为 0。
+            Check(ShadowOuterPixel(0F).ToArgb() == Theme.Background.ToArgb(), "zero-strength shadow changed the canvas");
+            foreach (float strength in new float[] { 0.18F, 0.22F, 0.6F, 0.8F })
+                Check(ShadowOuterPixel(strength).ToArgb() != Theme.Background.ToArgb(), "shadow lost its outermost layer at strength " + strength);
+            Color low = ShadowOuterPixel(0.18F), high = ShadowOuterPixel(1F);
+            // GDI+ 对 1～2 alpha 的合成会量化到同一个 8bit 色值，只要求完整强度档形成可辨差异，不伪造逐档递增。
+            Check(Luminance(high) < Luminance(low), "full-strength shadow did not darken the outer edge: low=" + low + ", high=" + high);
+        }
+
+        private static Color ShadowOuterPixel(float strength)
+        {
+            using (Bitmap bitmap = new Bitmap(80, 80))
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.Clear(Theme.Background);
+                Draw.DrawShadow(graphics, new Rectangle(20, 20, 40, 40), 8, strength);
+                return bitmap.GetPixel(40, 15);
+            }
+        }
+
+        private static double Luminance(Color color)
+        {
+            return 0.2126 * LinearChannel(color.R) + 0.7152 * LinearChannel(color.G) + 0.0722 * LinearChannel(color.B);
+        }
+
+        private static double LinearChannel(byte value)
+        {
+            double channel = value / 255.0;
+            return channel <= 0.04045 ? channel / 12.92 : Math.Pow((channel + 0.055) / 1.055, 2.4);
+        }
+
+        private static double Contrast(Color foreground, Color background)
+        {
+            double a = Luminance(foreground), b = Luminance(background);
+            return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
         }
     }
 }

@@ -527,6 +527,8 @@ namespace AppManager.Controls
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.DrawImage(image, ImageDestRect());
                 g.Restore(st);
+                // SetClip 的硬裁剪没有抗锯齿；补一圈同色细边，盖住图片四角的阶梯状明暗毛边。
+                using (Pen edge = new Pen(CanvasBg, Math.Max(1F, Dpi(1)))) g.DrawPath(edge, path);
             }
             g.InterpolationMode = InterpolationMode.Default;
             g.PixelOffsetMode = PixelOffsetMode.Default;

@@ -1188,6 +1188,12 @@ namespace AppManager
             // 底部状态条（默认隐藏，搬运/处理时覆盖在内容区底部留白上）
             statusBar = new Panel();
             statusBar.BackColor = Theme.StatusBarBg;
+            statusBar.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                // 状态条覆盖父窗体底栏，上边线必须由它自己补画，否则出现时分界会消失。
+                using (Pen line = new Pen(Theme.Separator, 1))
+                    e.Graphics.DrawLine(line, Dpi(14), 0, Math.Max(Dpi(14), statusBar.Width - Dpi(14)), 0);
+            };
             statusBar.Visible = false;
             Controls.Add(statusBar);
             statusLabel = new Label();
@@ -1283,6 +1289,8 @@ namespace AppManager
                 collectionSidebar.Location = new Point(sb, top);
                 collectionSidebar.Size = new Size(colW, gridHeight);
             }
+            // 主侧栏右缘的边界形态随集合栏显隐变化：集合栏可见时两栏相邻只画分隔线，否则直接邻接内容区
+            sidebar.SubRailVisible = collectionSidebar != null && collectionSidebarShown;
             int contentX = sb + colW;
             int contentW = ClientSize.Width - contentX;
             // 列表/网格止于左右侧栏底部按钮栏之上，底部留白与两侧同高；查看器与信息页仍铺满内容区
@@ -7211,12 +7219,12 @@ namespace AppManager
                 int titleRow = Dpi(Theme.TitleRowHeight);
                 using (SolidBrush nb = new SolidBrush(Theme.SidebarBg))
                     g.FillRectangle(nb, new Rectangle(0, 0, navWidth, titleRow));
-                using (Pen ps = new Pen(Theme.Separator, 1))
-                    g.DrawLine(ps, navWidth - 1, 0, navWidth - 1, titleRow);
+                // 与下方设置页目录同一条边界：边界线 + 内侧投影，保证标题行这一段不断开
+                Draw.DrawRailEdge(g, new Rectangle(0, 0, navWidth, titleRow), DpiHelper.ForControl(this), true);
                 return;
             }
 
-            // 侧栏使用低一层的中性灰，内容顶栏保持白色，形成稳定的三段式明暗层次
+            // 侧栏低半档、内容区居中、顶栏与卡片更亮，结构线只辅助分界
             int sidebarWidth = Dpi(sidebar.CurrentWidth);
             using (SolidBrush sb = new SolidBrush(Theme.SidebarBg))
                 g.FillRectangle(sb, new Rectangle(0, 0, sidebarWidth, ClientSize.Height));
@@ -7229,9 +7237,7 @@ namespace AppManager
             using (Pen p1 = new Pen(Theme.Separator, 1))
                 g.DrawLine(p1, sidebarWidth, Dpi(Theme.TopBarHeight) - 1, ClientSize.Width, Dpi(Theme.TopBarHeight) - 1);
 
-            // 侧栏分隔线贯通顶栏与内容区
-            using (Pen ps = new Pen(Theme.Separator, 1))
-                g.DrawLine(ps, sidebarWidth - 1, 0, sidebarWidth - 1, ClientSize.Height);
+            // 侧栏右缘的边界线与内侧投影由 SidebarControl 自己画（它覆盖整列高度，且要按集合栏显隐切换形态）
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -7270,11 +7276,11 @@ namespace AppManager
             }
             // 有集合上下文时才绘制分隔线与文案，其余情况保持纯留白
             using (Pen p = new Pen(Theme.Separator, 1))
-                g.DrawLine(p, footer.X + 14, footer.Y, footer.Right - 14, footer.Y);
+                g.DrawLine(p, footer.X + Dpi(14), footer.Y, footer.Right - Dpi(14), footer.Y);
             using (SolidBrush tb = new SolidBrush(Theme.TextSecondary))
                 Draw.DrawStringLeft(g, name + " · " + shownApps.Count + " 项",
                     Theme.CaptionFont, tb,
-                    new Rectangle(footer.X + 16, footer.Y, footer.Width - 32, footer.Height));
+                    new Rectangle(footer.X + Dpi(16), footer.Y, footer.Width - Dpi(32), footer.Height));
         }
 
         /// <summary>内容区底部留白区域：高度与左右侧栏底部按钮栏一致；窗口过矮时返回空。</summary>

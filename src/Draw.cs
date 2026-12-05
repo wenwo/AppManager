@@ -230,6 +230,37 @@ namespace AppManager
             using (SolidBrush fill = new SolidBrush(Theme.Card)) FillRoundedRect(g, fill, part, radius);
         }
 
+        /// <summary>
+        /// 导航栏（分类栏 / 集合栏 / 设置页目录）右缘的边界处理：在 rail 右缘内侧画 1px 结构线。
+        /// elevated 为 true（这一侧直接邻接内容区）时用最强的边界线，并再画一条由边界向内渐隐的短投影，
+        /// 表达「内容面高于导航面」；elevated 为 false（两个导航栏相邻）时只画较弱的分隔线，不画投影。
+        /// 线宽与投影宽度按 dpi 换算；调用方应在导航底色之后、条目之前调用。
+        /// </summary>
+        public static void DrawRailEdge(Graphics g, Rectangle rail, int dpi, bool elevated)
+        {
+            if (rail.Width <= 0 || rail.Height <= 0) return;
+            int lineW = Math.Max(1, DpiHelper.Scale(1, dpi));
+            int lineX = rail.Right - lineW;
+            if (lineX < rail.X) return;
+            // 1px 结构线必须关掉抗锯齿：开着时 GDI+ 会把整像素宽的矩形按半覆盖合成，线被冲淡成一半强度
+            GraphicsState state = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.None;
+                using (SolidBrush line = new SolidBrush(elevated ? Theme.NavEdge : Theme.NavDivider))
+                    g.FillRectangle(line, lineX, rail.Top, lineW, rail.Height);
+                if (!elevated) return;
+                int shadowW = DpiHelper.Scale(Theme.NavShadowWidth, dpi);
+                if (shadowW <= 0) return;
+                Rectangle strip = new Rectangle(lineX - shadowW, rail.Top, shadowW, rail.Height);
+                if (strip.Width <= 0 || strip.X < rail.X) return;
+                using (LinearGradientBrush shade = new LinearGradientBrush(strip,
+                    Color.FromArgb(0, Theme.NavShadow), Theme.NavShadow, LinearGradientMode.Horizontal))
+                    g.FillRectangle(shade, strip);
+            }
+            finally { g.Restore(state); }
+        }
+
         /// <summary>卡片内一行的轮廓：卡片的第一行上边两角、最后一行下边两角跟随卡片圆角，其余为直角。</summary>
         public static GraphicsPath RowPath(Rectangle row, int radius, bool roundTop, bool roundBottom)
         {
@@ -415,8 +446,9 @@ namespace AppManager
                 arr = new SolidBrush[5];
                 for (int i = 5; i > 0; i--)
                 {
-                    int alpha = (int)((3 + (5 - i) * 2) * (key / 100f));
-                    if (alpha > 0) arr[i - 1] = new SolidBrush(Color.FromArgb(alpha, 0, 0, 0));
+                    // 四舍五入而非直接截断：普通卡片的低强度阴影也能保留最外层，不再退化成几圈 1 alpha 色带。
+                    int alpha = (int)Math.Round((3 + (5 - i) * 2) * (key / 100f));
+                    if (alpha > 0) arr[i - 1] = new SolidBrush(Color.FromArgb(alpha, 31, 41, 55));
                 }
                 shadowBrushes[key] = arr;
                 return arr;

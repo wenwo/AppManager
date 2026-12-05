@@ -76,8 +76,8 @@ namespace AppManager.Controls
         private bool internalDropHasTarget;
         private readonly System.Windows.Forms.Timer internalDragTimer;
 
-        private readonly SolidBrush activeBrush = new SolidBrush(Theme.SelectionBg);
-        private readonly SolidBrush hoverBrush = new SolidBrush(Color.FromArgb(140, 255, 255, 255));
+        private readonly SolidBrush activeBrush = new SolidBrush(Theme.NavSelected);
+        private readonly SolidBrush hoverBrush = new SolidBrush(Theme.NavHover);
         private readonly SolidBrush cardBrush = new SolidBrush(Theme.Card);
         private readonly SolidBrush textBrush = new SolidBrush(Theme.TextPrimary);
         private readonly SolidBrush accentBrush = new SolidBrush(Theme.AccentText);
@@ -115,7 +115,7 @@ namespace AppManager.Controls
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, true);    // 点击侧栏后可键盘导航
             TabStop = false;                             // 不参与 Tab 顺序，避免抢网格焦点
-            BackColor = Theme.SidebarBg;
+            BackColor = Theme.SidebarSubBg;
             AutoScroll = false;
             AllowDrop = true;
             internalDragTimer = new System.Windows.Forms.Timer { Interval = 50 };
@@ -459,18 +459,17 @@ namespace AppManager.Controls
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Theme.SidebarBg);
+            g.Clear(Theme.SidebarSubBg);
 
-            // 标题 + 右侧/底部分隔线：表头文字与列表表头、左侧首个分类垂直居中于同一水平线
+            // 标题 + 表头下缘分隔线：表头文字与列表表头、左侧首个分类垂直居中于同一水平线
             if (!collapsed)
                 Draw.DrawStringLeft(g, "集合", Theme.WindowTitleFont, textBrush,
                     new Rectangle(PadX + 4, 0, Math.Max(0, CollapseRect.Left - PadX - 10), HeaderH));
             PaintCollapseButton(g);
-            using (Pen sep = new Pen(Theme.Separator, 1))
-            {
-                g.DrawLine(sep, ClientSize.Width - 1, 0, ClientSize.Width - 1, ClientSize.Height);
+            using (Pen sep = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(sep, 0, HeaderH - 1, ClientSize.Width, HeaderH - 1);
-            }
+            // 右缘直接邻接内容区：边界线 + 内侧投影（画在条目之前，悬停/选中胶囊保持干净）
+            Draw.DrawRailEdge(g, ClientRectangle, DpiHelper.ForControl(this), true);
             if (collapsed) return;
 
             // 集合行（裁剪到列表视口，随滚动位移）
@@ -505,7 +504,7 @@ namespace AppManager.Controls
         {
             if (hoverCollapse)
             {
-                using (SolidBrush hover = new SolidBrush(Theme.CardHover))
+                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, hover, CollapseRect, Dpi(Theme.RadiusControl));
             }
             Draw.DrawIcon(g, collapsed ? UiIconKind.PanelLeftOpen : UiIconKind.PanelLeftClose,
@@ -723,12 +722,12 @@ namespace AppManager.Controls
         {
             // 底部「+ 新建集合」：平铺底栏，不做卡片
             int footY = ClientSize.Height - FooterH;
-            using (Pen p = new Pen(Theme.Separator, 1))
+            using (Pen p = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(p, PadX, footY, ClientSize.Width - PadX, footY);
             Rectangle footRect = new Rectangle(PadX, footY + 4, ClientSize.Width - PadX * 2, FooterH - 8);
             if (hoverFooter)
             {
-                using (SolidBrush b = new SolidBrush(Theme.CardHover))
+                using (SolidBrush b = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, b, footRect, Radius);
             }
             Draw.DrawIcon(g, UiIconKind.Add,

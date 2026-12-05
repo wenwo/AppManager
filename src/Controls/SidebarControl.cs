@@ -52,6 +52,7 @@ namespace AppManager.Controls
         private int hoverFooter = -1;          // 底部按钮悬停：0=新建分类
         private bool collapsed;
         private bool hoverCollapse;
+        private bool subRailVisible;           // 右侧是否紧邻二级导航（集合栏）：决定右缘画分隔线还是边界线 + 投影
 
         // 分类列表滚动（顶部分段控件与底部按钮固定，仅中间列表区滚动）
         private int scrollOffset;              // 列表滚动偏移（>=0）
@@ -89,6 +90,21 @@ namespace AppManager.Controls
 
         public bool Collapsed { get { return collapsed; } }
         public int CurrentWidth { get { return collapsed ? CollapsedWidth : Theme.SidebarWidth; } }
+
+        /// <summary>
+        /// 右侧是否紧邻二级导航（集合栏）：为 true 时右缘只画导航分隔线；
+        /// 为 false 时右缘直接邻接内容区，画更强的边界线 + 内侧投影。由主窗体随集合栏显隐同步。
+        /// </summary>
+        public bool SubRailVisible
+        {
+            get { return subRailVisible; }
+            set
+            {
+                if (subRailVisible == value) return;
+                subRailVisible = value;
+                Invalidate();
+            }
+        }
 
         public ContentMode Mode
         {
@@ -158,6 +174,10 @@ namespace AppManager.Controls
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
+            // 导航右缘边界：集合栏显示时两栏相邻只画分隔线；否则直接邻接内容区，画边界线 + 内侧投影。
+            // 画在条目之前，悬停/选中胶囊保持干净。
+            Draw.DrawRailEdge(g, ClientRectangle, DpiHelper.ForControl(this), !subRailVisible);
+
             if (collapsed)
             {
                 PaintCategoryHeader(g);
@@ -167,14 +187,22 @@ namespace AppManager.Controls
 
             // ===== 顶部分段控件（软件 | 资源）：位于顶栏行2 =====
             Rectangle segRect = SegRect;
-            using (SolidBrush bg = new SolidBrush(Theme.SegmentBg))
+            using (SolidBrush bg = new SolidBrush(Theme.NavSegmentBg))
                 Draw.FillRoundedRect(g, bg, segRect, Dpi(Theme.RadiusCard));
             int segW = segRect.Width / 2;
             Rectangle activeRect = (mode == ContentMode.Software)
                 ? new Rectangle(segRect.X, segRect.Y, segW, segRect.Height)
                 : new Rectangle(segRect.X + segW, segRect.Y, segRect.Width - segW, segRect.Height);
             using (SolidBrush active = new SolidBrush(Color.White))
-                Draw.FillRoundedRect(g, active, activeRect, Dpi(Theme.RadiusControl));
+                Draw.FillRoundedRect(g, active, activeRect, Dpi(Theme.RadiusCard));
+            if (hoverSegment >= 0 && hoverSegment != (int)mode)
+            {
+                Rectangle hotRect = hoverSegment == 0
+                    ? new Rectangle(segRect.X, segRect.Y, segW, segRect.Height)
+                    : new Rectangle(segRect.X + segW, segRect.Y, segRect.Width - segW, segRect.Height);
+                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
+                    Draw.FillRoundedRect(g, hover, hotRect, Dpi(Theme.RadiusCard));
+            }
             string[] labels = { "软件", "资源" };
             for (int i = 0; i < 2; i++)
             {
@@ -229,12 +257,12 @@ namespace AppManager.Controls
 
             // ===== 底部「+ 新建分类」按钮：平铺底栏，不做卡片 =====
             int footY = ClientSize.Height - FooterHeight;
-            using (Pen p = new Pen(Theme.Separator, 1))
+            using (Pen p = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(p, 12, footY, ClientSize.Width - 12, footY);
             Rectangle footRect = new Rectangle(10, footY + 4, ClientSize.Width - 20, FooterHeight - 8);
             if (hoverFooter == 0)
             {
-                using (SolidBrush b = new SolidBrush(Theme.CardHover))
+                using (SolidBrush b = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, b, footRect, Dpi(Theme.RadiusControl));
             }
             using (SolidBrush txt = new SolidBrush(Theme.TextPrimary))
@@ -263,11 +291,11 @@ namespace AppManager.Controls
                     Draw.DrawStringLeft(g, "分类", Theme.WindowTitleFont, text,
                         new Rectangle(14, 0, Math.Max(0, CollapseRect.Left - 20), CategoryHeaderHeight));
             }
-            using (Pen separator = new Pen(Theme.Separator, 1))
+            using (Pen separator = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(separator, 0, HeaderHeight - 1, ClientSize.Width, HeaderHeight - 1);
             if (hoverCollapse)
             {
-                using (SolidBrush hover = new SolidBrush(Theme.CardHover))
+                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, hover, CollapseRect, Dpi(Theme.RadiusControl));
             }
             Draw.DrawIcon(g, collapsed ? UiIconKind.PanelLeftOpen : UiIconKind.PanelLeftClose,
@@ -305,18 +333,18 @@ namespace AppManager.Controls
             if (it.Separator)
             {
                 int y = r.Y + ItemHeight / 2;
-                using (Pen p = new Pen(Theme.Separator, 1))
+                using (Pen p = new Pen(Theme.NavDivider, 1))
                     g.DrawLine(p, collapsed ? 13 : r.X + 4, y, collapsed ? r.Right - 13 : r.Right - 4, y);
                 return;
             }
             if (it.Active)
             {
-                using (SolidBrush b = new SolidBrush(Theme.SelectionBg))
+                using (SolidBrush b = new SolidBrush(Theme.NavSelected))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
             }
             else if (index == hoverIndex)
             {
-                using (SolidBrush b = new SolidBrush(Theme.RowHover))
+                using (SolidBrush b = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
             }
             if ((index == dragIndex || index == externalDragIndex) && it.DropTarget)

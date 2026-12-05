@@ -141,8 +141,8 @@ namespace AppManager
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Theme.MenuBg);
-            // 1px 描边：菜单悬浮于内容之上，用边界线明确「菜单层」与底层内容的分界
-            using (Pen border = new Pen(Theme.Separator, S(1)))
+            // 浮层使用控件级描边，比内容分隔线略清晰，落在白卡上也不会丢失轮廓
+            using (Pen border = new Pen(Theme.ControlBorder, S(1)))
                 Draw.DrawRoundedRect(g, border, new Rectangle(0, 0, ClientSize.Width - S(1), ClientSize.Height - S(1)), MainForm.WindowCornerRadius(this));
             int y = S(4);
             bool checkColumn = false;

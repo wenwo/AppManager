@@ -43,7 +43,7 @@ namespace AppManager.Controls
         private const int RowH = 64;           // 行高（图标 + 标题 + 说明）
         private const int SectionGap = 22;     // 卡片间距
         private const int CardPad = 18;        // 卡片内左右留白
-        private const int CardRadius = 10;
+        private const int CardRadius = Theme.RadiusCard;
         private const int IconTile = 36;       // 图标块边长
         private const int PanelShadow = 8;     // 嵌入面板左右多给的留白（放卡片阴影），卡片边缘与页标题对齐
         private const int ScrollBarW = 4;      // 滚动条可视宽度
@@ -793,16 +793,16 @@ namespace AppManager.Controls
             }
         }
 
-        /// <summary>左侧目录：侧栏底色 + 右缘分隔线；选中项浅蓝底、强调色文字，悬停项浅灰底（与主窗口侧栏一致）。</summary>
+        /// <summary>左侧目录：导航底色 + 右缘边界线与内侧投影；选中项浅蓝底、强调色文字，悬停项深一档灰底（与主窗口侧栏一致）。</summary>
         private void PaintNav(Graphics g)
         {
             int navW = Dpi(NavW);
-            // 底色和分隔线按整像素画：开着抗锯齿时矩形上缘会和页面底色混成一条浅线
+            // 底色和边界线按整像素画：开着抗锯齿时矩形上缘会和页面底色混成一条浅线
             g.SmoothingMode = SmoothingMode.None;
             using (SolidBrush sb = new SolidBrush(Theme.SidebarBg))
                 g.FillRectangle(sb, new Rectangle(0, 0, navW, Height));
-            using (Pen sep = new Pen(Theme.Separator, 1))
-                g.DrawLine(sep, navW - 1, 0, navW - 1, Height);
+            // 目录右缘直接邻接内容区：边界线 + 内侧投影（画在目录项之前，悬停/选中胶囊保持干净）
+            Draw.DrawRailEdge(g, new Rectangle(0, 0, navW, Height), DpiHelper.ForControl(this), true);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (SolidBrush tb = new SolidBrush(Theme.TextPrimary))
                 Draw.DrawStringLeft(g, "设置", Theme.WindowTitleFont, tb, navTitleRect);
@@ -816,7 +816,7 @@ namespace AppManager.Controls
                 bool hot = !active && !busy && i == hoverNav && (pressedNav < 0 || pressedNav == i);
                 if (active || hot)
                 {
-                    using (SolidBrush hb = new SolidBrush(active ? Theme.SelectionBg : (pressedNav == i ? Theme.SegmentBg : Theme.RowHover)))
+                    using (SolidBrush hb = new SolidBrush(active ? Theme.NavSelected : (pressedNav == i ? Theme.NavSegmentBg : Theme.NavHover)))
                         Draw.FillRoundedRect(g, hb, b, Dpi(6));
                 }
                 Color fore = active ? Theme.AccentText : (busy ? Theme.TextTertiary : Theme.TextPrimary);
