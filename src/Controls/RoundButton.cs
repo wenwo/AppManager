@@ -54,9 +54,10 @@ namespace AppManager.Controls
         protected override void OnLostFocus(EventArgs e) { _pressed = false; Invalidate(); base.OnLostFocus(e); }
         protected override void OnEnabledChanged(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
+        // 键盘可达：Enter 与 Space 都能触发（原生 Button 只认 Enter，自绘按钮两者都收）
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Space)
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
                 _pressed = true;
                 Invalidate();
@@ -66,7 +67,7 @@ namespace AppManager.Controls
         }
         protected override void OnKeyUp(KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Space)
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
             {
                 e.Handled = true;
                 if (_pressed)

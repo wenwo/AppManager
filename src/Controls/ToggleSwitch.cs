@@ -13,6 +13,8 @@ namespace AppManager.Controls
     public class ToggleSwitch : Control
     {
         private bool _checked;
+        private bool _hover;
+        private bool _pressed;
 
         public ToggleSwitch()
         {
@@ -21,6 +23,8 @@ namespace AppManager.Controls
                 | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
             Size = new Size(46, 28);
+            TabStop = true;
+            AccessibleRole = AccessibleRole.CheckButton;
         }
 
         public event EventHandler CheckedChanged;
@@ -47,9 +51,55 @@ namespace AppManager.Controls
             base.OnClick(e);
         }
 
+        // 悬停/按下反馈：与 IconButton 同一套黑色叠加（悬停 22、按下 44 alpha），全站开关手感一致
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+        // 键盘可达：Enter 与 Space 都能切换（原生 Control 不会因按键触发 Click）
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                _pressed = true;
+                Invalidate();
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                if (_pressed)
+                {
+                    _pressed = false;
+                    Invalidate();
+                    OnClick(EventArgs.Empty);
+                }
+                return;
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e) { _pressed = false; Invalidate(); base.OnLostFocus(e); }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             PaintSwitch(e.Graphics, ClientRectangle, _checked, Enabled);
+            if (!_hover && !_pressed) return;
+            Rectangle track = new Rectangle(ClientRectangle.X, ClientRectangle.Y + 2,
+                ClientRectangle.Width - 1, ClientRectangle.Height - 4);
+            Color fill = _pressed ? Color.FromArgb(44, 0, 0, 0) : Color.FromArgb(22, 0, 0, 0);
+            using (SolidBrush b = new SolidBrush(fill))
+                Draw.FillRoundedRect(e.Graphics, b, track, track.Height);
         }
 
         /// <summary>在 bounds 内画一个开关；自绘页面（如设置页）不建子控件时复用同一外观。</summary>

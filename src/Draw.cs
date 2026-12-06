@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace AppManager
 {
@@ -479,7 +481,7 @@ namespace AppManager
         {
             if (string.IsNullOrEmpty(text)) return;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            g.DrawString(text, font, brush, rect, FmtCenter);
+            g.DrawString(text, font, brush, InkCenteredRect(g, text, font, rect), FmtCenter);
         }
 
         /// <summary>左对齐垂直居中绘制文本（带省略号）。</summary>
@@ -487,7 +489,7 @@ namespace AppManager
         {
             if (string.IsNullOrEmpty(text)) return;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            g.DrawString(text, font, brush, rect, FmtLeft);
+            g.DrawString(text, font, brush, InkCenteredRect(g, text, font, rect), FmtLeft);
         }
 
         /// <summary>右对齐垂直居中绘制文本。</summary>
@@ -495,7 +497,134 @@ namespace AppManager
         {
             if (string.IsNullOrEmpty(text)) return;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            g.DrawString(text, font, brush, rect, FmtRight);
+            g.DrawString(text, font, brush, InkCenteredRect(g, text, font, rect), FmtRight);
+        }
+
+        // ===== 文本墨迹垂直居中 =====
+        // GDI+ 的 LineAlignment=Center 居中的是字体「行盒」（ascent+descent+linegap），不是字形墨迹。
+        // 微软雅黑 UI 的 descent 偏大，中文墨迹因此比 rect 中心高 0.5~1.5px；而自绘图标
+        // （DrawIcon / DrawGlyph / CategoryIcons）都按几何中心绘制，于是同一行里文字比图标高出一截。
+        // 这里按「整串墨迹的上下并集」求出偏移，把墨迹中心移到 rect 中心，使文字与图标共用同一基准。
+
+        /// <summary>单个字符的墨迹上下沿（相对 rect 中心的像素偏移，向上为负）。</summary>
+        private struct GlyphInk
+        {
+            public float Top;
+            public float Bottom;
+        }
+
+        private static readonly object inkLock = new object();
+        // 按 (字体, DPI) 分组：字体以磅为单位，实际像素尺寸随 DPI 变化，偏移必须按 DPI 分别测量
+        private static readonly Dictionary<string, Dictionary<char, GlyphInk>> inkCache =
+            new Dictionary<string, Dictionary<char, GlyphInk>>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// 行盒不足 rect 高度 1.15 倍时不做墨迹居中：这类 rect 会裁掉行盒，GDI+ 的基线位置
+        /// 与正常情况不同，实测此时按墨迹偏移反而比原行为更偏（96~192 DPI 全字体实测无回归）。
+        /// </summary>
+        private const float InkCenterMinRatio = 1.15F;
+
+        /// <summary>把 rect 竖直平移到「文本墨迹中心 == rect 中心」的位置；不满足前置条件时原样返回。</summary>
+        private static RectangleF InkCenteredRect(Graphics g, string text, Font font, Rectangle rect)
+        {
+            if (rect.Height <= 0) return rect;
+            float dpi = g.DpiY;
+            if (rect.Height < font.GetHeight(dpi) * InkCenterMinRatio) return rect;
+            float offset = InkOffset(font, text, dpi);
+            if (offset == 0F) return rect;
+            return new RectangleF(rect.X, rect.Y + offset, rect.Width, rect.Height);
+        }
+
+        /// <summary>整串文本墨迹并集的中心到 rect 中心的偏差（向上为负）；无墨迹时返回 0。</summary>
+        private static float InkOffset(Font font, string text, float dpi)
+        {
+            float top = float.MaxValue, bottom = float.MinValue;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c <= ' ') continue;   // 空白不影响墨迹范围
+                GlyphInk ink = GlyphInkOf(font, c, dpi);
+                if (ink.Bottom <= ink.Top) continue;
+                if (ink.Top < top) top = ink.Top;
+                if (ink.Bottom > bottom) bottom = ink.Bottom;
+            }
+            if (top == float.MaxValue) return 0F;
+            return -(top + bottom) / 2F;
+        }
+
+        /// <summary>取字符墨迹范围；每个 (字体, DPI, 字符) 只实测一次并缓存，绘制热路径只查表。</summary>
+        private static GlyphInk GlyphInkOf(Font font, char c, float dpi)
+        {
+            string key = font.Name + "|" + font.SizeInPoints.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + "|" + font.Style + "|" + dpi.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            lock (inkLock)
+            {
+                Dictionary<char, GlyphInk> perFont;
+                if (!inkCache.TryGetValue(key, out perFont))
+                {
+                    if (inkCache.Count > 64) inkCache.Clear();
+                    perFont = new Dictionary<char, GlyphInk>();
+                    inkCache[key] = perFont;
+                }
+                GlyphInk ink;
+                if (perFont.TryGetValue(c, out ink)) return ink;
+                if (perFont.Count > 4096) perFont.Clear();
+                ink = MeasureGlyphInk(font, c, dpi);
+                perFont[c] = ink;
+                return ink;
+            }
+        }
+
+        /// <summary>
+        /// 实测单个字符的墨迹上下沿：用与实际绘制相同的 StringFormat 画到离屏位图上再扫描像素。
+        /// 高度取 3 倍行高并强制为偶数：行盒顶边落在整像素还是半像素会让墨迹行号差半格，
+        /// 参考高度与实际行高同奇偶才不会引入 0.5px 偏差。扫描只读蓝通道（黑字白底，亮度足够判断）。
+        /// </summary>
+        private static GlyphInk MeasureGlyphInk(Font font, char c, float dpi)
+        {
+            // 偶数高度：rect 中心落在整像素上，与界面里常见的偶数行高同奇偶
+            int height = 2 * (int)Math.Ceiling(font.GetHeight(dpi) * 1.5F);
+            const int width = 64;
+            GlyphInk result = new GlyphInk();
+            if (height <= 0) return result;
+            using (Bitmap probe = new Bitmap(width, height))
+            {
+                probe.SetResolution(dpi, dpi);
+                using (Graphics pg = Graphics.FromImage(probe))
+                {
+                    pg.Clear(Color.White);
+                    pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    using (SolidBrush black = new SolidBrush(Color.Black))
+                        pg.DrawString(c.ToString(), font, black, new Rectangle(0, 0, width, height), FmtLeft);
+                }
+                BitmapData data = probe.LockBits(new Rectangle(0, 0, width, height),
+                    ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int stride = data.Stride;
+                    byte[] buffer = new byte[stride * height];
+                    Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+                    int top = int.MaxValue, bottom = int.MinValue;
+                    for (int y = 0; y < height; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < width; x++)
+                        {
+                            if (buffer[row + x * 4] > 127) continue;   // 蓝通道：白底为 255
+                            if (y < top) top = y;
+                            if (y > bottom) bottom = y;
+                            break;   // 该行已确认有墨迹，继续找下一行
+                        }
+                    }
+                    if (bottom >= top)
+                    {
+                        result.Top = top - height / 2F;
+                        result.Bottom = bottom + 1 - height / 2F;
+                    }
+                }
+                finally { probe.UnlockBits(data); }
+            }
+            return result;
         }
     }
 }

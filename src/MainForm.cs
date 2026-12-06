@@ -1009,6 +1009,8 @@ namespace AppManager
             Controls.Add(musicPlayer);
 
             search = new SearchField();
+            search.TabIndex = 1;
+            search.AccessibleName = "搜索";
             // 输入防抖：连续按键期间不反复全量刷新（RefreshGrid 遍历全集较重），停顿 250ms 后刷新一次；
             // 清空搜索时立即刷新，保证 Esc/删空即时恢复全量列表
             searchDebounce = new System.Windows.Forms.Timer { Interval = 250 };
@@ -1054,6 +1056,8 @@ namespace AppManager
 
             viewToggle = new ToggleSwitch();
             viewToggle.Checked = GetCategoryGridMode(currentCategory);
+            viewToggle.AccessibleName = "网格视图";
+            viewToggle.TabIndex = 2;
             viewToggle.CheckedChanged += delegate
             {
                 if (restoringViewToggle) { UpdateToggleLabel(); return; }
@@ -1072,6 +1076,7 @@ namespace AppManager
             toggleLabel.BackColor = Color.Transparent;
             toggleLabel.Font = Theme.ButtonFont;
             toggleLabel.ForeColor = Theme.TextPrimary;
+            toggleLabel.TabStop = false;   // 开关本身已可聚焦，标签只作为可点击的补充
             toggleLabel.Click += delegate { viewToggle.Checked = !viewToggle.Checked; };
             Controls.Add(toggleLabel);
 
@@ -1081,6 +1086,9 @@ namespace AppManager
             organizeBtn.Accent = false;
             organizeBtn.DropDown = true;   // 点了弹菜单：带下拉箭头
             organizeBtn.Size = new Size(112, 32);
+            organizeBtn.AccessibleName = "整理桌面";
+            organizeBtn.TabIndex = 4;
+            organizeBtn.MouseDown += delegate { NoteMenuPress(organizeBtn); };
             organizeBtn.Click += OnOrganize;
             Controls.Add(organizeBtn);
 
@@ -1089,28 +1097,39 @@ namespace AppManager
             addBtn.Icon = UiIconKind.Add;
             addBtn.Accent = false;
             addBtn.Size = new Size(76, 32);
+            addBtn.AccessibleName = "添加";
+            addBtn.TabIndex = 3;
             addBtn.Visible = false;   // 仅在内置/自定义分类显示
+            addBtn.MouseDown += delegate { NoteMenuPress(addBtn); };
             addBtn.Click += OnAdd;
             Controls.Add(addBtn);
 
             // 标题行窗口按钮：无边框图标按钮，依次为 设置 / 最小化 / 最大化 / 关闭
             settingsBtn = new IconButton();
             settingsBtn.Kind = IconKind.Settings;
+            settingsBtn.AccessibleLabel = "设置";
+            settingsBtn.TabIndex = 5;
             settingsBtn.Click += delegate { OpenSettings(); };
             Controls.Add(settingsBtn);
 
             minBtn = new IconButton();
             minBtn.Kind = IconKind.Minimize;
+            minBtn.AccessibleLabel = "最小化";
+            minBtn.TabIndex = 6;
             minBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
             Controls.Add(minBtn);
 
             maxBtn = new IconButton();
             maxBtn.Kind = IconKind.Maximize;
+            maxBtn.AccessibleLabel = "最大化";
+            maxBtn.TabIndex = 7;
             maxBtn.Click += delegate { ToggleMaximize(); };
             Controls.Add(maxBtn);
 
             closeBtn = new IconButton();
             closeBtn.Kind = IconKind.Close;
+            closeBtn.AccessibleLabel = "关闭";
+            closeBtn.TabIndex = 8;
             closeBtn.Click += delegate { OnCloseRequested(); };
             Controls.Add(closeBtn);
 
@@ -1250,15 +1269,18 @@ namespace AppManager
 
             // 先更新切换文案，再依其实际宽度定位，避免文案切换后宽度变化导致错位
             UpdateToggleLabel();
+            // 右侧分两组：「视图切换」（开关 + 文案）与「操作」（添加 / 整理桌面）。
+            // 组内间距 8px、组间 16px，靠间距差表达分组，不额外画分隔线。
             organizeBtn.Location = new Point(rx - organizeBtn.Width, row1 + (row2 - organizeBtn.Height) / 2);
-            addBtn.Location = new Point(organizeBtn.Left - addBtn.Width - Dpi(10), row1 + (row2 - addBtn.Height) / 2);
+            addBtn.Location = new Point(organizeBtn.Left - addBtn.Width - Dpi(8), row1 + (row2 - addBtn.Height) / 2);
             int clusterLeft = addBtn.Visible ? addBtn.Left : organizeBtn.Left;
-            toggleLabel.Location = new Point(clusterLeft - toggleLabel.PreferredWidth - Dpi(10), row1 + (row2 - toggleLabel.Height) / 2);
+            toggleLabel.Location = new Point(clusterLeft - toggleLabel.PreferredWidth - Dpi(16), row1 + (row2 - toggleLabel.Height) / 2);
             viewToggle.Location = new Point(toggleLabel.Left - viewToggle.Width - Dpi(6), row1 + (row2 - viewToggle.Height) / 2);
 
             int contentWidth = Math.Max(0, ClientSize.Width - sb);
             int searchAvailable = Math.Max(0, viewToggle.Left - Dpi(12 + 68) - search.Left);
-            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(420), (int)(contentWidth * 0.24)));
+            // 搜索框按内容宽 26% 取 200~480px：比原先略宽，长文件名/集合名不必过早省略
+            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), (int)(contentWidth * 0.26)));
             search.Size = new Size(Math.Min(searchWidth, searchAvailable), Dpi(34));
             int miniLeft = search.Right + Dpi(12);
             int countRight = viewToggle.Left - Dpi(12);
@@ -5975,6 +5997,37 @@ namespace AppManager
 
         // ===== 添加 / 移除条目 =====
 
+        // ===== 顶栏下拉菜单：同一个按钮在菜单已展开时再点一次是收起，而不是关掉重开 =====
+        // 菜单在按钮按下时已因主窗口重新激活而失焦关闭，所以必须在 MouseDown 时记下「当时是否展开」。
+        private MenuWindow topBarMenu;
+        private Control topBarMenuOwner;
+        private bool menuWasOpenOnPress;
+
+        /// <summary>按钮按下时记录它自己的菜单是否正处于展开状态。</summary>
+        private void NoteMenuPress(Control owner)
+        {
+            menuWasOpenOnPress = topBarMenu != null && !topBarMenu.IsDisposed && topBarMenuOwner == owner;
+        }
+
+        /// <summary>取走「这次点击是收起」标记；为 true 时调用方应直接返回，不再重开菜单。</summary>
+        private bool ConsumeMenuToggle(Control owner)
+        {
+            bool wasOpen = menuWasOpenOnPress && topBarMenuOwner == owner;
+            menuWasOpenOnPress = false;
+            return wasOpen;
+        }
+
+        /// <summary>登记当前展开的顶栏菜单，关闭时自动清空。</summary>
+        private void TrackTopBarMenu(MenuWindow menu, Control owner)
+        {
+            topBarMenu = menu;
+            topBarMenuOwner = owner;
+            menu.FormClosed += delegate
+            {
+                if (topBarMenu == menu) { topBarMenu = null; topBarMenuOwner = null; }
+            };
+        }
+
         /// <summary>
         /// 点击「+ 添加」：软件模式只能添加软件，直接打开软件选择；
         /// 资源模式弹出菜单，按当前分类自适应——照片/视频/音乐等分类分别添加对应类型。
@@ -5986,6 +6039,7 @@ namespace AppManager
                 PickSoftware();
                 return;
             }
+            if (ConsumeMenuToggle(addBtn)) return;   // 菜单已展开：这次点击是收起
             List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             MenuWindow.MenuItem paste = MkMenu("粘贴文件  Ctrl+V", delegate { grid.Focus(); PasteImportFiles(); });
             paste.Disabled = !CanImportHere || !ClipboardHasFiles();
@@ -6004,6 +6058,7 @@ namespace AppManager
             items.Add(MkMenu("添加文件夹…", delegate { PickFolder(); }));
             MenuWindow mw = new MenuWindow(items, 180);
             mw.Location = FixLocation(addBtn.PointToScreen(new Point(0, addBtn.Height)), mw.Size);
+            TrackTopBarMenu(mw, addBtn);
             mw.Show(this);
         }
 
@@ -6572,11 +6627,13 @@ namespace AppManager
 
         private void OnOrganize(object sender, EventArgs e)
         {
+            if (ConsumeMenuToggle(organizeBtn)) return;   // 菜单已展开：这次点击是收起
             List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             items.Add(MkMenu("立即整理", DoOrganize));
             items.Add(MkMenu("桌面收纳设置…", delegate { OpenSettingsSection(SettingsPage.SettingsSection.DesktopBackup); }));
             MenuWindow mw = new MenuWindow(items, 184);
             mw.Location = FixLocation(organizeBtn.PointToScreen(new Point(0, organizeBtn.Height)), mw.Size);
+            TrackTopBarMenu(mw, organizeBtn);
             mw.Show(this);
         }
 
@@ -7333,11 +7390,14 @@ namespace AppManager
             {
                 search, viewToggle, toggleLabel, organizeBtn, addBtn, settingsBtn, minBtn, maxBtn, closeBtn
             };
+            // 控件外扩一圈才判定为命中：紧贴控件边缘的空白仍可拖动，避免误触把窗口拖走。
+            // 外扩量按 DPI 换算，高缩放下保护范围与控件尺寸同比例放大。
+            int pad = Dpi(4);
             for (int i = 0; i < hits.Length; i++)
             {
                 Control c = hits[i];
                 if (c == null || !c.Visible) continue;
-                Rectangle r = new Rectangle(c.Left - 4, c.Top - 4, c.Width + 8, c.Height + 8);
+                Rectangle r = new Rectangle(c.Left - pad, c.Top - pad, c.Width + pad * 2, c.Height + pad * 2);
                 if (r.Contains(x, y)) return true;
             }
             return false;

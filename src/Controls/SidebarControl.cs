@@ -34,7 +34,7 @@ namespace AppManager.Controls
         private int dragIndex = -1;
         private int externalDragIndex = -1;   // 外部（主内容区）拖动时的高亮目标行
         private int ItemHeight { get { return Dpi(36); } }
-        private int SegHeight { get { return Dpi(28); } }      // 顶部分段控件（软件/网站）高度
+        private int SegHeight { get { return Dpi(32); } }      // 顶部分段控件（软件/网站）高度：与工具行 32px 按钮同高，两栏控件顶底对齐
         private int HeaderHeight { get { return Dpi(Theme.TopBarHeight); } }   // 顶栏总高：分类列表从其下开始
         private int CategoryHeaderHeight { get { return Dpi(Theme.TitleRowHeight); } }
         private int FooterHeight { get { return Dpi(44); } }   // 底部「+ 新建分类」按钮高度
@@ -190,18 +190,20 @@ namespace AppManager.Controls
             using (SolidBrush bg = new SolidBrush(Theme.NavSegmentBg))
                 Draw.FillRoundedRect(g, bg, segRect, Dpi(Theme.RadiusCard));
             int segW = segRect.Width / 2;
+            // 激活段内缩 2px 浮在轨道上：不再与轨道边缘齐平，四角圆角完整可见
+            int inset = Dpi(2);
             Rectangle activeRect = (mode == ContentMode.Software)
-                ? new Rectangle(segRect.X, segRect.Y, segW, segRect.Height)
-                : new Rectangle(segRect.X + segW, segRect.Y, segRect.Width - segW, segRect.Height);
+                ? new Rectangle(segRect.X + inset, segRect.Y + inset, segW - inset * 2, segRect.Height - inset * 2)
+                : new Rectangle(segRect.X + segW + inset, segRect.Y + inset, segRect.Width - segW - inset * 2, segRect.Height - inset * 2);
             using (SolidBrush active = new SolidBrush(Color.White))
-                Draw.FillRoundedRect(g, active, activeRect, Dpi(Theme.RadiusCard));
+                Draw.FillRoundedRect(g, active, activeRect, Dpi(Theme.RadiusControl));
             if (hoverSegment >= 0 && hoverSegment != (int)mode)
             {
                 Rectangle hotRect = hoverSegment == 0
-                    ? new Rectangle(segRect.X, segRect.Y, segW, segRect.Height)
-                    : new Rectangle(segRect.X + segW, segRect.Y, segRect.Width - segW, segRect.Height);
+                    ? new Rectangle(segRect.X + inset, segRect.Y + inset, segW - inset * 2, segRect.Height - inset * 2)
+                    : new Rectangle(segRect.X + segW + inset, segRect.Y + inset, segRect.Width - segW - inset * 2, segRect.Height - inset * 2);
                 using (SolidBrush hover = new SolidBrush(Theme.NavHover))
-                    Draw.FillRoundedRect(g, hover, hotRect, Dpi(Theme.RadiusCard));
+                    Draw.FillRoundedRect(g, hover, hotRect, Dpi(Theme.RadiusControl));
             }
             string[] labels = { "软件", "资源" };
             for (int i = 0; i < 2; i++)

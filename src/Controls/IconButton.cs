@@ -40,6 +40,7 @@ namespace AppManager.Controls
         private IconKind _kind = IconKind.None;
         private bool _hover;
         private bool _pressed;
+        private string _accessibleLabel;
         // 图标色覆盖：默认 null 时用统一 GlyphColor（标题栏深灰）；深色背景场景（如图片查看器）可设浅色
         private Color? _iconColor;
 
@@ -62,6 +63,7 @@ namespace AppManager.Controls
                 | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
             Size = new Size(34, 30);
+            TabStop = true;
         }
 
         /// <summary>图标类型，切换类型不会改变按钮尺寸。</summary>
@@ -69,6 +71,13 @@ namespace AppManager.Controls
         {
             get { return _kind; }
             set { _kind = value; Invalidate(); }
+        }
+
+        /// <summary>读屏器朗读用的名称；未设置时按 Kind 给出默认中文名。</summary>
+        public string AccessibleLabel
+        {
+            get { return _accessibleLabel; }
+            set { _accessibleLabel = value; AccessibleName = value; }
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -81,6 +90,36 @@ namespace AppManager.Controls
         }
 
         protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+        // 键盘可达：Enter 与 Space 都能触发，与 RoundButton 行为一致
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                _pressed = true;
+                Invalidate();
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                if (_pressed)
+                {
+                    _pressed = false;
+                    Invalidate();
+                    OnClick(EventArgs.Empty);
+                }
+                return;
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e) { _pressed = false; Invalidate(); base.OnLostFocus(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {

@@ -66,6 +66,8 @@ namespace AppManager
                 Run("background status: queued update, disposal race, no handle", StatusRace);
                 Run("rounded path and progress bar: one-pixel fill renders without invalid arcs", RoundedPathNarrow);
                 Run("visual surfaces keep contrast and low-elevation shadows remain visible", VisualSurfaceHierarchy);
+                Run("text is centred on its ink so it shares a baseline with the drawn icons", TextInkCentering);
+                Run("top bar controls answer the keyboard, show hover and toggle their menus", TopBarInteraction);
                 Run("auto scan: existing shortcut rewrite, periodic fallback and disposal", AutoScanChanges);
                 Run("category removal: hidden toggle, single/batch, reload and rejoin", CategoryRemoval);
                 Run("category removal: override, extra membership and added file", CategoryRemovalSources);
@@ -11265,6 +11267,200 @@ namespace AppManager
             Color low = ShadowOuterPixel(0.18F), high = ShadowOuterPixel(1F);
             // GDI+ 对 1～2 alpha 的合成会量化到同一个 8bit 色值，只要求完整强度档形成可辨差异，不伪造逐档递增。
             Check(Luminance(high) < Luminance(low), "full-strength shadow did not darken the outer edge: low=" + low + ", high=" + high);
+        }
+
+        /// <summary>
+        /// 文字必须按「墨迹」垂直居中，与自绘图标（几何中心）共用同一基准：
+        /// GDI+ 的 LineAlignment=Center 居中的是字体行盒，中文墨迹会因此比 rect 中心高 0.5~1.5px。
+        /// 覆盖中英文、数字、含下伸部与混排；并确认行盒放不下的矮 rect 不做偏移（实测那样反而更偏）。
+        /// </summary>
+        private static void TextInkCentering()
+        {
+            Font[] fonts = { Theme.WindowTitleFont, Theme.ButtonFont, Theme.BodyFont, Theme.NavigationFont, Theme.CaptionFont };
+            string[] texts = { "分类", "应用中心", "整理桌面", "网格", "200 / 6855", "_1000387.JPG",
+                               "第 1 页 · 共 6855 项", "欢子 - 伤心", "Hg", "gy", "全部资源" };
+            foreach (int rectHeight in new int[] { 28, 30, 34, 44, 50, 64 })
+            {
+                foreach (Font font in fonts)
+                {
+                    if (rectHeight < font.GetHeight(96F) * 1.15F) continue;   // 矮 rect 由守卫负责，不在此断言
+                    foreach (string text in texts)
+                    {
+                        double delta = TextInkDelta(font, text, rectHeight);
+                        Check(Math.Abs(delta) <= 1.0, "text '" + text + "' is not ink-centred in a " + rectHeight
+                            + "px row with " + font.Size + font.Style + ": ink centre is " + delta.ToString("+0.0;-0.0;0.0") + "px off");
+                    }
+                }
+            }
+            // 三个对齐方式共用同一套居中，不能只有左对齐生效
+            foreach (int align in new int[] { 0, 1, 2 })
+            {
+                double delta = TextInkDelta(Theme.ButtonFont, "整理桌面", 34, align);
+                Check(Math.Abs(delta) <= 1.0, "alignment " + align + " lost ink centering: " + delta.ToString("+0.0;-0.0;0.0"));
+            }
+            // 窄 rect 仍要省略号截断，不能因为居中而溢出
+            using (Bitmap narrow = new Bitmap(120, 34))
+            using (Graphics g = Graphics.FromImage(narrow))
+            {
+                g.Clear(Color.White);
+                using (SolidBrush brush = new SolidBrush(Color.Black))
+                    Draw.DrawStringLeft(g, "整理桌面与照片视频音乐文档", Theme.BodyFont, brush, new Rectangle(0, 0, 60, 34));
+                int rightmost = -1;
+                for (int y = 0; y < narrow.Height; y++)
+                    for (int x = narrow.Width - 1; x >= 0; x--)
+                        if (IsInk(narrow.GetPixel(x, y))) { if (x > rightmost) rightmost = x; break; }
+                Check(rightmost <= 60, "ink centering pushed text past its clipping width: rightmost=" + rightmost);
+            }
+            // 行盒放不下的矮 rect 必须保持原行为（不做墨迹偏移），否则比原来更偏
+            foreach (int rectHeight in new int[] { 12, 14, 16 })
+            {
+                double delta = TextInkDelta(Theme.WindowTitleFont, "分类", rectHeight);
+                Check(Math.Abs(delta) <= 1.0, "short rect " + rectHeight + "px was shifted: " + delta.ToString("+0.0;-0.0;0.0"));
+            }
+        }
+
+        /// <summary>用真实绘制原语画出文本，返回墨迹中心相对 rect 中心的偏差（像素，向上为负）。</summary>
+        private static double TextInkDelta(Font font, string text, int rectHeight, int align = 0)
+        {
+            using (Bitmap bitmap = new Bitmap(400, rectHeight))
+            using (Graphics g = Graphics.FromImage(bitmap))
+            {
+                g.Clear(Color.White);
+                Rectangle rect = new Rectangle(0, 0, 400, rectHeight);
+                using (SolidBrush brush = new SolidBrush(Color.Black))
+                {
+                    if (align == 1) Draw.DrawStringCenter(g, text, font, brush, rect);
+                    else if (align == 2) Draw.DrawStringRight(g, text, font, brush, rect);
+                    else Draw.DrawStringLeft(g, text, font, brush, rect);
+                }
+                int top = int.MaxValue, bottom = int.MinValue;
+                for (int y = 0; y < bitmap.Height; y++)
+                    for (int x = 0; x < bitmap.Width; x++)
+                        if (IsInk(bitmap.GetPixel(x, y)))
+                        {
+                            if (y < top) top = y;
+                            if (y > bottom) bottom = y;
+                            break;
+                        }
+                if (bottom < top) return 0;
+                return (top + bottom) / 2.0 - rectHeight / 2.0;
+            }
+        }
+
+        /// <summary>黑字白底上的「有墨迹」判定：Luminance 返回 0~1 的相对亮度，不能直接和 128 比较。</summary>
+        private static bool IsInk(Color color)
+        {
+            return (color.R + color.G + color.B) / 3 < 128;
+        }
+
+        /// <summary>
+        /// 顶栏交互：三个自绘控件都必须能用键盘触发（Enter 与 Space），开关要有悬停/按下反馈，
+        /// 窗口按钮要有读屏器名称；下拉菜单同一个按钮再点一次是收起而不是关掉重开。
+        /// </summary>
+        private static void TopBarInteraction()
+        {
+            // IconButton：原先完全没有键盘处理，Tab 能聚焦却按不动
+            foreach (Controls.IconKind kind in new Controls.IconKind[] { Controls.IconKind.Settings, Controls.IconKind.Minimize, Controls.IconKind.Maximize, Controls.IconKind.Close })
+            {
+                using (Controls.IconButton button = new Controls.IconButton { Kind = kind })
+                {
+                    int clicks = 0;
+                    button.Click += delegate { clicks++; };
+                    Check(button.TabStop, kind + " icon button is not reachable by Tab");
+                    PressAndRelease(button, Keys.Enter);
+                    Check(clicks == 1, kind + " icon button ignored Enter");
+                    PressAndRelease(button, Keys.Space);
+                    Check(clicks == 2, kind + " icon button ignored Space");
+                }
+            }
+            using (Controls.IconButton labelled = new Controls.IconButton { Kind = Controls.IconKind.Settings, AccessibleLabel = "设置" })
+                Check(labelled.AccessibleName == "设置", "icon button dropped its accessible name");
+
+            // RoundButton：原先只认 Space
+            using (Controls.RoundButton round = new Controls.RoundButton { Text = "整理桌面" })
+            {
+                int clicks = 0;
+                round.Click += delegate { clicks++; };
+                PressAndRelease(round, Keys.Enter);
+                Check(clicks == 1, "round button ignored Enter");
+                PressAndRelease(round, Keys.Space);
+                Check(clicks == 2, "round button ignored Space");
+            }
+
+            // ToggleSwitch：原先没有悬停/按下反馈，也不能用键盘切换
+            using (Controls.ToggleSwitch toggle = new Controls.ToggleSwitch())
+            {
+                Check(toggle.TabStop, "toggle switch is not reachable by Tab");
+                toggle.Checked = false;
+                PressAndRelease(toggle, Keys.Space);
+                Check(toggle.Checked, "toggle switch ignored Space");
+                PressAndRelease(toggle, Keys.Enter);
+                Check(!toggle.Checked, "toggle switch ignored Enter");
+
+                Rectangle track = new Rectangle(0, 2, toggle.Width - 1, toggle.Height - 4);
+                using (Bitmap idle = new Bitmap(toggle.Width, toggle.Height))
+                using (Bitmap hot = new Bitmap(toggle.Width, toggle.Height))
+                {
+                    toggle.DrawToBitmap(idle, new Rectangle(Point.Empty, idle.Size));
+                    typeof(Controls.ToggleSwitch).GetField("_hover", Private).SetValue(toggle, true);
+                    toggle.Invalidate();
+                    toggle.DrawToBitmap(hot, new Rectangle(Point.Empty, hot.Size));
+                    Point sample = new Point(track.X + 4, track.Y + track.Height / 2);
+                    Check(idle.GetPixel(sample.X, sample.Y).ToArgb() != hot.GetPixel(sample.X, sample.Y).ToArgb(),
+                        "toggle switch shows no hover feedback");
+                }
+            }
+
+            // 顶栏控件的读屏器名称与 Tab 顺序
+            using (MainForm form = CategoryForm(new AppConfig()))
+            {
+                Control search = (Control)typeof(MainForm).GetField("search", Private).GetValue(form);
+                Control toggle = (Control)typeof(MainForm).GetField("viewToggle", Private).GetValue(form);
+                Control add = (Control)typeof(MainForm).GetField("addBtn", Private).GetValue(form);
+                Control organize = (Control)typeof(MainForm).GetField("organizeBtn", Private).GetValue(form);
+                Control settings = (Control)typeof(MainForm).GetField("settingsBtn", Private).GetValue(form);
+                Control close = (Control)typeof(MainForm).GetField("closeBtn", Private).GetValue(form);
+                Check(search.TabIndex < toggle.TabIndex && toggle.TabIndex < add.TabIndex
+                    && add.TabIndex < organize.TabIndex && organize.TabIndex < settings.TabIndex
+                    && settings.TabIndex < close.TabIndex, "top bar tab order does not follow the visual order");
+                Check(!string.IsNullOrEmpty(organize.AccessibleName) && !string.IsNullOrEmpty(settings.AccessibleName)
+                    && !string.IsNullOrEmpty(close.AccessibleName), "top bar buttons have no accessible name");
+                Label toggleLabel = (Label)typeof(MainForm).GetField("toggleLabel", Private).GetValue(form);
+                Check(!toggleLabel.TabStop, "the toggle caption steals a tab stop from the switch itself");
+            }
+
+            // 下拉菜单：同一个按钮已展开时再点一次是收起
+            using (MainForm form = CategoryForm(new AppConfig()))
+            {
+                Type t = typeof(MainForm);
+                Control organize = (Control)t.GetField("organizeBtn", Private).GetValue(form);
+                t.GetMethod("NoteMenuPress", Private).Invoke(form, new object[] { organize });
+                Check(!(bool)t.GetMethod("ConsumeMenuToggle", Private).Invoke(form, new object[] { organize }),
+                    "a first press was mistaken for a close");
+                using (MenuWindow menu = new MenuWindow(new List<MenuWindow.MenuItem>(), 180))
+                {
+                    t.GetMethod("TrackTopBarMenu", Private).Invoke(form, new object[] { menu, organize });
+                    t.GetMethod("NoteMenuPress", Private).Invoke(form, new object[] { organize });
+                    Check((bool)t.GetMethod("ConsumeMenuToggle", Private).Invoke(form, new object[] { organize }),
+                        "pressing the button of an open menu did not report a close");
+                    // 菜单已关闭后再按：不算收起
+                    menu.Close();
+                    t.GetMethod("NoteMenuPress", Private).Invoke(form, new object[] { organize });
+                    Check(!(bool)t.GetMethod("ConsumeMenuToggle", Private).Invoke(form, new object[] { organize }),
+                        "a closed menu was still treated as open");
+                }
+            }
+        }
+
+        /// <summary>模拟一次完整的按键按下与抬起。</summary>
+        private static void PressAndRelease(Control control, Keys key)
+        {
+            MethodInfo down = control.GetType().GetMethod("OnKeyDown", Private);
+            MethodInfo up = control.GetType().GetMethod("OnKeyUp", Private);
+            KeyEventArgs downArgs = new KeyEventArgs(key);
+            down.Invoke(control, new object[] { downArgs });
+            KeyEventArgs upArgs = new KeyEventArgs(key);
+            up.Invoke(control, new object[] { upArgs });
         }
 
         private static Color ShadowOuterPixel(float strength)

@@ -97,9 +97,9 @@ namespace AppManager
         public const int ListIconSize = 16;   // 列表小图标：与资源管理器一致，取 shell 16x16 原图不缩放
         public const int SidebarWidth = 200;
         // 顶栏双行：行1 标题+窗口按钮，行2 搜索/计数+视图切换+操作按钮
-        public const int TitleRowHeight = 34;    // 行1 高度
+        public const int TitleRowHeight = 38;    // 行1 高度：12.5pt 标题上下各留约 10px，不再顶到窗口上沿
         public const int ToolbarRowHeight = 50;  // 行2 高度
-        public const int TopBarHeight = TitleRowHeight + ToolbarRowHeight; // 顶栏总高 84
+        public const int TopBarHeight = TitleRowHeight + ToolbarRowHeight; // 顶栏总高 88
         public const int CardPadding = 12;
         public const int GridItemGap = 14;
         public const int GridItemWidth = 110;
