@@ -19,6 +19,7 @@ namespace AppManager
         // 队列任务结束时留下的结果提示（如集合导出）：由 StartNextImport 在队列状态更新后显示
         private Action pendingQueueReport;
         private readonly ThemedToolTip importTip = new ThemedToolTip();
+        private string adminAddTip;   // 以管理员身份运行时「添加」按钮的悬停提示；普通权限下为空
         private System.Windows.Forms.Timer importStatusTimer;
         private string importTipText;
         private DragProbe dragProbe;
@@ -1042,7 +1043,10 @@ namespace AppManager
             statusLabel.Click += delegate { if (importStatusShown) ShowImportHistory(); };
             statusDetail.Click += delegate { if (importStatusShown) ShowImportHistory(); };
             if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
-                importTip.SetToolTip(addBtn, "当前以管理员身份运行，资源管理器可能无法拖入；请以普通权限启动。仍可使用粘贴文件。");
+            {
+                adminAddTip = "当前以管理员身份运行，资源管理器可能无法拖入；请以普通权限启动。仍可使用粘贴文件。";
+                SyncAddButtonState();   // 「添加」按钮可用时才显示这条提示，置灰时显示不可添加的原因
+            }
         }
     }
 }

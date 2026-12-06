@@ -1120,7 +1120,7 @@ namespace AppManager
             addBtn.Size = new Size(76, 32);
             addBtn.AccessibleName = "添加";
             addBtn.TabIndex = 3;
-            addBtn.Visible = false;   // 仅在内置/自定义分类显示
+            addBtn.Visible = true;   // 常驻显示：可用与否用置灰表达，避免工具行宽度跳变
             addBtn.MouseDown += delegate { NoteMenuPress(addBtn); };
             addBtn.Click += OnAdd;
             Controls.Add(addBtn);
@@ -1569,6 +1569,7 @@ namespace AppManager
             sidebarItems = list;
             sidebar.SetItems(list);
             sidebar.SetActive(currentCategory);
+            SyncAddButtonState();   // 启动与部分刷新路径不经过 OnSidebarSelect：按钮外观在这里跟上当前分类
         }
 
         /// <summary>
@@ -1702,7 +1703,8 @@ namespace AppManager
             RestoreViewToggle(gm);   // 只恢复已记忆的偏好：不触发落盘（每次切换整库保存会清空条目路径缓存）
             grid.GridMode = gm;
             SyncHeaderStrip();
-            addBtn.Visible = CanEditCategory(key);
+            addBtn.Visible = true;   // 常驻显示：按钮时有时无会让工具行与播放器宽度跟着跳变
+            SyncAddButtonState();
             SyncCollectionSidebarVisibility();   // 集合侧边栏可见性先定，布局才能按宽度让位
             LayoutControls();
             RefreshGrid();
@@ -1750,6 +1752,17 @@ namespace AppManager
         private void SetCategoryGridMode(string cat, bool grid)
         {
             config.CategoryViewMode[cat] = grid;
+        }
+
+        /// <summary>
+        /// 「添加」按钮的可用外观与悬停提示：按钮常驻显示，只读/虚拟分类下置灰并说明原因，
+        /// 点击时给出同样的提示（置灰的按钮仍可点击，否则用户无从得知为什么不能添加）。
+        /// </summary>
+        private void SyncAddButtonState()
+        {
+            bool editable = CanEditCategory(currentCategory);
+            addBtn.Dimmed = !editable;
+            importTip.SetToolTip(addBtn, editable ? adminAddTip : "当前分类不支持添加");
         }
 
         /// <summary>
@@ -4654,9 +4667,9 @@ namespace AppManager
             return result;
         }
 
-        private void ShowMiniMusicCollections(Point screen)
+        /// <summary>迷你播放器可切换的曲目列表：全部音乐 + 「音乐」下的集合，按显示路径排序。</summary>
+        private List<KeyValuePair<string, string>> BuildMiniMusicLists()
         {
-            List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             List<KeyValuePair<string, string>> lists = new List<KeyValuePair<string, string>>();
             lists.Add(new KeyValuePair<string, string>("", "全部音乐"));
             List<ResourceCollection> collections = new List<ResourceCollection>();
@@ -4672,45 +4685,61 @@ namespace AppManager
                 string key = CollectionKeys.GetKey(collection);
                 lists.Add(new KeyValuePair<string, string>(key, CollectionKeys.DisplayPath(key)));
             }
+            return lists;
+        }
 
-            // 曲目列表（分页读库 + 逐个确认文件存在）在后台预取；子菜单展开时已就绪就直接显示，
-            // 未就绪显示“正在读取…”，读完后清掉占位，再次悬停即可看到。点击曲目播放的正是菜单展示的这份列表，下标不会错位。
-            Dictionary<string, List<string>> ready = new Dictionary<string, List<string>>();
-            Dictionary<string, MenuWindow.MenuItem> menuItems = new Dictionary<string, MenuWindow.MenuItem>();
-            foreach (KeyValuePair<string, string> list in lists)
+        /// <summary>
+        /// 播放列表弹层：扁平歌曲列表 + 搜索框，顶部可切换集合。曲目在后台查询（分页读库 + 逐个确认文件存在），
+        /// 点击的正是弹层展示的这份列表，下标不会错位。
+        /// </summary>
+        private void ShowMiniMusicCollections(Point screen)
+        {
+            MusicPlaylistPopup popup = new MusicPlaylistPopup();
+            popup.SetCollections(BuildMiniMusicLists());
+            popup.AnchorTo(screen);
+            popup.CollectionChosen += delegate(string key) { LoadPlaylistPopup(popup, key); };
+            popup.SongChosen += delegate(int index)
             {
-                string key = list.Key, name = list.Value;
-                if (key.Length > 0 && items.Count == 1) items.Add(MkSep());
-                MenuWindow.MenuItem item = MkMenu(name, delegate
-                {
-                    List<string> songs;
-                    if (ready.TryGetValue(key, out songs)) miniMusic.LoadPlaylist(songs, name, key, 0);
-                    else LoadMiniMusicCollection(key, name, 0);
-                });
-                item.SubItemsFactory = delegate
-                {
-                    List<string> songs;
-                    if (!ready.TryGetValue(key, out songs))
-                    {
-                        MenuWindow.MenuItem loading = MkMenu("正在读取…", null);
-                        loading.Disabled = true;
-                        return new List<MenuWindow.MenuItem> { loading };
-                    }
-                    return MiniMusicSongItems(key, name, songs, delegate(string k, string n, int index) { miniMusic.LoadPlaylist(songs, n, k, index); });
-                };
-                item.Checked = miniMusic.CollectionKey == key;
-                items.Add(item);
-                menuItems[key] = item;
-            }
-            QueryMiniMusicSongs(lists.ConvertAll(l => l.Key), delegate(string key, List<string> songs)
+                List<string> songs = popup.Songs;
+                if (index < 0 || index >= songs.Count) return;
+                miniMusic.LoadPlaylist(songs, popup.CollectionName, popup.CollectionKey, index);
+            };
+            popup.Show(this);
+            // 恢复出来的上次集合可能已经被删掉：找不到就退回全部音乐
+            string startKey = miniMusic.CollectionKey ?? string.Empty;
+            if (!popup.HasCollection(startKey)) startKey = string.Empty;
+            LoadPlaylistPopup(popup, startKey);
+        }
+
+        private int playlistGeneration;   // 只认最后一次播放列表查询，旧结果到达后丢弃
+
+        /// <summary>为播放列表弹层查询一个集合的曲目：读完后换入弹层，失败时把原因显示在弹层里而不是一直停在读取中。</summary>
+        private void LoadPlaylistPopup(MusicPlaylistPopup popup, string key)
+        {
+            string name = popup.NameOf(key);
+            int generation = ++playlistGeneration;
+            popup.ShowLoading(key, name);
+            QueryMiniMusicSongsCore(new List<string> { key }, delegate(string done, List<string> songs)
             {
-                ready[key] = songs;
-                menuItems[key].SubItems = null;   // 丢掉“正在读取…”占位，下次悬停重新生成
+                if (popup.IsDisposed || generation != playlistGeneration) return;
+                popup.SetSongs(songs, CurrentMiniMusicSongIndex(songs));
+            }, delegate(string message)
+            {
+                if (popup.IsDisposed || generation != playlistGeneration) return;
+                popup.ShowFailed(key, name, message);
             });
-            MenuWindow menu = new MenuWindow(items, 190);
-            screen.X -= menu.Width;
-            menu.Location = FixLocation(screen, menu.Size);
-            menu.Show(this);
+        }
+
+        /// <summary>正在播放的那首在 songs 里的下标；不在这个列表里返回 -1。</summary>
+        private int CurrentMiniMusicSongIndex(List<string> songs)
+        {
+            List<string> playing = miniMusic.SongPaths;
+            int index = miniMusic.CurrentIndex;
+            if (index < 0 || index >= playing.Count) return -1;
+            string path = playing[index];
+            for (int i = 0; i < songs.Count; i++)
+                if (string.Equals(songs[i], path, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
         }
 
         private void PlayDefaultMiniMusic()
@@ -4730,11 +4759,17 @@ namespace AppManager
             });
         }
 
+        private void QueryMiniMusicSongs(List<string> keys, Action<string, List<string>> loaded)
+        {
+            QueryMiniMusicSongsCore(keys, loaded, null);
+        }
+
         /// <summary>
         /// 依次查询多个曲目列表（"" 为全部音乐，其余为集合键）。界面线程只做内存筛选（扫描到的条目与分类归属），
-        /// 读库与 File.Exists 在后台；每个列表就绪后在界面线程回调。查询失败记日志并提示，不回调。
+        /// 读库与 File.Exists 在后台；每个列表就绪后在界面线程回调。查询失败记日志并提示，不回调 loaded；
+        /// failed 非空时再在界面线程回调一次（播放列表弹层用它显示失败原因）。
         /// </summary>
-        private void QueryMiniMusicSongs(List<string> keys, Action<string, List<string>> loaded)
+        private void QueryMiniMusicSongsCore(List<string> keys, Action<string, List<string>> loaded, Action<string> failed)
         {
             ConfigDatabase database = config.Database;
             bool showHidden = config.ShowHidden;
@@ -4757,7 +4792,11 @@ namespace AppManager
                     {
                         Paths.LogError(ex);
                         string message = ex.Message;
-                        RunOnUi(delegate { ShowNotice("读取音乐列表失败：" + message); });
+                        RunOnUi(delegate
+                        {
+                            ShowNotice("读取音乐列表失败：" + message);
+                            if (failed != null) failed(message);
+                        });
                         return;
                     }
                     string done = key;
@@ -4789,46 +4828,6 @@ namespace AppManager
             foreach (string path in extra)
                 if (!string.IsNullOrEmpty(path) && !seen.Contains(path) && File.Exists(path) && seen.Add(path)) songs.Add(path);
             return songs;
-        }
-
-        internal static List<MenuWindow.MenuItem> MiniMusicSongItems(
-            string key, string name, List<string> songs, Action<string, string, int> load)
-        {
-            List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
-            if (songs.Count == 0)
-            {
-                MenuWindow.MenuItem empty = MkMenu("集合中暂无音乐", null);
-                empty.Disabled = true;
-                items.Add(empty);
-                return items;
-            }
-            return MiniMusicSongItems(key, name, songs, 0, songs.Count, load);
-        }
-
-        private static List<MenuWindow.MenuItem> MiniMusicSongItems(
-            string key, string name, List<string> songs, int start, int count, Action<string, string, int> load)
-        {
-            const int pageSize = 16;
-            List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
-            if (count > pageSize)
-            {
-                int groupSize = count <= pageSize * pageSize ? pageSize : (count + pageSize - 1) / pageSize;
-                for (int groupStart = start; groupStart < start + count; groupStart += groupSize)
-                {
-                    int groupCount = Math.Min(groupSize, start + count - groupStart);
-                    string range = (groupStart + 1) + " - " + (groupStart + groupCount);
-                    items.Add(MkSubMenu(range, MiniMusicSongItems(key, name, songs, groupStart, groupCount, load)));
-                }
-                return items;
-            }
-            for (int i = start; i < start + count; i++)
-            {
-                int songIndex = i;
-                MenuWindow.MenuItem song = MkMenu(Path.GetFileNameWithoutExtension(songs[i]),
-                    delegate { load(key, name, songIndex); });
-                items.Add(song);
-            }
-            return items;
         }
 
         private void ExpandMiniMusicPlayer(int songIndex)
@@ -6055,6 +6054,11 @@ namespace AppManager
         /// </summary>
         private void OnAdd(object sender, EventArgs e)
         {
+            if (!CanEditCategory(currentCategory))
+            {
+                ShowNotice("当前分类不支持添加");   // 按钮常驻显示：置灰时点击给出原因
+                return;
+            }
             if (contentMode != SidebarControl.ContentMode.Website)
             {
                 PickSoftware();
@@ -6923,7 +6927,8 @@ namespace AppManager
                     RestoreViewToggle(GetCategoryGridMode(currentCategory));
                     grid.GridMode = GetCategoryGridMode(currentCategory);
                     SyncHeaderStrip();
-                    addBtn.Visible = !settingsOpen && CanEditCategory(currentCategory);
+                    addBtn.Visible = !settingsOpen;
+                    SyncAddButtonState();
                     LayoutControls();
                     ReloadLibrary();
                     BindSettingsPage();
@@ -7076,7 +7081,8 @@ namespace AppManager
             organizeBtn.Visible = show;
             viewToggle.Visible = show;
             toggleLabel.Visible = show;
-            addBtn.Visible = show && CanEditCategory(currentCategory);   // 「全部资源」等只读分类不显示
+            addBtn.Visible = show;
+            SyncAddButtonState();   // 「全部资源」等只读分类下置灰并提示，而不是消失
             if (collectionSidebar != null)
             {
                 collectionSidebarShown = show && CanShowCollectionSidebar;

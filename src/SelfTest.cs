@@ -114,7 +114,7 @@ namespace AppManager
             Case54_TakenDateVideoMvhd();
             Case55_MusicLyrics();
             Case56_MusicMetadata();
-            Case57_MusicMenuGrouping();
+            Case57_PlaylistFilterKeepsSongIndex();
             Case58_CategoryIconKeys();
             Case59_LyricsReadLimit();
             Case60_PathBoundaryNormalization();
@@ -1430,31 +1430,32 @@ namespace AppManager
             return result;
         }
 
-        private static void Case57_MusicMenuGrouping()
+        private static void Case57_PlaylistFilterKeepsSongIndex()
         {
-            Begin("57 音乐菜单分组有界且歌曲索引完整");
+            Begin("57 播放列表扁平化后筛选与下标映射正确");
             List<string> songs = new List<string>();
-            for (int i = 0; i < 300; i++) songs.Add(@"C:\music\" + i.ToString("000") + ".mp3");
-            int selected = -1;
-            List<MenuWindow.MenuItem> root = MainForm.MiniMusicSongItems("", "全部音乐", songs,
-                delegate(string key, string name, int index) { selected = index; });
-            int maxItems = 0;
-            List<MenuWindow.MenuItem> leaves = new List<MenuWindow.MenuItem>();
-            CollectMenuLeaves(root, leaves, ref maxItems);
-            if (leaves.Count > 0 && leaves[leaves.Count - 1].Action != null) leaves[leaves.Count - 1].Action();
-            bool ok = root.Count <= 16 && maxItems <= 16 && leaves.Count == songs.Count && selected == 299;
-            Assert(ok, "根分组=" + root.Count + " 最大菜单=" + maxItems + " 歌曲=" + leaves.Count + " 索引=" + selected);
-        }
-
-        private static void CollectMenuLeaves(List<MenuWindow.MenuItem> items,
-            List<MenuWindow.MenuItem> leaves, ref int maxItems)
-        {
-            maxItems = Math.Max(maxItems, items.Count);
-            foreach (MenuWindow.MenuItem item in items)
+            for (int i = 0; i < 878; i++) songs.Add(@"C:\music\" + i.ToString("000") + ".mp3");
+            songs.Add(@"C:\music\夜曲.mp3");
+            int last = songs.Count - 1;
+            List<int> all = MusicPlaylistPopup.FilterRows(songs, "");
+            List<int> hit = MusicPlaylistPopup.FilterRows(songs, "夜曲");
+            List<int> mixed = MusicPlaylistPopup.FilterRows(songs, "01");
+            List<int> none = MusicPlaylistPopup.FilterRows(songs, "不存在的歌");
+            bool filterOk = all.Count == songs.Count && all[0] == 0 && all[last] == last
+                && hit.Count == 1 && hit[0] == last
+                && mixed.Count > 0 && mixed[0] == 1 && mixed[mixed.Count - 1] < last
+                && none.Count == 0;
+            // 弹层按同一份列表展示：行号必须映射回完整歌单的下标，点哪首就播哪首
+            bool rowsOk;
+            using (MusicPlaylistPopup popup = new MusicPlaylistPopup())
             {
-                if (item.SubItems != null && item.SubItems.Count > 0) CollectMenuLeaves(item.SubItems, leaves, ref maxItems);
-                else leaves.Add(item);
+                popup.SetSongs(songs, last);
+                rowsOk = popup.Songs.Count == songs.Count && popup.RowCount == songs.Count
+                    && popup.SongIndexAtRow(0) == 0 && popup.SongIndexAtRow(last) == last
+                    && popup.SongIndexAtRow(-1) == -1 && popup.SongIndexAtRow(songs.Count) == -1;
             }
+            Assert(filterOk && rowsOk, "全部=" + all.Count + " 命中=" + hit.Count + " 命中下标=" + (hit.Count > 0 ? hit[0] : -1)
+                + " 无匹配=" + none.Count + " 行映射=" + rowsOk);
         }
 
         private static void Case58_CategoryIconKeys()

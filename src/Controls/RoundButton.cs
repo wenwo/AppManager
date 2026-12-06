@@ -15,6 +15,7 @@ namespace AppManager.Controls
         private bool _accent;
         private bool _danger;
         private bool _dropDown;
+        private bool _dimmed;
         private bool _hover;
         private bool _pressed;
         private UiIconKind? _icon;
@@ -39,6 +40,13 @@ namespace AppManager.Controls
         /// <summary>点了会弹出菜单（而不是直接执行动作）的按钮：文字右侧画一个向下的小箭头。</summary>
         [Category("外观")]
         public bool DropDown { get { return _dropDown; } set { _dropDown = value; Invalidate(); } }
+
+        /// <summary>
+        /// 外观按停用态绘制（灰底浅字、无悬停反馈），但控件仍然可用：
+        /// 停用的控件收不到鼠标消息，悬停提示与点击说明都发不出去，需要「现在不可用」又能解释原因的按钮用它。
+        /// </summary>
+        [Category("外观")]
+        public bool Dimmed { get { return _dimmed; } set { _dimmed = value; Invalidate(); } }
 
         [Category("外观")]
         public UiIconKind? Icon { get { return _icon; } set { _icon = value; Invalidate(); } }
@@ -91,9 +99,9 @@ namespace AppManager.Controls
             // 带下拉箭头时，文字和图标在箭头左边的区域里居中
             Rectangle content = r;
             if (_dropDown) content.Width = Math.Max(0, content.Width - DpiHelper.Scale(14, DpiHelper.ForControl(this)));
-            if (!Enabled)
+            if (!Enabled || _dimmed)
             {
-                // 停用：灰底、浅字，主按钮也一样，一眼能看出现在点不了
+                // 停用（或外观置灰）：灰底、浅字，主按钮也一样，一眼能看出现在点不了
                 using (SolidBrush b = new SolidBrush(Theme.SegmentBg)) Draw.FillRoundedRect(g, b, r, radius);
                 using (SolidBrush br = new SolidBrush(Theme.TextTertiary))
                 {

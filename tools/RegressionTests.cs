@@ -1712,15 +1712,30 @@ namespace AppManager
                 typeof(MainForm).GetField("contentMode", Private).SetValue(form, Controls.SidebarControl.ContentMode.Website);
                 Invoke(form, "OnSidebarSelect", "回归资源");
                 Control addButton = (Control)typeof(MainForm).GetField("addBtn", Private).GetValue(form);
-                Check(addButton.Visible, "add button hidden for an editable resource category");
+                Check(addButton.Visible && !AddButtonDimmed(addButton), "add button was not active for an editable resource category");
                 ClickConfirmation(delegate { Invoke(form, "DeleteCategory", "回归资源"); }, true);
                 Check(!config.ResourceCategories.Contains("回归资源"), "resource category was not removed");
                 Check(config.Collections.Count == 0, "collection definition survived category deletion");
                 Check(!File.Exists(cover), "managed collection cover was left behind");
                 Check(!config.CategoryViewMode.ContainsKey("回归资源"), "view mode survived category deletion");
-                Check(!addButton.Visible, "add button stayed visible after the current category was deleted");
+                // 「添加」常驻显示：只读分类下置灰并给出原因，而不是消失（消失会让工具行与播放器宽度跳变）
+                Check(addButton.Visible && AddButtonDimmed(addButton), "add button did not turn dimmed after the current category was deleted");
+                Check(AddButtonTip(form, addButton) == "当前分类不支持添加", "dimmed add button does not explain why it cannot add");
                 Check((string)typeof(MainForm).GetField("currentCategory", Private).GetValue(form) == "全部资源", "did not return to all resources");
             }
+        }
+
+        /// <summary>「添加」按钮当前是否按不可用外观绘制（按钮本身仍可点击，以便给出原因）。</summary>
+        private static bool AddButtonDimmed(Control addButton)
+        {
+            return (bool)typeof(Controls.RoundButton).GetProperty("Dimmed").GetValue(addButton, null);
+        }
+
+        /// <summary>「添加」按钮当前的悬停提示文本。</summary>
+        private static string AddButtonTip(MainForm form, Control addButton)
+        {
+            ToolTip tip = (ToolTip)typeof(MainForm).GetField("importTip", Private).GetValue(form);
+            return tip.GetToolTip(addButton);
         }
 
         private static void CustomCategoryAddRemove()
