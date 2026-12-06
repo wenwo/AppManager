@@ -902,12 +902,12 @@ namespace AppManager
                         new Rectangle(S(24), S(16), form.Width - S(48), S(30)));
                     Draw.DrawStringLeft(graphics, prompt, Theme.ButtonFont, titleBrush,
                         new Rectangle(S(24), S(54), form.Width - S(48), S(22)));
-                    Draw.DrawStringLeft(graphics, "图标", Theme.ButtonFont, titleBrush,
-                        new Rectangle(S(24), S(134), S(60), S(22)));
+                    Draw.DrawStringLeft(graphics, "当前图标", Theme.ButtonFont, titleBrush,
+                        new Rectangle(S(24), S(134), S(72), S(22)));
                 }
                 using (SolidBrush selectedBrush = new SolidBrush(Theme.TextSecondary))
                     Draw.DrawStringLeft(graphics, CategoryIcons.DisplayName(selected), Theme.BodyFont, selectedBrush,
-                        new Rectangle(S(76), S(134), S(160), S(22)));
+                        new Rectangle(S(88), S(134), S(160), S(22)));
                 for (int index = 0; index < CategoryIcons.PickerKinds.Length; index++)
                 {
                     Rectangle cell = CellBounds(index, DpiHelper.ForControl(form));

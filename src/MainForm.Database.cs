@@ -12,6 +12,7 @@ namespace AppManager
         private const int DatabasePageSize = 200;
         private string databaseContext;
         private int databasePageNumber;
+        private int databasePagerHover = -1;   // 悬停的分页按钮：-1 无，0 上一页，1 下一页
         private CatalogPage databasePage;
         private readonly List<CatalogPage> databaseCursors = new List<CatalogPage>();
         private readonly Dictionary<string, CatalogPage> databaseSummaries = new Dictionary<string, CatalogPage>();
@@ -311,7 +312,11 @@ namespace AppManager
         private bool LayoutDatabasePaging(Rectangle footer)
         {
             databasePrevious = databaseNext = Rectangle.Empty;
-            if (config.Database == null || databasePage == null || settingsOpen || !grid.Visible || categoryTotal <= DatabasePageSize) return false;
+            if (config.Database == null || databasePage == null || settingsOpen || !grid.Visible || categoryTotal <= DatabasePageSize)
+            {
+                databasePagerHover = -1;
+                return false;
+            }
             databaseNext = new Rectangle(footer.Right - Dpi(90), footer.Top + Dpi(6), Dpi(76), footer.Height - Dpi(12));
             databasePrevious = new Rectangle(databaseNext.Left - Dpi(90), databaseNext.Top, Dpi(76), databaseNext.Height);
             return true;
@@ -331,11 +336,47 @@ namespace AppManager
             bool hasPrevious = databasePageNumber > 0;
             bool hasNext = (databasePageNumber + 1L) * DatabasePageSize < categoryTotal;
             using (Brush enabled = new SolidBrush(Theme.TextPrimary))
-            using (Brush disabled = new SolidBrush(Theme.TextSecondary))
+            using (Brush disabled = new SolidBrush(Theme.TextTertiary))
             {
-                Draw.DrawStringLeft(graphics, "上一页", Theme.ButtonFont, hasPrevious ? enabled : disabled, databasePrevious);
-                Draw.DrawStringLeft(graphics, "下一页", Theme.ButtonFont, hasNext ? enabled : disabled, databaseNext);
+                PaintDatabasePagingButton(graphics, databasePrevious, "上一页", hasPrevious, databasePagerHover == 0, enabled, disabled);
+                PaintDatabasePagingButton(graphics, databaseNext, "下一页", hasNext, databasePagerHover == 1, enabled, disabled);
             }
+        }
+
+        /// <summary>分页按钮：不可用时用更浅的禁用色，悬停时加一层底色，和底部其它按钮的反馈保持一致。</summary>
+        private void PaintDatabasePagingButton(Graphics graphics, Rectangle bounds, string text, bool enabled, bool hover, Brush enabledBrush, Brush disabledBrush)
+        {
+            if (bounds.IsEmpty) return;
+            if (enabled && hover)
+            {
+                Rectangle background = Rectangle.Inflate(bounds, -Dpi(2), -Dpi(4));
+                using (SolidBrush fill = new SolidBrush(Theme.RowHover))
+                    Draw.FillRoundedRect(graphics, fill, background, Dpi(Theme.RadiusControl));
+            }
+            Draw.DrawStringLeft(graphics, text, Theme.ButtonFont, enabled ? enabledBrush : disabledBrush, bounds);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            UpdateDatabasePagerHover(e.Location);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            UpdateDatabasePagerHover(Point.Empty);
+        }
+
+        /// <summary>记录光标落在哪个分页按钮上，只重绘底栏，避免整个内容区闪烁。</summary>
+        private void UpdateDatabasePagerHover(Point location)
+        {
+            int hover = -1;
+            if (!databasePrevious.IsEmpty && databasePrevious.Contains(location)) hover = 0;
+            else if (!databaseNext.IsEmpty && databaseNext.Contains(location)) hover = 1;
+            if (hover == databasePagerHover) return;
+            databasePagerHover = hover;
+            InvalidateContentFooter();
         }
 
         private bool HandleDatabasePaging(MouseEventArgs e)

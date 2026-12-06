@@ -644,10 +644,25 @@ namespace AppManager
                 collectionSidebar.ScrollByWheel(delta);
                 return true;   // 已消费：避免主内容区同时滚动
             }
-            if (!sidebarVisible) return false;
-            if (!sidebar.RectangleToScreen(sidebar.ClientRectangle).Contains(screen)) return false;
-            sidebar.ScrollByWheel(delta);
-            return true;
+            // 光标悬停分类栏时滚动分类列表
+            if (sidebarVisible && sidebar.RectangleToScreen(sidebar.ClientRectangle).Contains(screen))
+            {
+                sidebar.ScrollByWheel(delta);
+                return true;
+            }
+            // 焦点在侧栏而光标在主内容区：系统把滚轮发给焦点控件（侧栏），侧栏不处理，
+            // 这里转给光标下的控件，否则点击分类后主内容区就滚不动了
+            if ((sidebarVisible && m.HWnd == sidebar.Handle) || (colVisible && m.HWnd == collectionSidebar.Handle))
+            {
+                Control under = GetChildAtPoint(PointToClient(screen));
+                if (ReferenceEquals(under, headerStrip)) under = grid;   // 表头条只是盖在网格顶部，滚轮仍归网格
+                if (under != null && under.IsHandleCreated && under.Handle != m.HWnd)
+                {
+                    SendMessage(under.Handle, m.Msg, m.WParam, m.LParam);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool StartResizeFromChild(IntPtr source, Point screen)
@@ -698,6 +713,12 @@ namespace AppManager
             for (Control control = Control.FromHandle(source); control != null; control = control.Parent)
                 if (ReferenceEquals(control, this)) return true;
             return false;
+        }
+
+        /// <summary>键盘焦点是否在导航栏（分类栏或集合栏）上：点击分类/集合行后为 true。</summary>
+        private bool RailHasFocus()
+        {
+            return (sidebar != null && sidebar.Focused) || (collectionSidebar != null && collectionSidebar.Focused);
         }
 
         private static Cursor ResizeCursor(int hit)
@@ -7442,6 +7463,10 @@ namespace AppManager
                 collectionSidebar.CancelInternalDrag();
                 return true;
             }
+            // 点击分类/集合行后焦点落在侧栏：Enter 启动、Delete 移除仍然作用于网格，
+            // 否则「点分类 → Enter 启动 / Delete 移除」这套既有操作会因为焦点转移而失效
+            if ((keyData == Keys.Return || keyData == Keys.Delete) && RailHasFocus()
+                && grid != null && grid.Visible && grid.HandleKey(keyData)) return true;
             if (keyData == (Keys.Control | Keys.F))
             {
                 search.Focus();
@@ -7468,8 +7493,9 @@ namespace AppManager
             }
             if (keyData == (Keys.Control | Keys.V) && PasteImportFiles()) return true;
             // Ctrl+C / Ctrl+X：网格内复制/剪切选中条目的实体文件（可在资源管理器/桌面/聊天窗口粘贴）
+            // 焦点在侧栏时同样生效：点击分类后不打断「点分类 → Ctrl+C 复制」
             if ((keyData == (Keys.Control | Keys.C) || keyData == (Keys.Control | Keys.X))
-                && grid.Focused && grid.SelectedApps.Count > 0)
+                && (grid.Focused || RailHasFocus()) && grid.SelectedApps.Count > 0)
             {
                 PutItemsOnClipboard(grid.SelectedApps, keyData == (Keys.Control | Keys.X));
                 return true;

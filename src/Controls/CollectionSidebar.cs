@@ -53,6 +53,8 @@ namespace AppManager.Controls
         private string activeKey = string.Empty;
         private int hoverIndex = -1;
         private bool hoverFooter;
+        private bool pressedFooter;             // 底部「新建集合」按下
+        private bool pressedCollapse;           // 折叠按钮按下
         private int scrollOffset;
         private bool scrollbarHot;
         private bool scrollDragging;
@@ -464,7 +466,7 @@ namespace AppManager.Controls
             // 标题 + 表头下缘分隔线：表头文字与列表表头、左侧首个分类垂直居中于同一水平线
             if (!collapsed)
                 Draw.DrawStringLeft(g, "集合", Theme.WindowTitleFont, textBrush,
-                    new Rectangle(PadX + 4, 0, Math.Max(0, CollapseRect.Left - PadX - 10), HeaderH));
+                    new Rectangle(PadX + Dpi(4), 0, Math.Max(0, CollapseRect.Left - PadX - Dpi(10)), HeaderH));
             PaintCollapseButton(g);
             using (Pen sep = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(sep, 0, HeaderH - 1, ClientSize.Width, HeaderH - 1);
@@ -495,8 +497,9 @@ namespace AppManager.Controls
         {
             get
             {
-                int x = collapsed ? (ClientSize.Width - 26) / 2 : ClientSize.Width - 34;
-                return new Rectangle(x, 5, 26, 26);
+                int size = Dpi(26);
+                int x = collapsed ? (ClientSize.Width - size) / 2 : ClientSize.Width - Dpi(34);
+                return new Rectangle(x, (HeaderH - size) / 2, size, size);
             }
         }
 
@@ -504,7 +507,7 @@ namespace AppManager.Controls
         {
             if (hoverCollapse)
             {
-                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
+                using (SolidBrush hover = new SolidBrush(pressedCollapse ? Theme.NavSegmentBg : Theme.NavHover))
                     Draw.FillRoundedRect(g, hover, CollapseRect, Dpi(Theme.RadiusControl));
             }
             Draw.DrawIcon(g, collapsed ? UiIconKind.PanelLeftOpen : UiIconKind.PanelLeftClose,
@@ -550,7 +553,7 @@ namespace AppManager.Controls
             }
             else
             {
-                using (GraphicsPath cp = Draw.RoundedPath(cover, 7))
+                using (GraphicsPath cp = Draw.RoundedPath(cover, Dpi(Theme.RadiusControl)))
                 {
                     g.FillPath(cardBrush, cp);
                     GraphicsState cs = g.Save();
@@ -561,12 +564,15 @@ namespace AppManager.Controls
                 }
             }
 
-            Rectangle textRect = new Rectangle(cover.Right + CoverGap, r.Y, r.Right - cover.Right - CoverGap - 8, r.Height);
+            Rectangle textRect = new Rectangle(cover.Right + CoverGap, r.Y, r.Right - cover.Right - CoverGap - Dpi(8), r.Height);
             Draw.DrawStringLeft(g, item.Name, Theme.NavigationFont,
                 active ? accentBrush : textBrush, textRect);
+            // 键盘焦点环：只在侧栏持有焦点时画，和「选中」区分开（与分类栏同一套画法）
             if (Focused && active)
-                ControlPaint.DrawFocusRectangle(g, new Rectangle(r.X + 2, r.Y + 2, r.Width - 4, r.Height - 4),
-                    Theme.TextPrimary, Color.Empty);
+            {
+                using (Pen ring = new Pen(Theme.Accent, 1))
+                    Draw.DrawRoundedRect(g, ring, r, Radius);
+            }
         }
 
         private void PaintInternalDrop(Graphics g)
@@ -663,13 +669,13 @@ namespace AppManager.Controls
         {
             Draw.FillRoundedRect(g, cardBrush, r, Dpi(Theme.RadiusControl));
             SolidBrush b = active ? accentBrush : subBrush;
-            int s = 6, gap = 3;
+            int s = Dpi(6), gap = Dpi(3);
             int left = r.X + (r.Width - (s * 2 + gap)) / 2;
             int top = r.Y + (r.Height - (s * 2 + gap)) / 2;
-            Draw.FillRoundedRect(g, b, new Rectangle(left, top, s, s), 2);
-            Draw.FillRoundedRect(g, b, new Rectangle(left + s + gap, top, s, s), 2);
-            Draw.FillRoundedRect(g, b, new Rectangle(left, top + s + gap, s, s), 2);
-            Draw.FillRoundedRect(g, b, new Rectangle(left + s + gap, top + s + gap, s, s), 2);
+            Draw.FillRoundedRect(g, b, new Rectangle(left, top, s, s), Dpi(2));
+            Draw.FillRoundedRect(g, b, new Rectangle(left + s + gap, top, s, s), Dpi(2));
+            Draw.FillRoundedRect(g, b, new Rectangle(left, top + s + gap, s, s), Dpi(2));
+            Draw.FillRoundedRect(g, b, new Rectangle(left + s + gap, top + s + gap, s, s), Dpi(2));
         }
 
         /// <summary>等比裁剪填满缩略图（居中裁剪，类似 CSS cover）。</summary>
@@ -696,21 +702,22 @@ namespace AppManager.Controls
         {
             g.FillRectangle(chipBrush, r);
             int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-            g.DrawEllipse(placeholderPen, cx - 7, cy - 6, 4, 4);
+            int sun = Dpi(4);
+            g.DrawEllipse(placeholderPen, cx - Dpi(7), cy - Dpi(6), sun, sun);
             using (GraphicsPath m = new GraphicsPath())
             {
-                m.AddLine(cx - 9, cy + 5, cx - 3, cy - 3);
-                m.AddLine(cx - 3, cy - 3, cx + 1, cy + 1);
-                m.AddLine(cx + 1, cy + 1, cx + 4, cy - 2);
-                m.AddLine(cx + 4, cy - 2, cx + 9, cy + 5);
+                m.AddLine(cx - Dpi(9), cy + Dpi(5), cx - Dpi(3), cy - Dpi(3));
+                m.AddLine(cx - Dpi(3), cy - Dpi(3), cx + Dpi(1), cy + Dpi(1));
+                m.AddLine(cx + Dpi(1), cy + Dpi(1), cx + Dpi(4), cy - Dpi(2));
+                m.AddLine(cx + Dpi(4), cy - Dpi(2), cx + Dpi(9), cy + Dpi(5));
                 g.DrawPath(placeholderPen, m);
             }
         }
 
         private void PaintScrollBar(Graphics g)
         {
-            Rectangle track = new Rectangle(ClientSize.Width - ScrollBarW - 3, ListTop, ScrollBarW, ViewportHeight);
-            int thumbH = Math.Max(18, (int)((long)ViewportHeight * ViewportHeight / (items.Count * RowH)));
+            Rectangle track = ScrollTrackRect();
+            int thumbH = ScrollThumbHeight();
             int travel = track.Height - thumbH;
             int y = travel > 0 ? track.Y + (int)((long)scrollOffset * travel / MaxScroll) : track.Y;
             bool thumbHot = scrollbarHot || scrollDragging;   // 指针在滚动条上或正在拖动：滑块加深
@@ -724,16 +731,18 @@ namespace AppManager.Controls
             int footY = ClientSize.Height - FooterH;
             using (Pen p = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(p, PadX, footY, ClientSize.Width - PadX, footY);
-            Rectangle footRect = new Rectangle(PadX, footY + 4, ClientSize.Width - PadX * 2, FooterH - 8);
+            Rectangle footRect = new Rectangle(PadX, footY + Dpi(4), ClientSize.Width - PadX * 2, FooterH - Dpi(8));
             if (hoverFooter)
             {
-                using (SolidBrush b = new SolidBrush(Theme.NavHover))
+                using (SolidBrush b = new SolidBrush(pressedFooter ? Theme.NavSegmentBg : Theme.NavHover))
                     Draw.FillRoundedRect(g, b, footRect, Radius);
             }
+            int iconSize = Dpi(18);
             Draw.DrawIcon(g, UiIconKind.Add,
-                new Rectangle(footRect.X + 7, footRect.Y + (footRect.Height - 18) / 2, 18, 18), Theme.IconColor, DpiHelper.ForControl(this));
+                new Rectangle(footRect.X + Dpi(7), footRect.Y + (footRect.Height - iconSize) / 2, iconSize, iconSize),
+                Theme.IconColor, DpiHelper.ForControl(this));
             Draw.DrawStringLeft(g, createSubfolder ? "新建子集合" : "新建集合", Theme.ButtonFont, textBrush,
-                new Rectangle(footRect.X + 32, footRect.Y, footRect.Width - 36, footRect.Height));
+                new Rectangle(footRect.X + Dpi(32), footRect.Y, footRect.Width - Dpi(36), footRect.Height));
         }
 
         // ===== 集合内部拖动 =====
@@ -919,14 +928,30 @@ namespace AppManager.Controls
             hoverCollapse = false;
             scrollbarHot = false;
             arrowHoverIndex = -1;
+            ClearPressed();
             if (dirty) Invalidate();
+        }
+
+        /// <summary>松开或离开时清掉按下态；按下期间指针移出目标时由悬停态自然不再高亮。</summary>
+        private void ClearPressed()
+        {
+            if (!pressedFooter && !pressedCollapse) return;
+            pressedFooter = false;
+            pressedCollapse = false;
+            Invalidate();
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (collapsed || CollapseRect.Contains(e.Location)) return;
+            if (CollapseRect.Contains(e.Location))
+            {
+                pressedCollapse = true;
+                Invalidate();
+                return;
+            }
+            if (collapsed) return;
             if (IndexAt(e.Y) >= 0) Focus();
             if (MaxScroll > 0 && ScrollHitRect().Contains(e.Location))
             {
@@ -944,7 +969,12 @@ namespace AppManager.Controls
                 }
                 return;
             }
-            if (e.Y >= ClientSize.Height - FooterH) return;
+            if (e.Y >= ClientSize.Height - FooterH)
+            {
+                pressedFooter = true;
+                Invalidate();
+                return;
+            }
             int index = IndexAt(e.Y);
             if (index < 0 || index >= items.Count) return;
             Item item = items[index];
@@ -965,6 +995,7 @@ namespace AppManager.Controls
             try
             {
                 base.OnMouseUp(e);
+                ClearPressed();
                 if (scrollDragging)
                 {
                     scrollDragging = false;
@@ -1215,7 +1246,7 @@ namespace AppManager.Controls
 
         private Rectangle ScrollTrackRect()
         {
-            return new Rectangle(ClientSize.Width - ScrollBarW - 3, ListTop, ScrollBarW, ViewportHeight);
+            return new Rectangle(ClientSize.Width - ScrollBarW - Dpi(3), ListTop, ScrollBarW, ViewportHeight);
         }
 
         private Rectangle ScrollHitRect()
@@ -1225,7 +1256,7 @@ namespace AppManager.Controls
 
         private int ScrollThumbHeight()
         {
-            return Math.Max(18, (int)((long)ViewportHeight * ViewportHeight / Math.Max(1, items.Count * RowH)));
+            return Math.Max(Dpi(18), (int)((long)ViewportHeight * ViewportHeight / Math.Max(1, items.Count * RowH)));
         }
 
         private Rectangle ScrollThumbRect()

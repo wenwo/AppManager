@@ -58,8 +58,8 @@ namespace AppManager
         public static readonly Color StatusBarBg = Color.FromArgb(250, 251, 252);
         public static readonly Color TooltipBg = Color.FromArgb(235, 30, 30, 32); // 悬浮信息卡深底
         // 自绘细滚动条的滑块：平时浅，指针移上去或拖动时加深
-        public static readonly Color ScrollThumb = Color.FromArgb(80, 60, 60, 67);
-        public static readonly Color ScrollThumbHot = Color.FromArgb(150, 60, 60, 67);
+        public static readonly Color ScrollThumb = Color.FromArgb(115, 60, 60, 67);
+        public static readonly Color ScrollThumbHot = Color.FromArgb(195, 60, 60, 67);
 
         // 菜单：白底 + 分隔线色描边（MenuWindow.OnPaint 内绘制），与底层内容形成清晰边界
         public static readonly Color MenuBg = Color.White;

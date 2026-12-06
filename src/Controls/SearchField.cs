@@ -101,7 +101,8 @@ namespace AppManager.Controls
 
         private void UpdatePlaceholder()
         {
-            placeholderLabel.Visible = string.IsNullOrEmpty(box.Text) && !box.Focused;
+            // 有输入才隐藏：聚焦但还没输入时保留提示，否则像添加页这种打开即聚焦搜索框的界面看不到「能搜什么」
+            placeholderLabel.Visible = string.IsNullOrEmpty(box.Text);
         }
 
         private void UpdateClearButton()

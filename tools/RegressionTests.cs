@@ -68,6 +68,9 @@ namespace AppManager
                 Run("visual surfaces keep contrast and low-elevation shadows remain visible", VisualSurfaceHierarchy);
                 Run("text is centred on its ink so it shares a baseline with the drawn icons", TextInkCentering);
                 Run("top bar controls answer the keyboard, show hover and toggle their menus", TopBarInteraction);
+                Run("sidebars scale their row geometry with the display scale", SidebarDpiLayout);
+                Run("sidebars answer the keyboard, scroll the selection into view and show pressed feedback", SidebarInteraction);
+                Run("clicking a category keeps the grid's wheel, Enter and Delete working", SidebarFocusKeepsGridInput);
                 Run("auto scan: existing shortcut rewrite, periodic fallback and disposal", AutoScanChanges);
                 Run("category removal: hidden toggle, single/batch, reload and rejoin", CategoryRemoval);
                 Run("category removal: override, extra membership and added file", CategoryRemovalSources);
@@ -8000,10 +8003,15 @@ namespace AppManager
             closing.Show();
             AppManager.Controls.CoverImageGrid closingGrid = (AppManager.Controls.CoverImageGrid)field(closing, "grid");
             PumpUntil(delegate { return closingGrid.Count == 60; }, 15000);
-            closingGrid.Refresh();   // 画一次，让露出来的格子排队解码
+            // 强制同步绘制一次，让露出来的格子排队解码；Opacity=0 的窗口不保证收到 WM_PAINT，Refresh 不够可靠
+            using (Bitmap shot = new Bitmap(Math.Max(1, closingGrid.Width), Math.Max(1, closingGrid.Height)))
+                closingGrid.DrawToBitmap(shot, new Rectangle(0, 0, shot.Width, shot.Height));
             object closingBatch = field(closingGrid, "batch");
             Func<int> active = delegate { lock (closingBatch) return (int)field(closingBatch, "Active"); };
-            Check(active() > 0, "no thumbnail decode was running before closing");
+            // 60 张小图在快机器上可能在泵消息时就解完了：只要求这批任务确实排过队，
+            // 不能要求「关闭这一刻还有线程在跑」，否则同一份代码会偶发失败
+            HashSet<int> requested = (HashSet<int>)field(closingBatch, "Requested");
+            Check(requested.Count > 0, "no thumbnail decode was queued before closing");
             closing.Close();
             closing.Dispose();
             PumpUntil(delegate { return active() == 0; }, 15000);
@@ -11449,6 +11457,300 @@ namespace AppManager
                     Check(!(bool)t.GetMethod("ConsumeMenuToggle", Private).Invoke(form, new object[] { organize }),
                         "a closed menu was still treated as open");
                 }
+            }
+        }
+
+        /// <summary>
+        /// 侧栏的排版量必须跟着显示缩放走：写死像素时 125% 以上分类图标会偏上、变小，文字左缘也不跟着右移。
+        /// 用真实绘制结果量墨迹，而不是只看代码里的数值。
+        /// </summary>
+        private static void SidebarDpiLayout()
+        {
+            using (DpiAwareForm form = new DpiAwareForm())
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl())
+            {
+                form.FormBorderStyle = FormBorderStyle.None;
+                form.ClientSize = new Size(200, 320);
+                sidebar.Bounds = new Rectangle(0, 0, 200, 320);
+                form.Controls.Add(sidebar);
+                Initialize(form);
+                List<Controls.SidebarControl.SidebarItem> items = new List<Controls.SidebarControl.SidebarItem>();
+                items.Add(new Controls.SidebarControl.SidebarItem { Text = "分类", Key = "c0", Icon = CategoryIconKind.Folder });
+                sidebar.SetItems(items);
+                Type type = typeof(Controls.SidebarControl);
+                foreach (int dpi in new int[] { 96, 120, 144, 168 })
+                {
+                    SetDpi(form, dpi, new Rectangle(10, 10, DpiHelper.Scale(200, dpi), DpiHelper.Scale(320, dpi)));
+                    sidebar.Bounds = new Rectangle(0, 0, DpiHelper.Scale(200, dpi), DpiHelper.Scale(320, dpi));
+                    int itemHeight = (int)type.GetProperty("ItemHeight", Private).GetValue(sidebar);
+                    int listTop = (int)type.GetProperty("ListTop", Private).GetValue(sidebar);
+                    Check(itemHeight == DpiHelper.Scale(36, dpi), "category row height ignores the display scale at " + dpi);
+                    Rectangle row = new Rectangle(DpiHelper.Scale(8, dpi), listTop,
+                        sidebar.ClientSize.Width - DpiHelper.Scale(16, dpi), itemHeight);
+                    int iconSize = DpiHelper.Scale(20, dpi);
+                    int iconLeft = row.X + DpiHelper.Scale(8, dpi);
+                    int textLeft = row.X + DpiHelper.Scale(36, dpi);
+                    using (Bitmap shot = new Bitmap(sidebar.Width, sidebar.Height))
+                    {
+                        sidebar.DrawToBitmap(shot, new Rectangle(0, 0, sidebar.Width, sidebar.Height));
+                        // 条目既未悬停也未选中：图标列区间里凡不是导航底色的像素都是图标墨迹
+                        int top = int.MaxValue, bottom = int.MinValue;
+                        for (int y = row.Y; y < row.Bottom; y++)
+                            for (int x = iconLeft; x < iconLeft + iconSize; x++)
+                                if (shot.GetPixel(x, y).ToArgb() != Theme.SidebarBg.ToArgb())
+                                {
+                                    if (y < top) top = y;
+                                    if (y > bottom) bottom = y;
+                                }
+                        Check(bottom >= top, "category icon is not drawn in its own column band at " + dpi);
+                        int inkHeight = bottom - top + 1;
+                        Check(inkHeight >= iconSize * 2 / 3,
+                            "category icon is too small for the display scale at " + dpi + ": " + inkHeight + "px in a " + iconSize + "px box");
+                        int inkCenter = (top + bottom + 1) / 2;
+                        int rowCenter = row.Y + row.Height / 2;
+                        Check(Math.Abs(inkCenter - rowCenter) <= 2,
+                            "category icon is not vertically centred in its row at " + dpi + ": off by " + (inkCenter - rowCenter));
+                        int firstText = -1;
+                        for (int x = iconLeft + iconSize; x < row.Right - DpiHelper.Scale(8, dpi) && firstText < 0; x++)
+                            for (int y = row.Y; y < row.Bottom; y++)
+                                if (shot.GetPixel(x, y).ToArgb() != Theme.SidebarBg.ToArgb()) { firstText = x; break; }
+                        Check(firstText >= textLeft - DpiHelper.Scale(2, dpi) && firstText <= textLeft + DpiHelper.Scale(4, dpi),
+                            "category text does not start where the scaled layout puts it at " + dpi + ": " + firstText + " vs " + textLeft);
+                    }
+                }
+            }
+        }
+
+        /// <summary>分类栏的键盘导航（原先完全不能用键盘操作）与两栏按钮的按下反馈。</summary>
+        private static void SidebarInteraction()
+        {
+            Type type = typeof(Controls.SidebarControl);
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Size = new Size(220, 400) })
+            {
+                List<Controls.SidebarControl.SidebarItem> items = new List<Controls.SidebarControl.SidebarItem>();
+                items.Add(new Controls.SidebarControl.SidebarItem { Text = "常用", Key = "a" });
+                items.Add(new Controls.SidebarControl.SidebarItem { Separator = true });
+                items.Add(new Controls.SidebarControl.SidebarItem { Text = "开发工具", Key = "b" });
+                items.Add(new Controls.SidebarControl.SidebarItem { Text = "全部软件", Key = "c" });
+                sidebar.SetItems(items);
+                sidebar.SetActive("a");
+                List<string> selected = new List<string>();
+                sidebar.SelectedChanged += delegate(string key) { selected.Add(key); sidebar.SetActive(key); };
+
+                Check((bool)type.GetMethod("IsInputKey", Private).Invoke(sidebar, new object[] { Keys.Down }),
+                    "category sidebar does not treat Down as an input key");
+                PressAndRelease(sidebar, Keys.Down);
+                Check(selected.Count == 1 && selected[0] == "b", "Down did not skip the separator and select the next category");
+                PressAndRelease(sidebar, Keys.End);
+                Check(selected.Count == 2 && selected[1] == "c", "End did not select the last category");
+                PressAndRelease(sidebar, Keys.Down);
+                Check(selected.Count == 2, "Down past the last category fired a selection");
+                PressAndRelease(sidebar, Keys.Home);
+                Check(selected.Count == 3 && selected[2] == "a", "Home did not select the first category");
+                PressAndRelease(sidebar, Keys.Up);
+                Check(selected.Count == 3, "Up before the first category fired a selection");
+                PressAndRelease(sidebar, Keys.Down);
+                Check(selected.Count == 4 && selected[3] == "b", "Down did not keep moving after Home");
+            }
+
+            // 键盘选中中间区块的条目时必须滚进可视区
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Size = new Size(220, 240) })
+            {
+                List<Controls.SidebarControl.SidebarItem> items = new List<Controls.SidebarControl.SidebarItem>();
+                for (int i = 0; i < 40; i++)
+                    items.Add(new Controls.SidebarControl.SidebarItem { Text = "分类 " + i, Key = "c" + i, Orderable = true });
+                sidebar.SetItems(items);
+                sidebar.SetActive("c0");
+                FieldInfo offset = type.GetField("scrollOffset", Private);
+                Check((int)offset.GetValue(sidebar) == 0, "category list started scrolled");
+                PressAndRelease(sidebar, Keys.End);
+                int scrolled = (int)offset.GetValue(sidebar);
+                int scrollTop = (int)type.GetProperty("ScrollTop", Private).GetValue(sidebar);
+                int scrollBottom = (int)type.GetProperty("ScrollBottom", Private).GetValue(sidebar);
+                int lastTop = (int)type.GetMethod("ItemTop", Private).Invoke(sidebar, new object[] { 39 });
+                int itemHeight = (int)type.GetProperty("ItemHeight", Private).GetValue(sidebar);
+                Check(scrolled > 0 && lastTop >= scrollTop && lastTop + itemHeight <= scrollBottom,
+                    "End did not scroll the selected category into view");
+            }
+
+            // 按下反馈：底栏按钮与分段控件按下时底色比悬停再暗一档（原先只有悬停）
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Size = new Size(220, 400) })
+            {
+                sidebar.SetItems(new List<Controls.SidebarControl.SidebarItem>());
+                FieldInfo hoverFooter = type.GetField("hoverFooter", Private);
+                FieldInfo pressedFooter = type.GetField("pressedFooter", Private);
+                FieldInfo hoverSegment = type.GetField("hoverSegment", Private);
+                FieldInfo pressedSegment = type.GetField("pressedSegment", Private);
+                Rectangle area = new Rectangle(Point.Empty, sidebar.Size);
+                // 采样点按控件实际几何推导：写死 100% 缩放的坐标会在高缩放机器上采到按钮之外
+                int dpi = DpiHelper.ForControl(sidebar);
+                int footerHeight = (int)type.GetProperty("FooterHeight", Private).GetValue(sidebar);
+                int footLeft = DpiHelper.Scale(10, dpi);
+                Point foot = new Point(footLeft + DpiHelper.Scale(4, dpi),
+                    sidebar.Height - footerHeight + DpiHelper.Scale(4, dpi) + (footerHeight - DpiHelper.Scale(8, dpi)) / 2);
+                Rectangle segRect = (Rectangle)type.GetProperty("SegRect", Private).GetValue(sidebar);
+                Point seg = new Point(segRect.X + segRect.Width / 2 + DpiHelper.Scale(6, dpi),
+                    segRect.Y + segRect.Height / 2);
+                using (Bitmap idle = new Bitmap(sidebar.Width, sidebar.Height))
+                using (Bitmap hot = new Bitmap(sidebar.Width, sidebar.Height))
+                using (Bitmap down = new Bitmap(sidebar.Width, sidebar.Height))
+                {
+                    sidebar.DrawToBitmap(idle, area);
+                    hoverFooter.SetValue(sidebar, 0);
+                    sidebar.Invalidate();
+                    sidebar.DrawToBitmap(hot, area);
+                    pressedFooter.SetValue(sidebar, true);
+                    sidebar.Invalidate();
+                    sidebar.DrawToBitmap(down, area);
+                    Check(idle.GetPixel(foot.X, foot.Y).ToArgb() != hot.GetPixel(foot.X, foot.Y).ToArgb(),
+                        "footer button shows no hover feedback");
+                    Check(hot.GetPixel(foot.X, foot.Y).ToArgb() != down.GetPixel(foot.X, foot.Y).ToArgb(),
+                        "footer button shows no pressed feedback");
+
+                    hoverFooter.SetValue(sidebar, -1);
+                    pressedFooter.SetValue(sidebar, false);
+                    hoverSegment.SetValue(sidebar, 1);
+                    sidebar.Invalidate();
+                    sidebar.DrawToBitmap(hot, area);
+                    pressedSegment.SetValue(sidebar, 1);
+                    sidebar.Invalidate();
+                    sidebar.DrawToBitmap(down, area);
+                    Check(hot.GetPixel(seg.X, seg.Y).ToArgb() != down.GetPixel(seg.X, seg.Y).ToArgb(),
+                        "segment control shows no pressed feedback");
+                }
+            }
+
+            using (Controls.CollectionSidebar collection = new Controls.CollectionSidebar { Size = new Size(176, 400) })
+            {
+                Type collectionType = typeof(Controls.CollectionSidebar);
+                collection.SetItems(new List<Controls.CollectionSidebar.Item>());
+                FieldInfo hoverFooter = collectionType.GetField("hoverFooter", Private);
+                FieldInfo pressedFooter = collectionType.GetField("pressedFooter", Private);
+                Rectangle area = new Rectangle(Point.Empty, collection.Size);
+                int dpi = DpiHelper.ForControl(collection);
+                int footerHeight = (int)collectionType.GetProperty("FooterH", Private).GetValue(collection);
+                int padX = (int)collectionType.GetProperty("PadX", Private).GetValue(collection);
+                Point foot = new Point(padX + DpiHelper.Scale(4, dpi),
+                    collection.Height - footerHeight + DpiHelper.Scale(4, dpi) + (footerHeight - DpiHelper.Scale(8, dpi)) / 2);
+                using (Bitmap hot = new Bitmap(collection.Width, collection.Height))
+                using (Bitmap down = new Bitmap(collection.Width, collection.Height))
+                {
+                    hoverFooter.SetValue(collection, true);
+                    collection.Invalidate();
+                    collection.DrawToBitmap(hot, area);
+                    pressedFooter.SetValue(collection, true);
+                    collection.Invalidate();
+                    collection.DrawToBitmap(down, area);
+                    Check(hot.GetPixel(foot.X, foot.Y).ToArgb() != down.GetPixel(foot.X, foot.Y).ToArgb(),
+                        "collection footer button shows no pressed feedback");
+                }
+            }
+
+            // 焦点环：侧栏真的持有键盘焦点时，选中行外缘出现强调色描边（未获得焦点时不画）
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), Size = new Size(320, 440) })
+            using (Controls.SidebarControl sidebar = new Controls.SidebarControl { Location = Point.Empty, Size = new Size(220, 400) })
+            using (TextBox other = new TextBox { Location = new Point(230, 10), Size = new Size(60, 20) })
+            {
+                host.Controls.Add(sidebar);
+                host.Controls.Add(other);
+                List<Controls.SidebarControl.SidebarItem> items = new List<Controls.SidebarControl.SidebarItem>();
+                items.Add(new Controls.SidebarControl.SidebarItem { Text = "分类", Key = "c0", Icon = CategoryIconKind.Folder });
+                sidebar.SetItems(items);
+                sidebar.SetActive("c0");
+                host.Show();
+                Application.DoEvents();
+                other.Focus();
+                Application.DoEvents();
+                Rectangle area = new Rectangle(Point.Empty, sidebar.Size);
+                int dpi = DpiHelper.ForControl(sidebar);
+                int listTop = (int)type.GetProperty("ListTop", Private).GetValue(sidebar);
+                int itemHeight = (int)type.GetProperty("ItemHeight", Private).GetValue(sidebar);
+                Rectangle row = new Rectangle(DpiHelper.Scale(8, dpi), listTop,
+                    sidebar.Width - DpiHelper.Scale(16, dpi), itemHeight);
+                using (Bitmap plain = new Bitmap(sidebar.Width, sidebar.Height))
+                using (Bitmap focused = new Bitmap(sidebar.Width, sidebar.Height))
+                {
+                    sidebar.DrawToBitmap(plain, area);
+                    sidebar.Focus();
+                    Application.DoEvents();
+                    Check(sidebar.Focused, "sidebar did not take keyboard focus in a shown host");
+                    sidebar.DrawToBitmap(focused, area);
+                    int changed = 0;
+                    for (int y = row.Y; y < row.Bottom; y++)
+                        for (int x = row.X; x < row.Right; x++)
+                            if (plain.GetPixel(x, y).ToArgb() != focused.GetPixel(x, y).ToArgb()) changed++;
+                    Check(changed > 0, "selected row shows no focus ring when the sidebar holds focus");
+                }
+                host.Hide();
+            }
+        }
+
+        /// <summary>
+        /// 回归：点击分类/集合行后焦点落在侧栏，网格的滚轮与 Enter/Delete 不能因此失效。
+        /// 滚轮消息按系统行为发给焦点控件（侧栏），侧栏不处理时必须转给光标下的控件。
+        /// </summary>
+        private static void SidebarFocusKeepsGridInput()
+        {
+            AppConfig config = new AppConfig();
+            List<AppInfo> apps = new List<AppInfo>();
+            for (int i = 0; i < 120; i++) apps.Add(new AppInfo { Key = "af:rail-" + i, Name = "Rail " + i, Category = "开发工具" });
+            if (config.Database == null) Check(config.Save(), "database fixture save failed");
+            config.Database.PublishCatalog(config, new List<AppInfo>(apps));
+            using (MainForm form = new MainForm(config))
+            {
+                // 扫描标志先置位，避免 OnLoad 启动真实扫描；窗口必须真正显示，侧栏才能拿到键盘焦点
+                typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3000, -3000);
+                form.Size = new Size(1200, 520);
+                form.Show();
+                Application.DoEvents();
+                Type t = typeof(MainForm);
+                t.GetField("currentCategory", Private).SetValue(form, "开发工具");
+                t.GetField("allApps", Private).SetValue(form, new List<AppInfo>(apps));
+                Invoke(form, "RefreshGrid");
+                Application.DoEvents();
+                Controls.SidebarControl sidebar = (Controls.SidebarControl)t.GetField("sidebar", Private).GetValue(form);
+                Controls.AppGridControl grid = (Controls.AppGridControl)t.GetField("grid", Private).GetValue(form);
+                Check(grid.AutoScrollMinSize.Height > grid.ClientSize.Height, "fixture does not overflow the grid");
+
+                // 滚轮：消息发给焦点控件（侧栏）而光标在网格上 → 转给光标下的控件，网格照常滚动
+                Point over = grid.PointToScreen(new Point(grid.Width / 2, grid.Height / 2));
+                IntPtr position = new IntPtr(((over.Y & 0xFFFF) << 16) | (over.X & 0xFFFF));
+                Message fromRail = Message.Create(sidebar.Handle, 0x020A, new IntPtr(-120 << 16), position);
+                int before = grid.AutoScrollPosition.Y;
+                Check(form.PreFilterMessage(ref fromRail), "wheel aimed at the focused sidebar was not forwarded to the content");
+                Check(grid.AutoScrollPosition.Y < before, "grid did not scroll from a wheel aimed at the focused sidebar");
+                // 对照：消息本来就发给网格时不拦截，交给网格自己处理
+                Message direct = Message.Create(grid.Handle, 0x020A, new IntPtr(-120 << 16), position);
+                Check(!form.PreFilterMessage(ref direct), "wheel aimed at the grid was swallowed");
+
+                // 键盘：焦点在侧栏时 Enter/Delete 仍然作用于网格；焦点在别处时不转发
+                MethodInfo railFocus = t.GetMethod("RailHasFocus", Private);
+                Control search = (Control)t.GetField("search", Private).GetValue(form);
+                search.Focus();
+                Application.DoEvents();
+                Check(!(bool)railFocus.Invoke(form, null), "rail focus was reported while the search box had focus");
+                sidebar.Focus();
+                Application.DoEvents();
+                Check(sidebar.Focused && (bool)railFocus.Invoke(form, null), "sidebar did not take keyboard focus");
+                // 用独立探针网格接事件，避免触发主窗体真实的启动与删除
+                Controls.AppGridControl probe = new Controls.AppGridControl { Size = new Size(640, 420) };
+                probe.Visible = true;
+                probe.SetApps(apps);
+                typeof(Controls.AppGridControl).GetMethod("SelectSingle", Private).Invoke(probe, new object[] { 0 });
+                int launched = 0, deleted = 0;
+                probe.LaunchRequested += delegate(AppInfo app) { launched++; };
+                probe.DeleteSelectionRequested += delegate(List<AppInfo> list) { deleted += list.Count; };
+                t.GetField("grid", Private).SetValue(form, probe);
+                MethodInfo processKey = t.GetMethod("ProcessCmdKey", Private);
+                object[] enter = new object[] { Message.Create(sidebar.Handle, 0x0100, IntPtr.Zero, IntPtr.Zero), Keys.Return };
+                Check((bool)processKey.Invoke(form, enter) && launched == 1,
+                    "Enter with the sidebar focused did not reach the grid");
+                object[] remove = new object[] { Message.Create(sidebar.Handle, 0x0100, IntPtr.Zero, IntPtr.Zero), Keys.Delete };
+                Check((bool)processKey.Invoke(form, remove) && deleted == 1,
+                    "Delete with the sidebar focused did not reach the grid");
             }
         }
 

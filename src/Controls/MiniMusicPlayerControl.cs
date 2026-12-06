@@ -18,6 +18,8 @@ namespace AppManager.Controls
         private bool ownsSession;
         private List<string> paths = new List<string>();
         private string title = "尚未播放";
+        private readonly ThemedToolTip titleTip = new ThemedToolTip();
+        private string titleTipText = string.Empty;
         private string collectionKey;
         private int index;
         private bool playing;
@@ -304,10 +306,20 @@ namespace AppManager.Controls
             if (seeking) { UpdateSeek(e.X); return; }
             if (volumeDrag) { UpdateVolume(e.X); return; }
             int current = HitTest(e.Location);
+            if (titleRect.Contains(e.Location)) SetTitleTip(title); else SetTitleTip(null);
             if (current == hover) return;
             hover = current;
             Cursor = current >= 0 ? Cursors.Hand : Cursors.Default;
             Invalidate();
+        }
+
+        /// <summary>曲名可能被截断：悬停标题区时用提示显示完整名称，只在文本变化时重设，避免重置提示计时。</summary>
+        private void SetTitleTip(string text)
+        {
+            text = text ?? string.Empty;
+            if (text == titleTipText) return;
+            titleTipText = text;
+            titleTip.SetToolTip(this, text);
         }
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
@@ -401,7 +413,7 @@ namespace AppManager.Controls
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) DetachSession();
+            if (disposing) { DetachSession(); titleTip.Dispose(); }
             base.Dispose(disposing);
         }
 

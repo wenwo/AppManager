@@ -50,6 +50,9 @@ namespace AppManager.Controls
         private ContentMode mode = ContentMode.Software;
         private int hoverSegment = -1;         // 分段悬停：0=软件 1=网站
         private int hoverFooter = -1;          // 底部按钮悬停：0=新建分类
+        private int pressedSegment = -1;       // 分段按下：0=软件 1=网站
+        private bool pressedCollapse;          // 折叠按钮按下
+        private bool pressedFooter;            // 底部「新建分类」按下
         private bool collapsed;
         private bool hoverCollapse;
         private bool subRailVisible;           // 右侧是否紧邻二级导航（集合栏）：决定右缘画分隔线还是边界线 + 投影
@@ -117,6 +120,8 @@ namespace AppManager.Controls
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw
                 | ControlStyles.SupportsTransparentBackColor, true);
+            SetStyle(ControlStyles.Selectable, true);    // 点击分类后可键盘导航
+            TabStop = false;                             // 不参与 Tab 顺序，避免抢网格焦点
             BackColor = Theme.SidebarBg;
             AutoScroll = false;
             Font = Theme.NavigationFont;
@@ -202,7 +207,7 @@ namespace AppManager.Controls
                 Rectangle hotRect = hoverSegment == 0
                     ? new Rectangle(segRect.X + inset, segRect.Y + inset, segW - inset * 2, segRect.Height - inset * 2)
                     : new Rectangle(segRect.X + segW + inset, segRect.Y + inset, segRect.Width - segW - inset * 2, segRect.Height - inset * 2);
-                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
+                using (SolidBrush hover = new SolidBrush(pressedSegment == hoverSegment ? Theme.NavSegmentBg : Theme.NavHover))
                     Draw.FillRoundedRect(g, hover, hotRect, Dpi(Theme.RadiusControl));
             }
             string[] labels = { "软件", "资源" };
@@ -242,7 +247,7 @@ namespace AppManager.Controls
                         int end = OrderableEnd();
                         int y = (dragGap <= end) ? ItemTop(dragGap) : ItemTop(end) + ItemHeight;
                         using (Pen p = new Pen(Theme.Accent, 2))
-                            g.DrawLine(p, 14, y, ClientSize.Width - 14, y);
+                            g.DrawLine(p, Dpi(14), y, ClientSize.Width - Dpi(14), y);
                     }
                     g.Restore(ls);
                 }
@@ -260,19 +265,21 @@ namespace AppManager.Controls
             // ===== 底部「+ 新建分类」按钮：平铺底栏，不做卡片 =====
             int footY = ClientSize.Height - FooterHeight;
             using (Pen p = new Pen(Theme.NavDivider, 1))
-                g.DrawLine(p, 12, footY, ClientSize.Width - 12, footY);
-            Rectangle footRect = new Rectangle(10, footY + 4, ClientSize.Width - 20, FooterHeight - 8);
+                g.DrawLine(p, Dpi(12), footY, ClientSize.Width - Dpi(12), footY);
+            Rectangle footRect = new Rectangle(Dpi(10), footY + Dpi(4), ClientSize.Width - Dpi(20), FooterHeight - Dpi(8));
             if (hoverFooter == 0)
             {
-                using (SolidBrush b = new SolidBrush(Theme.NavHover))
+                using (SolidBrush b = new SolidBrush(pressedFooter ? Theme.NavSegmentBg : Theme.NavHover))
                     Draw.FillRoundedRect(g, b, footRect, Dpi(Theme.RadiusControl));
             }
             using (SolidBrush txt = new SolidBrush(Theme.TextPrimary))
             {
+                int iconSize = Dpi(18);
                 Draw.DrawIcon(g, UiIconKind.Add,
-                    new Rectangle(footRect.X + 9, footRect.Y + (footRect.Height - 18) / 2, 18, 18), Theme.IconColor, DpiHelper.ForControl(this));
+                    new Rectangle(footRect.X + Dpi(9), footRect.Y + (footRect.Height - iconSize) / 2, iconSize, iconSize),
+                    Theme.IconColor, DpiHelper.ForControl(this));
                 Draw.DrawStringLeft(g, "新建分类", Theme.ButtonFont, txt,
-                    new Rectangle(footRect.X + 34, footRect.Y, footRect.Width - 40, footRect.Height));
+                    new Rectangle(footRect.X + Dpi(34), footRect.Y, footRect.Width - Dpi(40), footRect.Height));
             }
         }
 
@@ -280,8 +287,9 @@ namespace AppManager.Controls
         {
             get
             {
-                int x = collapsed ? (ClientSize.Width - 26) / 2 : ClientSize.Width - 34;
-                return new Rectangle(x, (CategoryHeaderHeight - 26) / 2, 26, 26);
+                int size = Dpi(26);
+                int x = collapsed ? (ClientSize.Width - size) / 2 : ClientSize.Width - Dpi(34);
+                return new Rectangle(x, (CategoryHeaderHeight - size) / 2, size, size);
             }
         }
 
@@ -291,13 +299,13 @@ namespace AppManager.Controls
             {
                 using (SolidBrush text = new SolidBrush(Theme.TextPrimary))
                     Draw.DrawStringLeft(g, "分类", Theme.WindowTitleFont, text,
-                        new Rectangle(14, 0, Math.Max(0, CollapseRect.Left - 20), CategoryHeaderHeight));
+                        new Rectangle(Dpi(14), 0, Math.Max(0, CollapseRect.Left - Dpi(20)), CategoryHeaderHeight));
             }
             using (Pen separator = new Pen(Theme.NavDivider, 1))
                 g.DrawLine(separator, 0, HeaderHeight - 1, ClientSize.Width, HeaderHeight - 1);
             if (hoverCollapse)
             {
-                using (SolidBrush hover = new SolidBrush(Theme.NavHover))
+                using (SolidBrush hover = new SolidBrush(pressedCollapse ? Theme.NavSegmentBg : Theme.NavHover))
                     Draw.FillRoundedRect(g, hover, CollapseRect, Dpi(Theme.RadiusControl));
             }
             Draw.DrawIcon(g, collapsed ? UiIconKind.PanelLeftOpen : UiIconKind.PanelLeftClose,
@@ -330,13 +338,13 @@ namespace AppManager.Controls
         {
             SidebarItem it = items[index];
             Rectangle r = collapsed
-                ? new Rectangle(4, ItemTop(index), ClientSize.Width - 8, ItemHeight)
-                : new Rectangle(8, ItemTop(index), ClientSize.Width - 16, ItemHeight);
+                ? new Rectangle(Dpi(4), ItemTop(index), ClientSize.Width - Dpi(8), ItemHeight)
+                : new Rectangle(Dpi(8), ItemTop(index), ClientSize.Width - Dpi(16), ItemHeight);
             if (it.Separator)
             {
                 int y = r.Y + ItemHeight / 2;
                 using (Pen p = new Pen(Theme.NavDivider, 1))
-                    g.DrawLine(p, collapsed ? 13 : r.X + 4, y, collapsed ? r.Right - 13 : r.Right - 4, y);
+                    g.DrawLine(p, collapsed ? Dpi(13) : r.X + Dpi(4), y, collapsed ? r.Right - Dpi(13) : r.Right - Dpi(4), y);
                 return;
             }
             if (it.Active)
@@ -349,19 +357,26 @@ namespace AppManager.Controls
                 using (SolidBrush b = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
             }
+            // 键盘焦点环：只在侧栏持有焦点时画，和「选中」区分开
+            if (it.Active && Focused)
+            {
+                using (Pen ring = new Pen(Theme.Accent, 1))
+                    Draw.DrawRoundedRect(g, ring, r, Dpi(Theme.RadiusControl));
+            }
             if ((index == dragIndex || index == externalDragIndex) && it.DropTarget)
             {
                 using (Pen p = new Pen(Theme.Accent, 2))
                     Draw.DrawRoundedRect(g, p, r, Dpi(Theme.RadiusControl));
             }
             Color tc = it.Active ? Theme.AccentText : Theme.TextPrimary;
+            int iconSize = Dpi(20);
             CategoryIcons.DrawIcon(g, it.Icon,
-                new Rectangle(r.X + 8, r.Y + 8, 20, 20),
+                new Rectangle(r.X + Dpi(8), r.Y + (r.Height - iconSize) / 2, iconSize, iconSize),
                 it.Active ? Theme.AccentText : Theme.IconColor);
             if (collapsed) return;
             using (SolidBrush br = new SolidBrush(tc))
                 Draw.DrawStringLeft(g, it.Text, Font, br,
-                    new Rectangle(r.X + 36, r.Y, r.Width - 44, r.Height));
+                    new Rectangle(r.X + Dpi(36), r.Y, r.Width - Dpi(44), r.Height));
         }
 
         private void PaintCollapsedItems(Graphics g)
@@ -454,7 +469,7 @@ namespace AppManager.Controls
 
             if (SegRect.Contains(e.Location))
             {
-                int seg = e.X < ClientSize.Width / 2 ? 0 : 1;
+                int seg = SegIndexAt(e.X);
                 if (seg != hoverSegment) { hoverSegment = seg; Invalidate(); }
                 Cursor = Cursors.Default;
                 hoverIndex = -1;
@@ -487,8 +502,19 @@ namespace AppManager.Controls
             hoverFooter = -1;
             hoverCollapse = false;
             scrollbarHot = false;
+            ClearPressed();
             Invalidate();
             base.OnMouseLeave(e);
+        }
+
+        /// <summary>松开或离开时清掉按下态；按下期间指针移出目标时由悬停态自然不再高亮。</summary>
+        private void ClearPressed()
+        {
+            if (!pressedCollapse && pressedSegment < 0 && !pressedFooter) return;
+            pressedCollapse = false;
+            pressedSegment = -1;
+            pressedFooter = false;
+            Invalidate();
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -510,7 +536,7 @@ namespace AppManager.Controls
             }
             if (!collapsed && SegRect.Contains(e.Location))
             {
-                int seg = e.X < ClientSize.Width / 2 ? 0 : 1;
+                int seg = SegIndexAt(e.X);
                 ContentMode newMode = seg == 0 ? ContentMode.Software : ContentMode.Website;
                 ChangeMode(newMode);
                 return;
@@ -535,8 +561,15 @@ namespace AppManager.Controls
             get
             {
                 int segY = Dpi(Theme.TitleRowHeight) + (Dpi(Theme.ToolbarRowHeight) - SegHeight) / 2;
-                return new Rectangle(12, segY, ClientSize.Width - 24, SegHeight);
+                return new Rectangle(Dpi(12), segY, ClientSize.Width - Dpi(24), SegHeight);
             }
+        }
+
+        /// <summary>按 X 坐标命中分段（0=软件 1=网站）；与绘制用的分段宽度同源，避免两侧留白变化后命中错位。</summary>
+        private int SegIndexAt(int x)
+        {
+            Rectangle seg = SegRect;
+            return x < seg.X + seg.Width / 2 ? 0 : 1;
         }
 
         /// <summary>分类列表可视区上边界（分类表头之下）。</summary>
@@ -620,7 +653,7 @@ namespace AppManager.Controls
         /// <summary>滚动条轨道矩形（贴中间滚动区右边缘，位于条目右侧留白内）。</summary>
         private Rectangle ScrollTrackRect()
         {
-            return new Rectangle(ClientSize.Width - ScrollBarW - 3, ScrollTop, ScrollBarW, ScrollViewportHeight);
+            return new Rectangle(ClientSize.Width - ScrollBarW - Dpi(3), ScrollTop, ScrollBarW, ScrollViewportHeight);
         }
 
         /// <summary>滚动条命中区矩形（比可视条更宽，便于鼠标抓取；绘制仍用细条）。</summary>
@@ -635,7 +668,7 @@ namespace AppManager.Controls
             if (MaxScroll <= 0) return Rectangle.Empty;
             Rectangle t = ScrollTrackRect();
             int thumbH = (int)((long)t.Height * ScrollViewportHeight / ScrollContentHeight);
-            if (thumbH < 30) thumbH = 30;
+            if (thumbH < Dpi(30)) thumbH = Dpi(30);
             if (thumbH > t.Height) thumbH = t.Height;
             int travel = t.Height - thumbH;
             int y = t.Y + (travel <= 0 ? 0 : (int)((long)travel * scrollOffset / MaxScroll));
@@ -695,6 +728,106 @@ namespace AppManager.Controls
             if (pixels != 0) SetScroll(scrollOffset - pixels);
         }
 
+        // ===== 键盘导航（点击分类后焦点落在侧栏，方向键在分类间移动） =====
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (key == Keys.Up || key == Keys.Down || key == Keys.Home || key == Keys.End) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (collapsed || items.Count == 0) return;
+            int index = ActiveIndex();
+            switch (e.KeyCode)
+            {
+                case Keys.Up:
+                    SelectIndex(StepFrom(index, -1));
+                    e.Handled = true;
+                    break;
+                case Keys.Down:
+                    SelectIndex(StepFrom(index, 1));
+                    e.Handled = true;
+                    break;
+                case Keys.Home:
+                    SelectIndex(FirstSelectable());
+                    e.Handled = true;
+                    break;
+                case Keys.End:
+                    SelectIndex(LastSelectable());
+                    e.Handled = true;
+                    break;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
+        /// <summary>当前选中的分类下标；没有选中项时返回 -1。</summary>
+        private int ActiveIndex()
+        {
+            for (int i = 0; i < items.Count; i++)
+                if (items[i].Active) return i;
+            return -1;
+        }
+
+        /// <summary>从 index 出发按 step 方向找下一个可选项（跳过分隔线）；到头时停在原处。</summary>
+        private int StepFrom(int index, int step)
+        {
+            if (index < 0) return step > 0 ? FirstSelectable() : LastSelectable();
+            for (int i = index + step; i >= 0 && i < items.Count; i += step)
+                if (!items[i].Separator) return i;
+            return index;
+        }
+
+        private int FirstSelectable()
+        {
+            for (int i = 0; i < items.Count; i++)
+                if (!items[i].Separator) return i;
+            return -1;
+        }
+
+        private int LastSelectable()
+        {
+            for (int i = items.Count - 1; i >= 0; i--)
+                if (!items[i].Separator) return i;
+            return -1;
+        }
+
+        /// <summary>键盘选中分类：滚进可视区后通知外部；已是当前分类时只滚动，不重复触发内容刷新。</summary>
+        private void SelectIndex(int index)
+        {
+            if (index < 0 || index >= items.Count || items[index].Separator) return;
+            EnsureVisible(index);
+            if (items[index].Active) return;
+            Action<string> handler = SelectedChanged;
+            if (handler != null) handler(items[index].Key);
+        }
+
+        /// <summary>把中间区块的条目滚进可视区；顶部/底部固定区块本来就常驻，无需处理。</summary>
+        private void EnsureVisible(int index)
+        {
+            if (!hasScrollBlock || index < scrollStart || index > scrollEnd) return;
+            int top = (index - scrollStart) * ItemHeight;
+            int bottom = top + ItemHeight;
+            int next = scrollOffset;
+            if (top < scrollOffset) next = top;
+            else if (bottom > scrollOffset + ScrollViewportHeight) next = bottom - ScrollViewportHeight;
+            SetScroll(next);
+        }
+
         /// <summary>中间区块（可排序）起始下标，无则 -1。</summary>
         private int OrderableStart()
         {
@@ -733,7 +866,25 @@ namespace AppManager.Controls
             base.OnMouseDown(e);
             suppressClick = false;
             if (e.Button != MouseButtons.Left) return;
-            if (collapsed || CollapseRect.Contains(e.Location)) return;
+            if (CollapseRect.Contains(e.Location))
+            {
+                pressedCollapse = true;
+                Invalidate();
+                return;
+            }
+            if (collapsed) return;
+            if (SegRect.Contains(e.Location))
+            {
+                pressedSegment = SegIndexAt(e.X);
+                Invalidate();
+                return;
+            }
+            if (e.Y >= ClientSize.Height - FooterHeight)
+            {
+                pressedFooter = true;
+                Invalidate();
+                return;
+            }
 
             // 滚动条：命中滑块纵向范围则抓取拖动；否则滑块跳到点击处并进入拖动
             if (MaxScroll > 0 && ScrollHitRect().Contains(e.Location))
@@ -756,9 +907,11 @@ namespace AppManager.Controls
                 return;
             }
 
-            if (e.Y < HeaderHeight || e.Y >= ClientSize.Height - FooterHeight) return;
+            if (e.Y < HeaderHeight) return;
             int idx = IndexAt(e.Y);
-            if (idx < 0 || idx >= items.Count || !items[idx].Orderable) return;
+            if (idx < 0 || idx >= items.Count || items[idx].Separator) return;
+            Focus();   // 点中分类后交给侧栏，方向键继续在分类间移动（与集合栏一致）
+            if (!items[idx].Orderable) return;
             dragPending = true;
             dragging = false;
             dragFrom = idx;
@@ -769,6 +922,7 @@ namespace AppManager.Controls
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            ClearPressed();
             if (scrollDragging)
             {
                 scrollDragging = false;

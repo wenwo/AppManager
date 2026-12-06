@@ -37,6 +37,8 @@ namespace AppManager.Controls
         private readonly SolidBrush textBrush = new SolidBrush(Theme.TextPrimary);
         private readonly SolidBrush subTextBrush = new SolidBrush(Theme.TextSecondary);
         private readonly SolidBrush favoriteBrush = new SolidBrush(Theme.Accent);
+        private readonly ThemedToolTip cellTip = new ThemedToolTip();
+        private string cellTipText = string.Empty;
         private readonly SolidBrush actionBlueBrush = new SolidBrush(Theme.AccentText);
         private readonly SolidBrush actionRedBrush = new SolidBrush(Theme.DeleteRed);
         private Font subFont;
@@ -304,6 +306,7 @@ namespace AppManager.Controls
                 textBrush.Dispose();
                 subTextBrush.Dispose();
                 favoriteBrush.Dispose();
+                cellTip.Dispose();
                 actionBlueBrush.Dispose();
                 actionRedBrush.Dispose();
                 // subFont/actionFont/headerFont 来自 Theme 字体缓存（应用生命周期共享），不得在此释放
@@ -915,6 +918,18 @@ namespace AppManager.Controls
             catch (Exception ex) { PaintFailure(e.Graphics, ex); }
         }
 
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();   // 没有选中项时也要画出键盘焦点
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
         /// <summary>主列表绘制主体；异常由 OnPaint 统一兜底，避免 WinForms 将整个控件画成红叉。</summary>
         private void PaintContent(PaintEventArgs e)
         {
@@ -942,6 +957,22 @@ namespace AppManager.Controls
             if (dragging && dragGap >= 0) PaintDropIndicator(g);
             if (dragging && dropTarget >= 0) PaintFolderDropHighlight(g);
             PaintScrollBar(g);
+            // 列表拿到键盘焦点但还没有选中项（例如刚按 Tab 进来）：画一圈强调色描边，提示方向键可以开始操作；
+            // 一旦选中卡片，焦点提示就由卡片的描边接管，不再画外圈。
+            if (Focused && SelectedCount == 0) PaintKeyboardFocusFrame(g);
+        }
+
+        /// <summary>内容区整体的键盘焦点描边（与选中卡片的强调色描边同一风格）。</summary>
+        private void PaintKeyboardFocusFrame(Graphics g)
+        {
+            Rectangle r = ClientRectangle;
+            r.Inflate(-Dpi(2), -Dpi(2));
+            if (r.Width <= 2 || r.Height <= 2) return;
+            GraphicsState state = g.Save();
+            g.ResetTransform();   // 内容区已经按滚动位置平移过，外圈必须用客户区坐标
+            using (Pen pen = new Pen(Color.FromArgb(150, Theme.Accent), 1.5F))
+                Draw.DrawRoundedRect(g, pen, r, Dpi(8));
+            g.Restore(state);
         }
 
         /// <summary>绘制失败时的可读占位；只记录一次异常，避免重绘时反复写日志。</summary>
@@ -1488,6 +1519,25 @@ namespace AppManager.Controls
                 InvalidateHover(old, idx);
                 Cursor = Cursors.Default;
             }
+            SetCellTip(idx);
+        }
+
+        /// <summary>
+        /// 悬停卡片时补足被省略的完整名称，并解释右上角蓝点（已在常用中）；
+        /// 只在文本变化时设置，避免鼠标每移动一次就重置提示计时。
+        /// </summary>
+        private void SetCellTip(int index)
+        {
+            string text = string.Empty;
+            if (index >= 0 && index < apps.Count)
+            {
+                AppInfo app = apps[index];
+                text = app.Name ?? string.Empty;
+                if (app.IsFavorite) text += Environment.NewLine + "已在常用中";
+            }
+            if (text == cellTipText) return;
+            cellTipText = text;
+            cellTip.SetToolTip(this, text);
         }
 
         /// <summary>
@@ -1569,6 +1619,7 @@ namespace AppManager.Controls
         {
             scrollbarHot = false;
             hoverIndex = -1;
+            SetCellTip(-1);
             if (dropTarget != -1) dropTarget = -1;   // 拖出网格时清除搬迁落点高亮
             dropTargetIntent = DragDropIntent.Neutral;
             Invalidate();
@@ -1675,6 +1726,16 @@ namespace AppManager.Controls
         /// </summary>
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (HandleKey(keyData)) return true;
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        /// <summary>
+        /// 网格自身的按键处理（Esc 取消拖动、方向键移动选中、Enter 启动、Delete 删除）。
+        /// 焦点不在网格时（点击分类/集合行后焦点落在侧栏）由主窗体转发调用，走同一入口避免两套语义。
+        /// </summary>
+        internal bool HandleKey(Keys keyData)
+        {
             if (keyData == Keys.Escape && (dragPending || dragging))
             {
                 CancelDrag();
@@ -1730,7 +1791,7 @@ namespace AppManager.Controls
                     return true;
                 }
             }
-            return base.ProcessCmdKey(ref msg, keyData);
+            return false;
         }
 
         /// <summary>滚动到指定条目可见（键盘导航后跟随滚动）。</summary>
