@@ -147,6 +147,13 @@ namespace AppManager
                 Run("tray hide keeps the music playlist and current track", TrayHideKeepsMusicPlaylist);
                 Run("opening settings keeps the music playlist and position", SettingsKeepsMusicPlaylist);
                 Run("opening a video pauses music and keeps the playlist and position", VideoKeepsMusicPlaylist);
+                Run("video survives a pending search refresh", VideoSurvivesPendingSearchRefresh);
+                Run("image, text, archive and music viewers survive pending search refreshes", ViewersSurvivePendingSearchRefresh);
+                Run("opening video invalidates pending mini music loads", OpeningVideoInvalidatesMiniMusicLoads);
+                Run("late video playback does not cancel a newer music open", LateVideoStartDoesNotCancelNewerMusicOpen);
+                Run("late video playback does not pause newer music playback", LateVideoStartDoesNotPauseNewerMusicPlayback);
+                Run("automatic media loads keep the user playback generation", AutomaticMediaLoadKeepsUserPlaybackGeneration);
+                Run("video sequence skips per-item existence probes on the UI thread", VideoSequenceSkipsUiExistenceChecks);
                 Run("collection sidebar tree toggles without selecting and keeps scroll anchors", CollectionSidebarTreeInteraction);
                 Run("collection tree auto-expands and searches only direct members", CollectionTreeSearchAndInfo);
                 Run("collection creation uses active folder scope and enforces tree limits", CollectionCreateScopeAndLimits);
@@ -3687,6 +3694,233 @@ namespace AppManager
                 Invoke(form, "HideVideoPlayer");
             }
             if (File.Exists(MusicResumeState.FilePath)) File.Delete(MusicResumeState.FilePath);
+        }
+
+        private static void VideoSurvivesPendingSearchRefresh()
+        {
+            string dir = Path.Combine(root, "video-search-refresh");
+            Directory.CreateDirectory(dir);
+            string video = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(video, new byte[16]);
+            using (MainForm form = MusicStateForm())
+            {
+                AppInfo clip = new AppInfo { Key = "add:" + video, TargetPath = video, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+                AppConfig config = (AppConfig)typeof(MainForm).GetField("config", Private).GetValue(form);
+                config.AddedItems.Add(new AddedEntry { Path = video, Category = "视频", IsResource = true, Name = "clip" });
+                typeof(MainForm).GetField("contentMode", Private).SetValue(form, Controls.SidebarControl.ContentMode.Website);
+                typeof(MainForm).GetField("currentCategory", Private).SetValue(form, "视频");
+                typeof(MainForm).GetField("allApps", Private).SetValue(form, new List<AppInfo> { clip });
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { clip });
+                Control search = (Control)typeof(MainForm).GetField("search", Private).GetValue(form);
+                System.Windows.Forms.Timer debounce = (System.Windows.Forms.Timer)typeof(MainForm).GetField("searchDebounce", Private).GetValue(form);
+                search.Text = "clip";   // 非空搜索只启动防抖，保留当前列表直到 Tick
+                Check(debounce.Enabled, "fixture: search debounce was not scheduled");
+
+                Invoke(form, "ShowVideoPlayer", clip);
+                Control player = (Control)typeof(MainForm).GetField("videoPlayer", Private).GetValue(form);
+                Check(player.Visible, "fixture: video player did not open");
+                PumpUntil(delegate { return false; }, 450);
+
+                Check(player.Visible, "pending search refresh closed the newly opened video player");
+                Check(!debounce.Enabled, "opening video left a stale search refresh scheduled");
+                Check(!((Control)typeof(MainForm).GetField("grid", Private).GetValue(form)).Visible,
+                    "pending search refresh covered the video player with the grid");
+                List<AppInfo> shown = (List<AppInfo>)typeof(MainForm).GetField("shownApps", Private).GetValue(form);
+                Check(shown.Count == 1 && object.ReferenceEquals(shown[0], clip), "pending search was not applied before opening video");
+                Invoke(form, "HideVideoPlayer");
+
+                // 相邻边界：旧列表里的双击项被新搜索词滤掉时，仍打开这个现存文件，不能退回外部播放器。
+                search.Text = "other";
+                Check(debounce.Enabled, "fixture: excluding search debounce was not scheduled");
+                Invoke(form, "ShowVideoPlayer", clip);
+                PumpUntil(delegate { return false; }, 450);
+                shown = (List<AppInfo>)typeof(MainForm).GetField("shownApps", Private).GetValue(form);
+                Check(shown.Count == 0, "fixture: excluding search did not filter the clicked video");
+                Check(player.Visible && ((Controls.VideoPlayerControl)player).CurrentPath == video,
+                    "excluding the clicked video from search discarded internal playback");
+                Invoke(form, "HideVideoPlayer");
+            }
+        }
+
+        private static void ViewersSurvivePendingSearchRefresh()
+        {
+            string dir = Path.Combine(root, "viewer-search-refresh");
+            Directory.CreateDirectory(dir);
+            string[] names = { "photo.png", "note.txt", "pack.zip", "song.mp3" };
+            string[] categories = { "照片", "文档", "压缩包", "音乐" };
+            string[] openMethods = { "ShowImageViewer", "ShowTextViewer", "ShowArchiveViewer", "ShowMusicPlayer" };
+            string[] hideMethods = { "HideImageViewer", "HideTextViewer", "HideArchiveViewer", "HideMusicPlayer" };
+            try
+            {
+                using (MainForm form = MusicStateForm())
+                {
+                    AppConfig config = (AppConfig)typeof(MainForm).GetField("config", Private).GetValue(form);
+                    List<AppInfo> all = new List<AppInfo>();
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        string path = Path.Combine(dir, names[i]);
+                        File.WriteAllBytes(path, new byte[16]);
+                        AppInfo app = new AppInfo { Key = "add:" + path, TargetPath = path, Name = Path.GetFileNameWithoutExtension(names[i]),
+                            Category = categories[i], IsFile = true, Source = "Added" };
+                        all.Add(app);
+                        config.AddedItems.Add(new AddedEntry { Path = path, Category = categories[i], IsResource = true, Name = app.Name });
+                    }
+                    typeof(MainForm).GetField("contentMode", Private).SetValue(form, Controls.SidebarControl.ContentMode.Website);
+                    typeof(MainForm).GetField("currentCategory", Private).SetValue(form, "全部资源");
+                    typeof(MainForm).GetField("allApps", Private).SetValue(form, all);
+                    MusicSessionOf(form).Stop();
+                    Invoke(form, "RefreshGrid");
+
+                    Control search = (Control)typeof(MainForm).GetField("search", Private).GetValue(form);
+                    System.Windows.Forms.Timer debounce = (System.Windows.Forms.Timer)typeof(MainForm).GetField("searchDebounce", Private).GetValue(form);
+                    Control[] viewers = {
+                        (Control)typeof(MainForm).GetField("imageViewer", Private).GetValue(form),
+                        (Control)typeof(MainForm).GetField("textViewer", Private).GetValue(form),
+                        (Control)typeof(MainForm).GetField("archiveViewer", Private).GetValue(form),
+                        (Control)typeof(MainForm).GetField("musicPlayer", Private).GetValue(form)
+                    };
+                    for (int i = 0; i < openMethods.Length; i++)
+                    {
+                        search.Text = all[i].Name;
+                        Check(debounce.Enabled, "fixture: no pending search for " + openMethods[i]);
+                        Invoke(form, openMethods[i], all[i]);
+                        PumpUntil(delegate { return false; }, 450);
+                        Check(viewers[i].Visible, openMethods[i] + " was closed by a stale search refresh");
+                        Check(!debounce.Enabled, openMethods[i] + " left the old search refresh scheduled");
+                        Invoke(form, hideMethods[i]);
+                        search.Text = "";
+                        Application.DoEvents();
+                    }
+
+                    // 音乐也有空序列边界：新搜索滤掉点击项后，仍内嵌打开这个已确认存在的文件。
+                    search.Text = "other";
+                    Check(debounce.Enabled, "fixture: excluding music search was not scheduled");
+                    Invoke(form, "ShowMusicPlayer", all[3]);
+                    PumpUntil(delegate { return false; }, 450);
+                    List<AppInfo> shown = (List<AppInfo>)typeof(MainForm).GetField("shownApps", Private).GetValue(form);
+                    Check(shown.Count == 0, "fixture: excluding music search did not filter the clicked item");
+                    Check(viewers[3].Visible && MusicSessionOf(form).CurrentPath == all[3].TargetPath,
+                        "excluding the clicked song discarded internal playback");
+                    MusicSessionOf(form).Stop();
+                    Invoke(form, "HideMusicPlayer");
+                }
+            }
+            finally
+            {
+                if (File.Exists(MusicResumeState.FilePath)) File.Delete(MusicResumeState.FilePath);
+            }
+        }
+
+        private static void OpeningVideoInvalidatesMiniMusicLoads()
+        {
+            string dir = Path.Combine(root, "video-mini-generation");
+            Directory.CreateDirectory(dir);
+            string video = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(video, new byte[16]);
+            using (MainForm form = MusicStateForm())
+            {
+                AppInfo clip = new AppInfo { Key = "add:" + video, TargetPath = video, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { clip });
+                FieldInfo generation = typeof(MainForm).GetField("miniMusicLoadGeneration", Private);
+                int before = (int)generation.GetValue(form);
+                Invoke(form, "ShowVideoPlayer", clip);
+                // LoadMiniMusicCollection 的回调只接受相同代次；递增后，旧查询就不能再开播并关闭视频。
+                Check((int)generation.GetValue(form) == before + 1,
+                    "opening video left the pending mini music query current");
+                Control player = (Control)typeof(MainForm).GetField("videoPlayer", Private).GetValue(form);
+                Check(player.Visible, "fixture: video player did not open for mini generation check");
+                Invoke(form, "HideVideoPlayer");
+            }
+        }
+
+        private static void LateVideoStartDoesNotCancelNewerMusicOpen()
+        {
+            string dir = Path.Combine(root, "video-late-start-music");
+            Directory.CreateDirectory(dir);
+            string video = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(video, new byte[16]);
+            using (MainForm form = MusicStateForm())
+            {
+                AppInfo clip = new AppInfo { Key = "add:" + video, TargetPath = video, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { clip });
+                FieldInfo generation = typeof(MainForm).GetField("musicOpenGeneration", Private);
+                int before = (int)generation.GetValue(form);
+                Invoke(form, "ShowVideoPlayer", clip);
+                int opened = (int)generation.GetValue(form);
+                Check(opened > before, "opening video did not invalidate older music queries");
+
+                generation.SetValue(form, opened + 1);   // 用户在视频加载期间又双击了音乐：这是更新的打开请求
+                Invoke(form, "PauseMusicForVideo");      // 视频迟到的 FILE_LOADED 通知
+                Check((int)generation.GetValue(form) == opened + 1,
+                    "late video playback canceled the newer music open request");
+                Invoke(form, "HideVideoPlayer");
+            }
+        }
+
+        private static void LateVideoStartDoesNotPauseNewerMusicPlayback()
+        {
+            string dir = Path.Combine(root, "video-late-start-playback");
+            Directory.CreateDirectory(dir);
+            string oldSong = Path.Combine(dir, "old.mp3"), newSong = Path.Combine(dir, "new.mp3"), video = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(oldSong, new byte[16]); File.WriteAllBytes(newSong, new byte[16]); File.WriteAllBytes(video, new byte[16]);
+            using (MainForm form = MusicStateForm())
+            {
+                Controls.MusicPlaybackSession session = MusicSessionOf(form);
+                session.Stop();
+                session.Open(new List<string> { oldSong }, 0);
+                Check(session.IsPlaying, "fixture: old music did not enter the playing state");
+                AppInfo clip = new AppInfo { Key = "add:" + video, TargetPath = video, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { clip });
+                Invoke(form, "ShowVideoPlayer", clip);
+
+                Invoke(form, "PauseMusicForVideo");
+                Check(!session.IsPlaying, "successfully loaded video did not pause the older music session");
+                session.Open(new List<string> { newSong }, 0);   // 用户随后发起的新播放请求，尚未收到音乐 START_FILE
+                Check(session.IsPlaying, "fixture: new music did not enter the playing state");
+                Invoke(form, "PauseMusicForVideo");              // 旧视频迟到的 FILE_LOADED 通知
+                Check(session.IsPlaying, "late video playback paused the newer music playback request");
+                session.Stop();
+                Invoke(form, "HideVideoPlayer");
+            }
+        }
+
+        private static void AutomaticMediaLoadKeepsUserPlaybackGeneration()
+        {
+            string dir = Path.Combine(root, "music-automatic-generation");
+            Directory.CreateDirectory(dir);
+            string song = Path.Combine(dir, "song.mp3");
+            File.WriteAllBytes(song, new byte[16]);
+            using (Controls.MusicPlaybackSession session = new Controls.MusicPlaybackSession())
+            {
+                Check(session.Restore(new List<string> { song }, 0, 0, 120), "fixture: music restore failed");
+                long before = session.PlaybackRequestGeneration;
+                typeof(Controls.MusicPlaybackSession).GetMethod("LoadAt", Private).Invoke(session, new object[] { 0, 0.0, false });
+                Check(session.PlaybackRequestGeneration == before,
+                    "automatic/internal LoadAt was misclassified as a new user playback request");
+                session.Open(new List<string> { song }, 0);
+                Check(session.PlaybackRequestGeneration > before, "user Open did not advance the playback request generation");
+            }
+        }
+
+        private static void VideoSequenceSkipsUiExistenceChecks()
+        {
+            string dir = Path.Combine(root, "video-sequence-probes");
+            Directory.CreateDirectory(dir);
+            string missing = Path.Combine(dir, "missing.mp4");
+            string video = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(video, new byte[16]);
+            AppInfo absent = new AppInfo { Key = "add:" + missing, TargetPath = missing, Name = "missing", Category = "视频", IsFile = true, Source = "Added" };
+            AppInfo clip = new AppInfo { Key = "add:" + video, TargetPath = video, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+            using (MainForm form = MusicStateForm())
+            {
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { absent, clip });
+                Invoke(form, "ShowVideoPlayer", clip);
+                Control player = (Control)typeof(MainForm).GetField("videoPlayer", Private).GetValue(form);
+                List<string> paths = (List<string>)typeof(Controls.VideoPlayerControl).GetField("paths", Private).GetValue(player);
+                Check(paths.Count == 2 && paths[0] == missing && ((Controls.VideoPlayerControl)player).CurrentPath == video,
+                    "video sequence synchronously probed and removed the missing item before opening");
+                Invoke(form, "HideVideoPlayer");
+            }
         }
 
         private static void CollectionSidebarTreeInteraction()
@@ -11231,6 +11465,10 @@ namespace AppManager
             Check(Contrast(Theme.TextSecondary, Theme.SearchBg) >= 4.5, "search placeholder contrast fell below 4.5:1");
             Check(Contrast(Theme.TextSecondary, Theme.SidebarBg) >= 4.5, "nav secondary text contrast fell below 4.5:1");
             Check(Contrast(Theme.AccentText, Theme.SidebarBg) >= 4.5, "nav accent text contrast fell below 4.5:1");
+            Check(Luminance(Theme.SidebarSelected) < Luminance(Theme.NavSelected),
+                "category selection is not deeper than the shared nav selection");
+            Check(Contrast(Theme.SidebarSelectedText, Theme.SidebarSelected) >= 4.5,
+                "category selected text contrast fell below 4.5:1");
             using (Controls.SearchField search = new Controls.SearchField())
             {
                 Label placeholder = (Label)typeof(Controls.SearchField).GetField("placeholderLabel", Private).GetValue(search);
@@ -11249,6 +11487,24 @@ namespace AppManager
                 Point sample = new Point(segment.Right - 10, segment.Y + segment.Height / 2);
                 Check(normal.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavSegmentBg.ToArgb()
                     && hot.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavHover.ToArgb(), "inactive segment did not repaint its hover surface");
+
+                sidebar.SetItems(new List<Controls.SidebarControl.SidebarItem>
+                {
+                    new Controls.SidebarControl.SidebarItem { Text = "选中", Key = "selected", Active = true },
+                    new Controls.SidebarControl.SidebarItem { Text = "悬停", Key = "hover" },
+                    new Controls.SidebarControl.SidebarItem { Text = "普通", Key = "normal" }
+                });
+                type.GetField("hoverIndex", Private).SetValue(sidebar, 1);
+                sidebar.DrawToBitmap(normal, new Rectangle(Point.Empty, normal.Size));
+                int itemHeight = (int)type.GetProperty("ItemHeight", Private).GetValue(sidebar);
+                int itemTop = (int)type.GetMethod("ItemTop", Private).Invoke(sidebar, new object[] { 0 });
+                int x = sidebar.Width / 2;
+                Check(normal.GetPixel(x, itemTop + itemHeight / 2).ToArgb() == Theme.SidebarSelected.ToArgb(),
+                    "category row did not use its deeper selected surface");
+                Check(normal.GetPixel(x, itemTop + itemHeight + itemHeight / 2).ToArgb() == Theme.NavHover.ToArgb(),
+                    "category hover surface changed with the selected surface");
+                Check(normal.GetPixel(x, itemTop + itemHeight * 2 + itemHeight / 2).ToArgb() == Theme.SidebarBg.ToArgb(),
+                    "normal category surface changed with the selected surface");
             }
 
             // 导航右缘：直接邻接内容区时画边界线 + 内侧短投影；紧邻二级导航（集合栏）时只画一条分隔线。

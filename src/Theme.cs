@@ -76,6 +76,8 @@ namespace AppManager
         public static readonly Color NavEdge = Color.FromArgb(195, 202, 212);         // #C3CAD4 导航↔内容边界线：全局最强结构线
         public static readonly Color NavHover = Color.FromArgb(217, 222, 230);        // #D9DEE6 导航面悬停：比底色暗一档，两栏都可见
         public static readonly Color NavSelected = Color.FromArgb(211, 227, 255);     // #D3E3FF 导航面选中：蓝调更浓，配 AccentText 文字/图标
+        public static readonly Color SidebarSelected = Color.FromArgb(194, 215, 248); // #C2D7F8 分类栏选中：同色系加深，与普通/悬停态拉开层级
+        public static readonly Color SidebarSelectedText = Color.FromArgb(8, 74, 173); // #084AAD 分类栏选中文字/图标：加深后仍保持高对比
         public static readonly Color NavSegmentBg = Color.FromArgb(213, 218, 226);    // #D5DAE2 导航面分段控件底（激活段仍为白底）
         // 导航↔内容边界内侧的短投影：右侧最暗、向内渐隐到全透明，表达内容面高于导航面
         public static readonly Color NavShadow = Color.FromArgb(26, 15, 23, 42);

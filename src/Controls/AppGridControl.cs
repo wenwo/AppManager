@@ -970,7 +970,7 @@ namespace AppManager.Controls
             if (r.Width <= 2 || r.Height <= 2) return;
             GraphicsState state = g.Save();
             g.ResetTransform();   // 内容区已经按滚动位置平移过，外圈必须用客户区坐标
-            using (Pen pen = new Pen(Color.FromArgb(150, Theme.Accent), 1.5F))
+            using (Pen pen = new Pen(Color.FromArgb(70, Theme.Accent), 1.5F))
                 Draw.DrawRoundedRect(g, pen, r, Dpi(8));
             g.Restore(state);
         }

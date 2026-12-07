@@ -61,6 +61,7 @@ namespace AppManager
         private MiniMusicPlayerControl miniMusic;
         private MusicPlaybackSession musicSession;   // 音乐播放唯一会话：完整/迷你播放器共享
         private int musicOpenGeneration;   // 只认最后一次双击打开请求，分类切换或改播其它歌曲时丢弃旧查询
+        private long videoMusicRequestGeneration;   // 打开视频时的音乐播放代次，之后的新音乐请求优先
         private System.Windows.Forms.Timer searchDebounce;   // 搜索输入防抖计时器
         private ToggleSwitch viewToggle;
         private Label toggleLabel;
@@ -2144,6 +2145,14 @@ namespace AppManager
         private void RefreshGrid()
         {
             RefreshGrid(false);
+        }
+
+        /// <summary>在打开查看器前结清旧搜索，避免延迟 Tick 随后刷新列表并关闭刚打开的查看器。</summary>
+        private void FlushPendingSearch()
+        {
+            if (!searchDebounce.Enabled) return;
+            searchDebounce.Stop();
+            RefreshGrid();
         }
 
         /// <summary>刷新列表；keepViewers=true 时保留打开中的图片/视频查看器（自动收录的静默重扫不打断播放）。</summary>
@@ -4543,6 +4552,7 @@ namespace AppManager
         /// <summary>双击照片：在当前列表的图片序列中打开查看器。</summary>
         private void ShowImageViewer(AppInfo app)
         {
+            FlushPendingSearch();
             List<string> imgs = MediaSequence(MediaRules.IsImageDocument, false);
             int idx = imgs.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { imgs.Insert(0, app.TargetPath); idx = 0; }
@@ -4562,6 +4572,7 @@ namespace AppManager
 
         private void ShowTextViewer(AppInfo app)
         {
+            FlushPendingSearch();
             List<string> texts = MediaSequence(MediaRules.IsText, false);
             int idx = texts.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { texts.Insert(0, app.TargetPath); idx = 0; }
@@ -4581,6 +4592,7 @@ namespace AppManager
         /// <summary>双击压缩包：在当前列表的压缩包序列中打开查看器，列出包内文件。</summary>
         private void ShowArchiveViewer(AppInfo app)
         {
+            FlushPendingSearch();
             List<string> archives = MediaSequence(MediaRules.IsArchive, false);
             int idx = archives.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { archives.Insert(0, app.TargetPath); idx = 0; }
@@ -4609,17 +4621,19 @@ namespace AppManager
         /// <summary>双击视频：在当前列表的视频序列中打开内置播放器。</summary>
         private void ShowVideoPlayer(AppInfo app)
         {
-            // 音乐在视频真正开始播放时才暂停（PlaybackStarting）：交给外部程序打开或加载失败时不打断音乐
-            List<string> vids = MediaSequence(MediaRules.IsVideo);
-            if (vids.Count == 0) { Launcher.Launch(app); return; }
+            FlushPendingSearch();
+            miniMusicLoadGeneration++;   // 作废旧迷你列表查询，防止回调开播音乐并关闭视频
+            // 当前文件由 OnLaunch 和播放器各自校验；其它条目不在 UI 线程逐个探测，慢速网络路径也不能卡住打开
+            List<string> vids = MediaSequence(MediaRules.IsVideo, false);
             int idx = vids.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0)
             {
-                // 浏览序列未含当前文件（极端竞态）：把双击项放到首位，避免误播其它视频
+                // 搜索刚把双击项滤出列表时，仍以这个已确认存在的文件为起点，不退到外部播放器
                 vids.Insert(0, app.TargetPath);
                 idx = 0;
             }
             HideOtherViewers(videoPlayer);
+            videoMusicRequestGeneration = musicSession == null ? 0 : musicSession.PlaybackRequestGeneration;
             grid.Visible = false;
             videoPlayer.BringToFront();
             videoPlayer.Open(vids, idx);
@@ -4860,6 +4874,7 @@ namespace AppManager
 
         private void ShowMusicPlayer(AppInfo app)
         {
+            FlushPendingSearch();
             int generation = ++musicOpenGeneration;
             if (config.Database == null)
             {
@@ -4904,11 +4919,11 @@ namespace AppManager
 
         private void OpenMusicPlayer(AppInfo app, List<string> songs)
         {
-            if (songs.Count == 0) { Launcher.Launch(app); return; }
             int songIndex = songs.FindIndex(delegate(string path)
             {
                 return string.Equals(path, app.TargetPath, StringComparison.OrdinalIgnoreCase);
             });
+            // 当前音频已由 OnLaunch 校验；搜索刚把它滤出列表时仍以内嵌播放器打开
             if (songIndex < 0) { songs.Insert(0, app.TargetPath); songIndex = 0; }
             HideOtherViewers(musicPlayer);
             grid.Visible = false;
@@ -4935,8 +4950,9 @@ namespace AppManager
         /// <summary>视频开始播放：暂停音乐，保留列表和进度，看完可在迷你播放器里接着放。</summary>
         private void PauseMusicForVideo()
         {
-            musicOpenGeneration++;   // 还没读完的音乐列表作废，免得读完后盖到视频上开播
-            if (musicSession != null) musicSession.Pause();
+            // 只暂停打开视频时的那轮音乐；加载期间用户新发起的音乐播放优先，迟到的视频通知不能把它暂停
+            if (musicSession != null && musicSession.PlaybackRequestGeneration == videoMusicRequestGeneration)
+                musicSession.Pause();
         }
 
         /// <summary>停止完整播放器并隐藏界面；即使播放器已经隐藏也必须释放后台会话。</summary>

@@ -222,8 +222,6 @@ namespace AppManager.Controls
             }
             try
             {
-                Action starting = PlaybackStarting;
-                if (starting != null) starting();
                 mpv.LoadFile(path);
                 mpv.SetPause(false);
                 loadDeadline = DateTime.UtcNow.AddSeconds(12);
@@ -263,9 +261,14 @@ namespace AppManager.Controls
                 bool loaded = false;
                 bool endError = false;
                 p.DrainEvents(ref loaded, ref endError);
-                if (loaded && !fileLoaded) voCheckAt = DateTime.UtcNow.AddSeconds(3);
-                if (loaded) fileLoaded = true;
                 if (endError) { MarkFailed("无法播放此视频（解码失败）"); return; }
+                if (loaded && !fileLoaded)
+                {
+                    fileLoaded = true;
+                    voCheckAt = DateTime.UtcNow.AddSeconds(3);
+                    Action starting = PlaybackStarting;   // 文件已成功加载才暂停音乐；加载/解码失败不触发
+                    if (starting != null) starting();
+                }
                 if (!fileLoaded)
                 {
                     if (DateTime.UtcNow > loadDeadline) { MarkFailed("无法播放此视频（解码超时）"); return; }
@@ -310,7 +313,7 @@ namespace AppManager.Controls
             if (p == null) return;
             try
             {
-                if (!playing || eofReached)
+                if ((!playing || eofReached) && fileLoaded)
                 {
                     Action starting = PlaybackStarting;
                     if (starting != null) starting();

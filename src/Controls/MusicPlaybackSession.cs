@@ -31,6 +31,7 @@ namespace AppManager.Controls
         private string failure = "";
         private DateTime loadDeadline, autoStartDeadline;
         private long currentEntryId = -1;
+        private long playbackRequestGeneration;
         private PlaybackMode mode = PlaybackMode.Sequential;
 
         public event Action StateChanged;
@@ -64,6 +65,7 @@ namespace AppManager.Controls
         public string Failure { get { return failure; } }
         public PlaybackMode Mode { get { return mode; } }
         internal MpvAudioEngine Engine { get { return engine; } }
+        internal long PlaybackRequestGeneration { get { return playbackRequestGeneration; } }
         internal bool HasQueuedNext { get { return queuedAppended; } }
         internal bool IsRestorePending { get { return restorePending; } }
         /// <summary>退出时应记住的进度：刚发起加载、还没跳到目标位置时取待跳转的位置，不记成 0。</summary>
@@ -93,6 +95,7 @@ namespace AppManager.Controls
             }
             paths.Clear();
             paths.AddRange(audioPaths);
+            playbackRequestGeneration++;
             index = Math.Max(0, Math.Min(startIndex, paths.Count - 1));
             queuedIndex = -1;
             queuedAppended = false;
@@ -141,6 +144,7 @@ namespace AppManager.Controls
         public void PlayAt(int value)
         {
             if (value < 0 || value >= paths.Count) return;
+            playbackRequestGeneration++;
             ClearQueued();
             autoSkipBudget = 0;
             LoadAt(value, 0, false);
@@ -151,6 +155,7 @@ namespace AppManager.Controls
             if (paths.Count == 0) return;
             int target = ComputeNext(index, false);
             if (target < 0) return;
+            playbackRequestGeneration++;
             if (queuedAppended && queuedIndex == target && !waitingAutoStart)
             {
                 if (engine != null) engine.PlaylistNext();
@@ -165,6 +170,7 @@ namespace AppManager.Controls
         {
             if (paths.Count == 0) return;
             if (position > 4) { Seek(0); return; }
+            playbackRequestGeneration++;
             ClearQueued();
             autoSkipBudget = 0;
             int target = index > 0 ? index - 1 : paths.Count - 1;
@@ -172,7 +178,12 @@ namespace AppManager.Controls
         }
         public void TogglePause()
         {
-            if (restorePending) { LoadAt(index, position, false); return; }
+            if (restorePending)
+            {
+                playbackRequestGeneration++;
+                LoadAt(index, position, false);
+                return;
+            }
             if (engine == null || paths.Count == 0) return;
             if (failure != "") { RestartCurrent(); return; }
             if (ended) { RestartCurrent(); return; }
@@ -180,7 +191,11 @@ namespace AppManager.Controls
             playing = !playing;
             pendingPause = !playing;
             engine.SetPause(!playing);
-            if (playing) RaisePlaybackStarting();
+            if (playing)
+            {
+                playbackRequestGeneration++;
+                RaisePlaybackStarting();
+            }
             pollTimer.Interval = playing ? PlayingPollMs : PausedPollMs;
             pollTimer.Start();
             RaiseStateChanged();
@@ -199,7 +214,11 @@ namespace AppManager.Controls
 
         public void RestartCurrent()
         {
-            if (index >= 0 && index < paths.Count) LoadAt(index, 0, false);
+            if (index >= 0 && index < paths.Count)
+            {
+                playbackRequestGeneration++;
+                LoadAt(index, 0, false);
+            }
         }
 
         public void Seek(double value)

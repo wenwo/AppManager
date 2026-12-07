@@ -349,7 +349,7 @@ namespace AppManager.Controls
             }
             if (it.Active)
             {
-                using (SolidBrush b = new SolidBrush(Theme.NavSelected))
+                using (SolidBrush b = new SolidBrush(Theme.SidebarSelected))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
             }
             else if (index == hoverIndex)
@@ -357,10 +357,10 @@ namespace AppManager.Controls
                 using (SolidBrush b = new SolidBrush(Theme.NavHover))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
             }
-            // 键盘焦点环：只在侧栏持有焦点时画，和「选中」区分开
+            // 键盘焦点环：只在侧栏持有焦点时画，弱化描边以免盖过选中底色
             if (it.Active && Focused)
             {
-                using (Pen ring = new Pen(Theme.Accent, 1))
+                using (Pen ring = new Pen(Color.FromArgb(70, Theme.Accent), 1))
                     Draw.DrawRoundedRect(g, ring, r, Dpi(Theme.RadiusControl));
             }
             if ((index == dragIndex || index == externalDragIndex) && it.DropTarget)
@@ -368,11 +368,11 @@ namespace AppManager.Controls
                 using (Pen p = new Pen(Theme.Accent, 2))
                     Draw.DrawRoundedRect(g, p, r, Dpi(Theme.RadiusControl));
             }
-            Color tc = it.Active ? Theme.AccentText : Theme.TextPrimary;
+            Color tc = it.Active ? Theme.SidebarSelectedText : Theme.TextPrimary;
             int iconSize = Dpi(20);
             CategoryIcons.DrawIcon(g, it.Icon,
                 new Rectangle(r.X + Dpi(8), r.Y + (r.Height - iconSize) / 2, iconSize, iconSize),
-                it.Active ? Theme.AccentText : Theme.IconColor);
+                it.Active ? Theme.SidebarSelectedText : Theme.IconColor);
             if (collapsed) return;
             using (SolidBrush br = new SolidBrush(tc))
                 Draw.DrawStringLeft(g, it.Text, Font, br,

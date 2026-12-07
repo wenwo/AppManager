@@ -1056,36 +1056,62 @@ namespace AppManager
 
             string bad = Path.Combine(root, "corrupt-video.3gp");
             File.WriteAllText(bad, "this is not a video file");
-            string good = Path.Combine(root, "video-after-failure.png");
-            using (Bitmap frame = new Bitmap(64, 48))
-            {
-                using (Graphics g = Graphics.FromImage(frame)) g.Clear(Color.SteelBlue);
-                frame.Save(good, ImageFormat.Png);
-            }
+            string missing = Path.Combine(root, "missing-video.mp4");
+            string good = WriteSilence("video-after-failure.wav", 8);
 
             using (Form host = new Form { ShowInTaskbar = false, Size = new Size(900, 640), StartPosition = FormStartPosition.Manual, Location = new Point(-2000, -2000) })
             using (VideoPlayerControl video = new VideoPlayerControl { Dock = DockStyle.Fill })
             {
                 host.Controls.Add(video);
                 host.Show();
-                video.Open(new List<string> { bad, good }, 0);
+                int starting = 0;
+                video.PlaybackStarting += delegate { starting++; };
+                video.Open(new List<string> { bad, missing, good }, 0);
                 Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000),
                     "corrupt video did not enter the failure state");
+                Check(starting == 0, "corrupt video announced PlaybackStarting before its decode failure");
                 string failure = (string)Field(video, "failText");
                 Check(failure != null && failure.StartsWith("无法播放此视频", StringComparison.Ordinal),
                     "unexpected failure text: " + failure);
 
                 Call(video, "Next");
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000),
+                    "missing video did not enter the failure state");
+                Check((string)Field(video, "failText") == "文件不存在" && starting == 0,
+                    "missing video showed the wrong failure or announced playback");
+
+                Call(video, "Next");
+                Call(video, "TogglePlay");   // 尚未收到 FILE_LOADED：播放命令本身不能提前暂停音乐
+                Check(starting == 0, "play command announced PlaybackStarting before the file loaded");
                 Check(PumpUntil(delegate { return (bool)Field(video, "fileLoaded") && !(bool)Field(video, "loadFailed"); }, 15000),
                     "next video did not load after a failure");
+                Check(starting == 1, "successfully loaded video did not announce PlaybackStarting exactly once");
+
+                Call(video, "TogglePlay");
+                Check(PumpUntil(delegate { return !(bool)Field(video, "playing"); }, 5000), "loaded video did not pause");
+                Check(starting == 1, "pausing a loaded video announced PlaybackStarting");
+                Call(video, "TogglePlay");
+                Check(starting == 2, "resuming a loaded video did not announce PlaybackStarting exactly once");
+
+                Call(video, "Prev");
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000),
+                    "previous missing video did not fail again");
+                Check(starting == 2, "returning to a missing video announced PlaybackStarting");
 
                 Call(video, "Prev");
                 Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000),
                     "previous corrupt video did not fail again");
+                Check(starting == 2, "returning to a corrupt video announced PlaybackStarting");
+
+                Call(video, "Next");
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000),
+                    "missing video did not fail again during forward navigation");
+                Check(starting == 2, "missing video announced PlaybackStarting during forward navigation");
 
                 Call(video, "Next");
                 Check(PumpUntil(delegate { return (bool)Field(video, "fileLoaded") && !(bool)Field(video, "loadFailed"); }, 15000),
-                    "next video did not recover after a second failure");
+                    "next video did not recover after repeated failures");
+                Check(starting == 3, "recovered video did not announce PlaybackStarting exactly once");
 
                 FieldInfo engineField = typeof(VideoPlayerControl).GetField("mpv", BindingFlags.Instance | BindingFlags.NonPublic);
                 video.Visible = false;
