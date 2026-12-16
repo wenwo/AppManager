@@ -39,6 +39,7 @@ namespace AppManager
 
         // 语义色：危险/成功/状态等，集中管理避免魔法值散落
         public static readonly Color DeleteRed = Color.FromArgb(245, 74, 69);
+        public static readonly Color RowDangerText = Color.FromArgb(193, 37, 33); // 列表悬停和选中底色上的小字号危险操作
         // 危险操作实底按钮（删除等）的悬停 / 按下色：与强调色按钮同样的「悬停略亮、按下略暗」
         public static readonly Color DangerHover = Color.FromArgb(248, 99, 94);
         public static readonly Color DangerPressed = Color.FromArgb(221, 62, 57);

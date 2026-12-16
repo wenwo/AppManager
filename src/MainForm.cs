@@ -2147,7 +2147,7 @@ namespace AppManager
             RefreshGrid(false);
         }
 
-        /// <summary>在打开查看器前结清旧搜索，避免延迟 Tick 随后刷新列表并关闭刚打开的查看器。</summary>
+        /// <summary>键盘取结果或打开查看器前应用最新搜索，避免随后延迟刷新。</summary>
         private void FlushPendingSearch()
         {
             if (!searchDebounce.Enabled) return;
@@ -3292,6 +3292,8 @@ namespace AppManager
         /// <summary>刷新集合侧边栏与信息页：可见性、集合列表与封面、选中态、信息页数据。</summary>
         private void UpdateCollectionUi()
         {
+            // 添加页只临时遮住集合栏。保留当前位置，关闭页面时由 RefreshGrid 补做同步。
+            if (addPage != null) return;
             Dictionary<string, string> keyMap = pendingCollectionSidebarKeyMap;
             pendingCollectionSidebarKeyMap = null;
             if (search != null)
@@ -7494,16 +7496,13 @@ namespace AppManager
                 search.Focus();
                 return true;
             }
-            // 搜索框内回车：启动首个可见结果（输入即搜、回车即开）
-            if (keyData == Keys.Return && search != null && search.ContainsFocus && SearchActive)
+            // 防抖期间 shownApps 仍是旧结果，取首项或转移焦点前先应用当前输入。
+            if (search != null && search.ContainsFocus && (keyData == Keys.Down || (keyData == Keys.Return && SearchActive)))
             {
-                if (shownApps.Count > 0) OnLaunch(shownApps[0]);
-                return true;
-            }
-            // 搜索框内按下方向键：焦点交给网格，用方向键/Enter 继续浏览与启动
-            if (keyData == Keys.Down && search != null && search.ContainsFocus && shownApps.Count > 0)
-            {
-                grid.Focus();
+                FlushPendingSearch();
+                if (shownApps.Count == 0) return true;
+                if (keyData == Keys.Return) OnLaunch(shownApps[0]);
+                else grid.FocusSearchResults();
                 return true;
             }
             // Ctrl+V：集合信息页编辑态粘贴剪贴板图片作为封面（焦点在名称/简介输入框时按普通文本粘贴）

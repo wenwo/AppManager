@@ -113,6 +113,7 @@ namespace AppManager
                 Run("layout restore keeps stash entries created after the snapshot", RestoreKeepsNewerStash);
                 Run("search results only offer removal for items in the category; record delete purges keyed config", SearchContextRemoval);
                 Run("search follows the selected category and direct collection scope in database and fallback", SearchScopeFollowsCategory);
+                Run("search keys use the latest results even before the debounce tick", SearchKeysBeforeRefresh);
                 Run("search field scales once and clear button follows input", SearchFieldClearButton);
                 Run("scanner name merge never lets files or document shortcuts swallow software", ScannerNameMerge);
                 Run("scanner merges duplicate launch targets only when arguments also match", ScannerLaunchIdentityMerge);
@@ -121,6 +122,9 @@ namespace AppManager
                 Run("membership checks recognise every added category, like the listing projection", MultiMembershipCategories);
                 Run("grid scroll range follows width changes so the last rows stay reachable", GridScrollFollowsWidth);
                 Run("wide windows spread grid cards and list columns evenly; narrow layout is unchanged", WideLayoutSpreads);
+                Run("list row actions stay clear of all columns in narrow windows", NarrowListColumns);
+                Run("list row actions have readable contrast on hover and selection", ListActionContrast);
+                Run("list row actions and opening an item require distinct left clicks", ListActionButtons);
                 Run("toolbar reserves room for long counts and lets the mini player fill the gap", ToolbarCountAndPlayerWidth);
                 Run("grid measures only visible rows; column width grows while scrolling to wider rows", GridVisibleMeasurement);
                 Run("list header paints before rows for empty and populated lists with bounded measurement", GridHeaderFirstPaint);
@@ -5530,6 +5534,17 @@ namespace AppManager
                     Thread.Sleep(150);
                     Application.DoEvents();
                     Check(fired == 2, "idle pause/resume fired an extra scan");
+
+                    watcher.Pause();
+                    MethodInfo poll = typeof(AutoScanWatcher).GetMethod("OnPollTick", Private);
+                    poll.Invoke(watcher, new object[] { null, EventArgs.Empty });
+                    poll.Invoke(watcher, new object[] { null, EventArgs.Empty });
+                    Check(!timer.Enabled, "periodic poll restarted the timer during pause");
+                    typeof(AutoScanWatcher).GetMethod("OnDebounceTick", Private).Invoke(watcher, new object[] { timer, EventArgs.Empty });
+                    Check(fired == 2, "queued tick bypassed pause");
+                    watcher.Resume();
+                    PumpUntil(delegate { return fired >= 3; });
+                    Check(fired == 3 && !timer.Enabled, "paused polls were not merged into a single scan");
                 }
             }
         }
@@ -8677,12 +8692,15 @@ namespace AppManager
         {
             AppConfig config = RenameConfig("add-page-main");
             config.AutoScan = false;
+            // 不依赖先前的添加用例，也不枚举真实图片目录和桌面。
+            Dictionary<string, string> last = (Dictionary<string, string>)typeof(Controls.MediaAddPage).GetField("lastFolders", StaticPrivate).GetValue(null);
+            last["照片"] = last["文件夹"] = last["软件"] = root;
             string collectionKey = CollectionKeys.Make("照片", "旅行");
             AppInfo image = AddEntry(config, "照片", Path.Combine(config.ResourceStorePath, "照片", "trip.png"), false, true, "trip");
+            AppInfo other = AddEntry(config, "照片", Path.Combine(config.ResourceStorePath, "照片", "other.png"), false, true, "other");
             config.Collections.Add(new ResourceCollection { Parent = "照片", Name = "旅行" });
             CollectionOps.AddMember(config, image.Key, collectionKey);
             Check(config.Save(), "database fixture save failed");
-            config.Database.PublishCatalog(config, new List<AppInfo> { image });
 
             using (MainForm form = new MainForm(config))
             {
@@ -8693,7 +8711,7 @@ namespace AppManager
                 form.ClientSize = new Size(1200, 720);
                 form.Show();
                 Application.DoEvents();
-                typeof(MainForm).GetField("allApps", Private).SetValue(form, new List<AppInfo> { image });
+                typeof(MainForm).GetField("allApps", Private).SetValue(form, new List<AppInfo> { image, other });
                 Invoke(form, "OnModeChanged", Controls.SidebarControl.ContentMode.Website);
                 Application.DoEvents();
 
@@ -8704,6 +8722,9 @@ namespace AppManager
                 Control settings = (Control)field("settingsPage");
                 Control addBtn = (Control)field("addBtn");
                 Check(collection.Visible && grid.Visible && addBtn.Visible, "fixture did not open an editable resource category");
+                Invoke(form, "EnterCollection", collectionKey);
+                Check((string)field("currentCollection") == collectionKey && grid.RowDeleteText == "移除"
+                    && ((List<AppInfo>)field("shownApps")).Single().TargetPath == image.TargetPath, "fixture did not enter the collection");
 
                 // 在主窗口里打开：盖住标题行以下，侧栏、集合栏、列表和添加按钮都收起
                 Invoke(form, "PickFiles");
@@ -8739,6 +8760,11 @@ namespace AppManager
                 Check(field("addPage") == null && page.IsDisposed, "escape did not close the add page");
                 Check(sidebar.Visible && collection.Visible && grid.Visible && addBtn.Visible && grid.Left == collection.Right,
                     "main content did not return after closing the add page");
+                List<AppInfo> shown = (List<AppInfo>)field("shownApps");
+                Check((string)field("currentCollection") == collectionKey && (bool)field("collectionEntered")
+                    && grid.RowDeleteText == "移除" && shown.Count == 1 && shown[0].TargetPath == image.TargetPath,
+                    "refresh while adding changed scope: " + field("currentCollection") + "/" + field("collectionEntered")
+                    + "/" + grid.RowDeleteText + "/" + shown.Count);
 
                 // 托盘菜单「设置」：先关掉添加页再进设置页
                 Invoke(form, "PickFiles");
@@ -9618,6 +9644,101 @@ namespace AppManager
             }
         }
 
+        private static void NarrowListColumns()
+        {
+            using (Controls.AppGridControl grid = new Controls.AppGridControl { GridMode = false, ShowTimeColumn = true, ShowRowActions = true })
+            using (Bitmap bitmap = new Bitmap(1, 1))
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                Type type = grid.GetType();
+                int dpi = DpiHelper.ForControl(grid);
+                string sort = null;
+                grid.SortRequested += delegate(string column) { sort = column; };
+                foreach (string category in new string[] { "照片", "旅行和家庭照片,图片素材,摄影记录" })
+                foreach (int width in new int[] { 584, 567, 424, 452, 320, 700, 1600 })
+                {
+                    grid.Size = new Size(DpiHelper.Scale(width, dpi), 320);
+                    grid.SetApps(new List<AppInfo> { new AppInfo { Key = "photo", Name = "旅行照片", Category = category,
+                        TargetPath = category == "照片" ? null : Path.Combine(root, category, "photo.jpg") } });
+                    Rectangle row = (Rectangle)type.GetMethod("ListRowRect", Private).Invoke(grid, new object[] { 0 });
+                    int reserve = (int)type.GetMethod("ActionReserveWidth", Private).Invoke(grid, null);
+                    object[] cols = { graphics, row, reserve, null, null, null, null, null };
+                    type.GetMethod("ListColumns", Private).Invoke(grid, cols);
+                    Rectangle name = (Rectangle)cols[3], cat = (Rectangle)cols[4], size = (Rectangle)cols[5],
+                        time = (Rectangle)cols[6], location = (Rectangle)cols[7];
+                    Check(name.Width >= DpiHelper.Scale(76, dpi), "name too narrow at " + width + ": " + name);
+                    if (width >= 567) Check(cat.Width > 0 && size.Width > 0 && time.Width > 0 && location.Width > 0, "lost columns at " + width);
+                    int edge = name.Right;
+                    foreach (Rectangle column in new Rectangle[] { cat, size, time, location })
+                    {
+                        if (column.IsEmpty) continue;
+                        Check(edge < column.Left && column.Width > 0, "columns collide at " + width + ": " + edge + " / " + column);
+                        edge = column.Right;
+                    }
+                    Check(edge == row.Right - 12 - reserve, "columns intrude into actions at " + width + ": " + edge);
+                    if (!time.IsEmpty)
+                    {
+                        grid.HandleHeaderClick(graphics, new Point(time.Left + time.Width / 2, 10));
+                        Check(sort == "time", "date header no longer matches its column");
+                        sort = null;
+                    }
+                }
+            }
+        }
+
+        private static void ListActionContrast()
+        {
+            using (Controls.AppGridControl grid = new Controls.AppGridControl())
+            using (Bitmap sample = new Bitmap(1, 1))
+            using (Graphics graphics = Graphics.FromImage(sample))
+            {
+                graphics.Clear(Theme.Background);
+                graphics.FillRectangle((Brush)ReadField(grid, "selectRowBrush"), 0, 0, 1, 1);
+                Color text = ((SolidBrush)ReadField(grid, "actionRedBrush")).Color;
+                foreach (Color background in new Color[] { Theme.RowHover, sample.GetPixel(0, 0) })
+                    Check(Contrast(text, background) >= 4.5, "delete action contrast too low: " + Contrast(text, background));
+            }
+        }
+
+        private static void ListActionButtons()
+        {
+            using (Controls.AppGridControl grid = new Controls.AppGridControl { Size = new Size(584, 320), GridMode = false, ShowRowActions = true })
+            {
+                grid.SetApps(new List<AppInfo> { new AppInfo { Key = "photo", Name = "photo" } });
+                int opened = 0, renamed = 0, deleted = 0, menus = 0;
+                grid.LaunchRequested += delegate { opened++; };
+                grid.RenameRequested += delegate { renamed++; };
+                grid.DeleteRequested += delegate { deleted++; };
+                grid.MenuRequested += delegate { menus++; };
+                Rectangle row = (Rectangle)grid.GetType().GetMethod("ListRowRect", Private).Invoke(grid, new object[] { 0 });
+                int dpi = DpiHelper.ForControl(grid);
+                int remove = row.Right - 12 - DpiHelper.Scale(24, dpi);
+                int rename = remove - DpiHelper.Scale(48, dpi) - DpiHelper.Scale(4, dpi);
+                int body = row.Left + 80;
+                Action<MouseButtons, int, int> click = delegate(MouseButtons button, int count, int x)
+                {
+                    grid.GetType().GetMethod(count == 1 ? "OnMouseClick" : "OnMouseDoubleClick", Private).Invoke(grid,
+                        new object[] { new MouseEventArgs(button, count, x, row.Top + row.Height / 2, 0) });
+                };
+                click(MouseButtons.Middle, 1, rename);
+                click(MouseButtons.Middle, 1, remove);
+                click(MouseButtons.Right, 1, remove);
+                click(MouseButtons.Right, 2, body);
+                click(MouseButtons.Middle, 2, body);
+                click(MouseButtons.Left, 2, rename);
+                click(MouseButtons.Left, 2, remove);
+                Check(renamed == 0 && deleted == 0 && opened == 0 && menus == 1,
+                    "unexpected rename/delete/open/menu: " + renamed + "/" + deleted + "/" + opened + "/" + menus);
+                click(MouseButtons.Left, 1, rename);
+                click(MouseButtons.Left, 1, remove);
+                click(MouseButtons.Left, 2, body);
+                Check(renamed == 1 && deleted == 1 && opened == 1, "left click actions no longer work");
+                grid.ShowRowActions = false;
+                click(MouseButtons.Left, 2, remove);
+                Check(opened == 2, "hidden buttons still intercept double-clicks");
+            }
+        }
+
         private static void ToolbarCountAndPlayerWidth()
         {
             AppConfig config = RenameConfig("toolbar-count");
@@ -10154,6 +10275,68 @@ namespace AppManager
                 }
             }
             finally { config.Database = database; }
+        }
+
+        private static void SearchKeysBeforeRefresh()
+        {
+            AppConfig config = RenameConfig("search-keys");
+            config.AutoScan = false;
+            AppInfo first = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.txt"), false, true, "alpha");
+            AppInfo second = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "bravo.txt"), false, true, "bravo");
+            using (MainForm form = ResourceForm(config, "文档", first, second))
+            {
+                ShowMain(form);
+                Controls.SearchField search = (Controls.SearchField)ReadField(form, "search");
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                Controls.TextViewerControl viewer = (Controls.TextViewerControl)ReadField(form, "textViewer");
+                System.Windows.Forms.Timer timer = (System.Windows.Forms.Timer)ReadField(form, "searchDebounce");
+                MethodInfo command = typeof(MainForm).GetMethod("ProcessCmdKey", Private);
+                Action<Keys> press = delegate(Keys key) {
+                    Check((bool)command.Invoke(form, new object[] { new Message(), key }), "unhandled search key: " + key);
+                };
+                search.FocusInput();
+                search.Text = "alpha";
+                Invoke(form, "FlushPendingSearch");
+                Check(search.ContainsFocus && ((List<AppInfo>)ReadField(form, "shownApps")).Single().Key == first.Key, "fixture did not show alpha");
+                search.Text = "bravo";
+                Check(timer.Enabled, "fixture did not schedule search");
+                press(Keys.Return);
+                Check(viewer.Visible && viewer.CurrentPath == second.TargetPath && !timer.Enabled,
+                    "immediate Enter opened the wrong search result: " + viewer.CurrentPath);
+                Invoke(form, "HideTextViewer");
+                search.FocusInput();
+                search.Text = "noresults";
+                press(Keys.Return);
+                Check(!viewer.Visible && search.ContainsFocus && !timer.Enabled, "empty search opened an old result");
+                search.Text = "alpha";
+                press(Keys.Down);
+                Check(grid.Focused && grid.SelectedApps.Single().Key == first.Key && !timer.Enabled, "Down did not select the new result");
+                search.FocusInput();
+                search.Text = "noresults";
+                press(Keys.Down);
+                Check(search.ContainsFocus && !timer.Enabled && grid.SelectedApps.Count == 0, "empty search moved focus to stale rows");
+                press(Keys.Escape);
+                Check(search.Text == "" && ((List<AppInfo>)ReadField(form, "shownApps")).Count == 2, "Escape did not restore the category");
+
+                // 长列表滚离首行后，从搜索框进入的选中项必须露在吸顶表头下方，并且能点中。
+                grid.GridMode = false;
+                List<AppInfo> rows = new List<AppInfo>();
+                for (int i = 0; i < 80; i++) rows.Add(new AppInfo { Key = "row:" + i, Name = "Row " + i });
+                grid.SetApps(rows);
+                Rectangle row = (Rectangle)grid.GetType().GetMethod("ListRowRect", Private).Invoke(grid, new object[] { 0 });
+                foreach (int selected in new int[] { 0, 1 })
+                {
+                    search.FocusInput();
+                    grid.AutoScrollPosition = new Point(0, row.Height * 10);
+                    Check(grid.SelectedCount == selected && -grid.AutoScrollPosition.Y > row.Bottom, "fixture did not scroll past the first row");
+                    press(Keys.Down);
+                    int y = row.Top + grid.AutoScrollPosition.Y;
+                    Point center = new Point(row.Left + 60, y + row.Height / 2);
+                    Check(grid.Focused && grid.SingleSelectedApp == rows[0] && y >= row.Top
+                        && (int)grid.GetType().GetMethod("HitIndex", Private).Invoke(grid, new object[] { center }) == 0,
+                        "Down left the active row behind the fixed header: y=" + y + ", header=" + row.Top);
+                }
+            }
         }
 
         private static void SearchFieldClearButton()

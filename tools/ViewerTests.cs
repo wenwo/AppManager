@@ -58,7 +58,7 @@ namespace AppManager
                 Run("PDF repeated rendering releases GDI handles", PdfRepeated);
                 Run("viewer rapid switch/close and text selection keys", ViewerLifecycle);
                 Run("viewer resource context reports current item and preserves text body menu", ViewerResourceContext);
-                Run("viewer real mouse input at 96/144 dpi", ViewerRealMouseInput);
+                Run("viewer right clicks at 96/144 dpi", ViewerRealMouseInput);
                 Run("music players advance to the next track when a song ends", MusicAutoAdvance);
                 Run("music keeps playing while its full view is hidden", MusicHiddenPlayback);
                 Run("expanded and mini views share one engine without reloading", MusicSharedSession);
@@ -1779,14 +1779,30 @@ namespace AppManager
                     form.Activate();
                     SetForegroundWindow(form.Handle);
                     DrainFor(100);
-                    SetCursorPos(screen.X, screen.Y);
+                    bool moved = SetCursorPos(screen.X, screen.Y);
                     Thread.Sleep(30);
-                    Input[] inputs = new Input[2];
-                    inputs[0].type = inputs[1].type = INPUT_MOUSE;
-                    inputs[0].mouse.flags = MOUSEEVENTF_RIGHTDOWN;
-                    inputs[1].mouse.flags = MOUSEEVENTF_RIGHTUP;
-                    Check(SendInput(2, inputs, Marshal.SizeOf(typeof(Input))) == 2,
-                        "SendInput did not deliver the real right click");
+                    IntPtr hit = WindowFromPoint(screen);
+                    Control target = Control.FromHandle(hit);
+                    Check(target != null && target.FindForm() == form, "right-click target is outside the test window");
+                    if (moved)
+                    {
+                        Check(Cursor.Position == screen, "cursor moved away from the test window");
+                        Input[] inputs = new Input[2];
+                        inputs[0].type = inputs[1].type = INPUT_MOUSE;
+                        inputs[0].mouse.flags = MOUSEEVENTF_RIGHTDOWN;
+                        inputs[1].mouse.flags = MOUSEEVENTF_RIGHTUP;
+                        Check(SendInput(2, inputs, Marshal.SizeOf(typeof(Input))) == 2,
+                            "SendInput did not deliver the real right click");
+                    }
+                    else
+                    {
+                        // 受限桌面不能定位系统指针，绝不能在用户当前鼠标位置发送点击。
+                        Console.WriteLine("  skipped: real pointer unavailable; testing right-click messages on the hit window");
+                        Point p = target.PointToClient(screen);
+                        IntPtr pos = new IntPtr((p.Y << 16) | (p.X & 0xffff));
+                        SendMessage(hit, 0x0204, (IntPtr)2, pos);   // WM_RBUTTONDOWN, MK_RBUTTON
+                        SendMessage(hit, 0x0205, IntPtr.Zero, pos); // WM_RBUTTONUP
+                    }
                     DrainFor(800);
                     IntPtr remaining = FindNativeMenu();
                     if (remaining != IntPtr.Zero) { seen = true; EndMenu(); DrainFor(100); }
@@ -1963,6 +1979,7 @@ namespace AppManager
         private static extern bool CreateHardLink(string link, string source, IntPtr security);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.U1)]   // CreateSymbolicLink 返回单字节 BOOLEAN，失败时高位不保证为零
         private static extern bool CreateSymbolicLink(string link, string target, int flags);
 
         /// <summary>链接感知保存：硬链接就地重写、符号链接写到最终目标、原文件缺失时直接落位（另存为）。</summary>
@@ -1986,7 +2003,12 @@ namespace AppManager
                 Check(File.ReadAllText(linkTarget) == "new", "symlink target not updated");
                 Check((File.GetAttributes(sym) & FileAttributes.ReparsePoint) != 0, "symlink replaced by a regular file");
             }
-            else Console.WriteLine("  skipped: symbolic link creation not permitted");
+            else
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 1314 && error != 5) throw new Exception("symlink fixture failed: " + error);
+                Console.WriteLine("  skipped: symbolic link creation not permitted (Win32 " + error + ")");
+            }
             // 原文件不存在：直接落位（供查看器「另存为」使用）
             string missing = Path.Combine(root, "missing.txt");
             TextPreview.Write(missing, "created", new UTF8Encoding(false));

@@ -5,6 +5,7 @@ $verificationDir = Join-Path ([IO.Path]::GetTempPath()) ('AppManagerVerify_' + [
 [IO.Directory]::CreateDirectory($verificationDir) | Out-Null
 $app = Join-Path $verificationDir 'AppManager.verify.exe'
 $regression = Join-Path $verificationDir 'AppManager.regression.exe'
+$mpv = Join-Path $verificationDir 'libmpv-2.dll'
 $process = $null
 try {
     $sources = Get-ChildItem (Join-Path $project 'src') -Recurse -Filter *.cs | ForEach-Object FullName
@@ -28,6 +29,9 @@ try {
     if ($process.ExitCode -ne 0) { throw 'Selftest failed.' }
     & $compiler /nologo /target:exe /main:AppManager.RegressionTests /utf8output "/out:$regression" $manifest @references @sources (Join-Path $PSScriptRoot 'RegressionTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Regression compilation failed.' }
+    # Playback tests run outside the application directory. Keep the DLL lookup local to the test executable.
+    $installedMpv = Join-Path $env:LOCALAPPDATA 'AppManager\libmpv-2.dll'
+    if (Test-Path -LiteralPath $installedMpv) { Copy-Item -LiteralPath $installedMpv -Destination $mpv }
     & $regression
     if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed.' }
 }
@@ -36,5 +40,6 @@ finally {
     if ($process) { $process.Dispose() }
     [IO.File]::Delete($app)
     [IO.File]::Delete($regression)
+    [IO.File]::Delete($mpv)
     [IO.Directory]::Delete($verificationDir)
 }

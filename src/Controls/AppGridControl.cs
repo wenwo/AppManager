@@ -40,7 +40,7 @@ namespace AppManager.Controls
         private readonly ThemedToolTip cellTip = new ThemedToolTip();
         private string cellTipText = string.Empty;
         private readonly SolidBrush actionBlueBrush = new SolidBrush(Theme.AccentText);
-        private readonly SolidBrush actionRedBrush = new SolidBrush(Theme.DeleteRed);
+        private readonly SolidBrush actionRedBrush = new SolidBrush(Theme.RowDangerText);
         private Font subFont;
         private Font actionFont;
         private Font headerFont;   // 列表表头字体（与辅助信息同级，避免过度加粗）
@@ -1128,16 +1128,15 @@ namespace AppManager.Controls
                 ListColumns(g, r, actionReserve, out nameRect, out catRect, out sizeRect, out timeRect, out locRect);
 
                 // 名称：占据图标与分类列之间的剩余宽度，超宽省略
-                Draw.DrawStringLeft(g, a.DisplayName(), Font, textBrush, nameRect);
+                if (nameRect.Width > 0) Draw.DrawStringLeft(g, a.DisplayName(), Font, textBrush, nameRect);
 
                 // 分类（左对齐，胶囊组左边缘固定 → 上下对齐）
-                DrawCategoryChips(g, a, catRect.X, catRect.Right, r);
+                if (!catRect.IsEmpty) DrawCategoryChips(g, a, catRect.X, catRect.Right, r);
 
                 // 大小（右对齐，数字纵向对齐）/ 日期（资源模式，拍摄时间或修改时间回退）/ 实际位置（贴右边缘）
-                Draw.DrawStringRight(g, FormatSize(a), subFont, subTextBrush, sizeRect);
-                if (ShowTimeColumn)
-                    Draw.DrawStringRight(g, FormatDate(a), subFont, subTextBrush, timeRect);
-                DrawStringPath(g, LocationText(a), locRect);
+                if (!sizeRect.IsEmpty) Draw.DrawStringRight(g, FormatSize(a), subFont, subTextBrush, sizeRect);
+                if (!timeRect.IsEmpty) Draw.DrawStringRight(g, FormatDate(a), subFont, subTextBrush, timeRect);
+                if (!locRect.IsEmpty) DrawStringPath(g, LocationText(a), locRect);
 
                 // 行右侧 iOS 文字按钮：仅悬停当前行显示（占位宽度已由 ActionReserveWidth 预留，避免列跳动）
                 if (ShowRowActions && i == hoverIndex) PaintRowActions(g, a, r);
@@ -1163,54 +1162,46 @@ namespace AppManager.Controls
                 Invalidate();
             }
 
-            nameRect = Rectangle.Empty;
-            timeRect = Rectangle.Empty;
-            sizeRect = Rectangle.Empty;
-            catRect = Rectangle.Empty;
-            locRect = Rectangle.Empty;
-
-            // 宽行：按「名称列取舒适宽度」算出余量，均分到名称右侧各数据列之前的间距（列数 = 间距数），
-            // 各列均匀铺开；名称文字仍可一直写到分类列前（长名称不会在旁边留着空白时被截断）。
-            // 行宽不足时 spare ≤ 0，间距保持 ColGap，与原排法完全一致
-            int gap = ColGap;
+            // 小屏工作区可能比窗口最小尺寸还窄。各列连最小间距都放不下时，只保留名称和能放下的排序列。
             int dataColumns = ShowTimeColumn ? 4 : 3;
-            int spare = rightEnd - textLeft - NameColComfortW(row.Width) - catW - locW - SizeColW
-                - (ShowTimeColumn ? TimeColW : 0) - dataColumns * ColGap;
-            if (spare > 0) gap += spare / dataColumns;
-
-            for (int attempt = 0; attempt < 2; attempt++)
+            int flexible = rightEnd - textLeft - SizeColW - (ShowTimeColumn ? TimeColW : 0);
+            if (flexible < NameColMinW + CatColMinW + LocColMinW + dataColumns * Dpi(4))
             {
-                locRect = new Rectangle(rightEnd - locW, row.Y, locW, row.Height);
-                int x = locRect.X - gap;
-                if (ShowTimeColumn)
+                catRect = sizeRect = timeRect = locRect = Rectangle.Empty;
+                int space = rightEnd - textLeft - NameColMinW;
+                if (ShowTimeColumn && space >= TimeColW + ColGap)
                 {
-                    timeRect = new Rectangle(x - TimeColW, row.Y, TimeColW, row.Height);
-                    x = timeRect.X - gap;
+                    timeRect = new Rectangle(rightEnd - TimeColW, row.Y, TimeColW, row.Height);
+                    rightEnd = timeRect.Left - ColGap;
                 }
-                sizeRect = new Rectangle(x - SizeColW, row.Y, SizeColW, row.Height);
-                catRect = new Rectangle(sizeRect.X - gap - catW, row.Y, catW, row.Height);
-
-                int nameW = catRect.X - ColGap - textLeft;
-                if (nameW < 0) nameW = 0;
-                nameRect = new Rectangle(textLeft, row.Y, nameW, row.Height);
-
-                // 名称列优先可读：宽度不够时从位置列让位（资源/软件列表同口径）
-                if (nameW >= NameColMinW) break;
-                int canShrink = locW - LocColMinW;
-                if (canShrink <= 0) break;
-                locW -= Math.Min(NameColMinW - nameW, canShrink);
+                if (rightEnd - textLeft >= NameColMinW + SizeColW + ColGap)
+                {
+                    sizeRect = new Rectangle(rightEnd - SizeColW, row.Y, SizeColW, row.Height);
+                    rightEnd = sizeRect.Left - ColGap;
+                }
+                nameRect = new Rectangle(textLeft, row.Y, Math.Max(0, rightEnd - textLeft), row.Height);
+                return;
             }
 
-            // 极端窄宽度：位置列已到下限名称仍不足，强制把右侧列右移，名称至少保留 NameColMinW 可读
-            if (nameRect.Width < NameColMinW)
+            // 锁定操作区左边界。先收窄位置和分类，再均匀收紧列间距，给名称留出可读宽度。
+            int budget = flexible - NameColMinW - dataColumns * ColGap;
+            locW = Math.Min(locW, Math.Max(LocColMinW, budget - catW));
+            catW = Math.Min(catW, Math.Max(CatColMinW, budget - locW));
+            int remaining = flexible - catW - locW;
+            int nameGap = Math.Max(0, Math.Min(ColGap, (remaining - NameColMinW) / dataColumns));
+            // 宽行把余量均分到数据列之间，长名称仍可写到分类列之前。
+            int gap = Math.Max(nameGap, (remaining - NameColComfortW(row.Width)) / dataColumns);
+            locRect = new Rectangle(rightEnd - locW, row.Y, locW, row.Height);
+            int x = locRect.X - gap;
+            timeRect = Rectangle.Empty;
+            if (ShowTimeColumn)
             {
-                int shift = NameColMinW - nameRect.Width;
-                locRect = new Rectangle(locRect.X + shift, locRect.Y, locRect.Width, locRect.Height);
-                if (ShowTimeColumn) timeRect = new Rectangle(timeRect.X + shift, timeRect.Y, timeRect.Width, timeRect.Height);
-                sizeRect = new Rectangle(sizeRect.X + shift, sizeRect.Y, sizeRect.Width, sizeRect.Height);
-                catRect = new Rectangle(catRect.X + shift, catRect.Y, catRect.Width, catRect.Height);
-                nameRect = new Rectangle(textLeft, row.Y, NameColMinW, row.Height);
+                timeRect = new Rectangle(x - TimeColW, row.Y, TimeColW, row.Height);
+                x = timeRect.X - gap;
             }
+            sizeRect = new Rectangle(x - SizeColW, row.Y, SizeColW, row.Height);
+            catRect = new Rectangle(sizeRect.X - gap - catW, row.Y, catW, row.Height);
+            nameRect = new Rectangle(textLeft, row.Y, Math.Max(0, catRect.X - nameGap - textLeft), row.Height);
         }
 
         /// <summary>
@@ -1232,12 +1223,12 @@ namespace AppManager.Controls
             // 每列栏位名与对应数据的对齐方式一致（名称/分类左对齐，大小/日期/位置右对齐）
             // 排序列名追加方向箭头（▲升序/▼降序）
             string arrow = sortAsc ? " ▲" : " ▼";
-            Draw.DrawStringLeft(g, "名称" + (sortColumn == "name" ? arrow : string.Empty), headerFont, subTextBrush, nameRect);
-            Draw.DrawStringLeft(g, "分类", headerFont, subTextBrush, catRect);
-            Draw.DrawStringRight(g, "大小" + (sortColumn == "size" ? arrow : string.Empty), headerFont, subTextBrush, sizeRect);
-            if (ShowTimeColumn)
+            if (nameRect.Width > 0) Draw.DrawStringLeft(g, "名称" + (sortColumn == "name" ? arrow : string.Empty), headerFont, subTextBrush, nameRect);
+            if (!catRect.IsEmpty) Draw.DrawStringLeft(g, "分类", headerFont, subTextBrush, catRect);
+            if (!sizeRect.IsEmpty) Draw.DrawStringRight(g, "大小" + (sortColumn == "size" ? arrow : string.Empty), headerFont, subTextBrush, sizeRect);
+            if (!timeRect.IsEmpty)
                 Draw.DrawStringRight(g, "日期" + (sortColumn == "time" ? arrow : string.Empty), headerFont, subTextBrush, timeRect);
-            Draw.DrawStringRight(g, "位置", headerFont, subTextBrush, locRect);
+            if (!locRect.IsEmpty) Draw.DrawStringRight(g, "位置", headerFont, subTextBrush, locRect);
         }
 
         /// <summary>列表图标：shell 小图标按 1:1 绘制（不缩放，保证清晰细腻）；大于槽位时回退缩放。</summary>
@@ -1670,6 +1661,7 @@ namespace AppManager.Controls
         protected override void OnMouseClick(MouseEventArgs e)
         {
             if (suppressClick) { suppressClick = false; return; }
+            if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             int idx = HitIndex(e.Location);
             if (idx < 0)
             {
@@ -1794,6 +1786,14 @@ namespace AppManager.Controls
             return false;
         }
 
+        /// <summary>从搜索框进入结果，保留已有选择并显示回车将要打开的条目。</summary>
+        internal void FocusSearchResults()
+        {
+            if (apps.Count == 0 || !Focus()) return;
+            if (selected.Count == 0) SelectSingle(0);
+            EnsureVisible(selected[0]);
+        }
+
         /// <summary>滚动到指定条目可见（键盘导航后跟随滚动）。</summary>
         public void EnsureVisible(int index)
         {
@@ -1802,8 +1802,9 @@ namespace AppManager.Controls
             int top = -AutoScrollPosition.Y;
             int view = ClientSize.Height;
             if (view <= 0) return;
+            int header = grid ? 0 : Dpi(ListHeaderH);
             int y = top;
-            if (r.Top < top) y = r.Top;
+            if (r.Top < top + header) y = r.Top - header;
             else if (r.Bottom > top + view) y = r.Bottom - view;
             if (y != top) AutoScrollPosition = new Point(AutoScrollPosition.X, y);
         }
@@ -1824,8 +1825,9 @@ namespace AppManager.Controls
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) return;
             int idx = HitIndex(e.Location);
-            if (idx < 0) return;
+            if (idx < 0 || (!grid && ShowRowActions && HitActionButton(e.Location, idx) >= 0)) return;
             Action<AppInfo> h = LaunchRequested;
             if (h != null) h(apps[idx]);
         }

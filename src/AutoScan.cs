@@ -280,17 +280,16 @@ namespace AppManager
 
         private void OnDebounceTick(object sender, EventArgs e)
         {
-            _debounce.Stop();
             if (_disposed) { return; }
+            _debounce.Stop();
+            if (_paused) { _dirtyWhilePaused = true; return; }
             EventHandler handler = ChangesDetected;
             if (handler != null) { handler(this, EventArgs.Empty); }
         }
 
         private void OnPollTick(object sender, EventArgs e)
         {
-            if (_disposed) { return; }
-            _debounce.Stop();
-            _debounce.Start();
+            Enqueue(string.Empty, false);
         }
 
         public void Dispose()
