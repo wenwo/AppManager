@@ -935,6 +935,8 @@ namespace AppManager
                     if (restoredVersion < SchemaVersion) UpgradeSchema(db, restoredVersion);
                     // 恢复的快照可能来自旧版本，没有后加的索引。
                     EnsureIndexes(db);
+                    // 结构完好的备份也可能含有损坏的配置片段，必须在仍可回滚时验证应用能读取它。
+                    Read();
                     long restoredRevision = Number(db.Scalar("SELECT value FROM metadata WHERE key='revision'"));
                     long nextRevision = Math.Max(revision, restoredRevision) + 1;
                     db.Execute("BEGIN IMMEDIATE");

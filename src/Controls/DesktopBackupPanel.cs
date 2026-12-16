@@ -29,7 +29,7 @@ namespace AppManager.Controls
         private readonly CheckRow files = new CheckRow { Text = "文件" };
         private readonly CheckRow folders = new CheckRow { Text = "文件夹" };
         private readonly ToggleSwitch automatic = new ToggleSwitch { AccessibleName = "自动收纳桌面新快捷方式", AccessibleRole = AccessibleRole.CheckButton, TabStop = true };
-        private readonly RoundButton organize = new RoundButton { Text = "立即整理", Icon = UiIconKind.Organize };
+        private readonly RoundButton organize = new RoundButton { Text = "立即整理", Icon = UiIconKind.Organize, Accent = true };
         private readonly RoundButton update = new RoundButton { Text = "更新备份清单" };
         private bool binding, scan;
         private readonly RoundButton restoreAll = new RoundButton();
@@ -65,12 +65,6 @@ namespace AppManager.Controls
             files.CheckedChanged += delegate { ChangeOptions(); };
             folders.CheckedChanged += delegate { ChangeOptions(); };
             automatic.CheckedChanged += delegate { ChangeOptions(); };
-            automatic.KeyDown += delegate(object sender, KeyEventArgs args)
-            {
-                if (args.KeyData != Keys.Space || !automatic.Enabled) return;
-                automatic.Checked = !automatic.Checked;
-                args.SuppressKeyPress = true;
-            };
             autoLabel.Click += delegate { if (automatic.Enabled) automatic.Checked = !automatic.Checked; };
             organize.Click += delegate { if (organize.Enabled && OrganizeRequested != null) OrganizeRequested(); };
             update.Click += delegate { if (update.Enabled && UpdateRequested != null) UpdateRequested(); };
@@ -160,8 +154,8 @@ namespace AppManager.Controls
         /// <summary>换上最新的清单；数量为 0 时「全部还原」停用。</summary>
         public void SetItems(ICollection<DesktopBackupEntry> items)
         {
-            count = items == null ? 0 : items.Count;
-            list.SetItems(items ?? new DesktopBackupEntry[0]);
+            list.SetItems(items);
+            count = list.Count;
             restoreAll.Enabled = !busy && count > 0;
             Invalidate();
         }
@@ -245,7 +239,7 @@ namespace AppManager.Controls
             Draw.DrawListCard(e.Graphics, SettingsCard(), Dpi(Theme.RadiusCard), 0, Height);
             Rectangle rect = new Rectangle(Dpi(Shadow), organize.Bottom, Math.Max(0, Width - Dpi(Shadow) * 2), Dpi(32));
             bool hasStatus = status.Length > 0;
-            Color color = !hasStatus ? Theme.TextSecondary : (statusWarning ? Theme.WarningText : Theme.SuccessText);
+            Color color = !hasStatus ? Theme.TextSecondary : statusWarning ? Theme.WarningText : busy ? Theme.AccentText : Theme.SuccessText;
             using (SolidBrush brush = new SolidBrush(color))
                 Draw.DrawStringLeft(e.Graphics, hasStatus ? status : "共 " + count + " 项", Theme.CaptionFont, brush, rect);
         }

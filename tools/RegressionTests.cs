@@ -45,8 +45,15 @@ namespace AppManager
                 Run("auto stash quiet period starts when the whole restore batch ends", RestoreSuppressionStartsAtEnd);
                 Run("collection thumbnails do not stay loading when the completion post is lost", CollectionThumbsLostPost);
                 Run("desktop copy mode keeps same-name files and rolls back failed save", DesktopCopySafety);
+                Run("desktop refresh preserves registered files with temporary-looking names", DesktopRefreshNames);
+                Run("desktop launcher keeps foreign shortcuts and is idempotent", DesktopLauncherSafety);
+                Run("desktop move confirmation defaults to cancel and names both desktops", DesktopMoveConfirmation);
+                Run("desktop restore requires reconfirmation when the list changes", DesktopRestoreConfirmation);
+                Run("desktop organize warns about locked items and resets on retry", DesktopPartialResult);
                 Run("desktop organizer settings match runtime eligibility and preserve preferences", DesktopOptionsPanel);
                 Run("auto stash reuses a matching backup instead of adding a suffix", AutoStashReusesMatchingBackup);
+                Run("auto stash preserves same-target shortcuts from both desktops", AutoStashSeparateDesktops);
+                Run("auto stash never deletes an existing backup when validation fails", AutoStashInvalidOrigin);
                 Run("self shortcuts are identified by target instead of display name", SelfShortcutTarget);
                 Run("copy: complete tree and file contents", CopyComplete);
                 Run("copy limits: entries / bytes / timeout / depth", CopyLimits);
@@ -144,7 +151,10 @@ namespace AppManager
                 Run("grid reorder persists in software, resource and collection scopes", GridReorderScopes);
                 Run("OLE export payload count follows the actual distinct exportable paths", DragExportPayload);
                 Run("sidebar scrolls with high-resolution wheel deltas; header strip matches grid client width", ShellWheelAndHeader);
-                Run("collection sidebar keeps its width and alignment across tray hide/restore", CollectionSidebarTrayRestore);
+                Run("collection sidebar keeps its width and alignment across tray hide/restore and settings", CollectionSidebarTrayRestore);
+                Run("settings preserve newer desktop options after a save conflict", SettingsDesktopConflict);
+                Run("settings reload failure stops desktop work and can recover", SettingsReloadFailure);
+                Run("settings do not open behind a busy task or briefly show the previous panel", SettingsPanelNavigation);
                 Run("settings page rows, dependent switches, inline storage actions, scrolling and DPI layout", SettingsPageRows);
                 Run("settings in the main window: rescan feedback, storage edits with save rollback, wheel routing", SettingsRescanFeedback);
                 Run("minimize keeps the laid-out controls and restore lays out at the real size", MinimizeKeepsLayout);
@@ -1037,6 +1047,37 @@ namespace AppManager
                 Check(!removed && File.ReadAllText(locked) == "l" && !File.Exists(Path.Combine(dir, "a.txt")), "locked file handling wrong");
                 Check(File.ReadAllText(Path.Combine(far, "dir", "a.txt")) == "a"
                     && File.ReadAllText(Path.Combine(far, "dir", "sub", "locked.txt")) == "l", "target copy incomplete");
+
+                // 搬家中部分文件占用，清单又写入失败：未占用的原件也不能丢。
+                string free = Path.Combine(dir, "free.txt");
+                File.WriteAllText(free, "free");
+                string readOnly = Path.Combine(dir, "sub", "read-only.txt");
+                File.WriteAllText(readOnly, "original");
+                File.SetAttributes(readOnly, FileAttributes.ReadOnly);
+                AppConfig config = RenameConfig("desktop-cross-volume");
+                Check(config.Save(), config.DatabaseError);
+                DesktopOrganizer worker = new DesktopOrganizer(config);
+                MethodInfo backup = typeof(DesktopOrganizer).GetMethod("BackupItem", Private);
+                object[] args = { dir, far, "pending", true, false, false };
+                using (Sqlite db = new Sqlite(config.Database.FilePath, false))
+                    db.Execute("CREATE TRIGGER fail_desktop_move BEFORE INSERT ON records WHEN NEW.section='DesktopBackup' BEGIN SELECT RAISE(ABORT,'test failure'); END");
+                try
+                {
+                    using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        Check((int)backup.Invoke(worker, args) == 0, "failed desktop move reported success");
+                }
+                finally
+                {
+                    Check((File.GetAttributes(readOnly) & FileAttributes.ReadOnly) != 0 && File.ReadAllText(readOnly) == "original", "read-only source changed");
+                    File.SetAttributes(readOnly, FileAttributes.Normal);
+                    using (Sqlite db = new Sqlite(config.Database.FilePath, false)) db.Execute("DROP TRIGGER IF EXISTS fail_desktop_move");
+                }
+                Check(File.Exists(free) && File.ReadAllText(free) == "free" && File.ReadAllText(locked) == "l"
+                    && !Directory.Exists(Path.Combine(far, "pending")) && config.DesktopBackup.Count == 0, "rollback lost a source or left an orphan");
+                using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    Check((int)backup.Invoke(worker, args) == 1, "retry failed");
+                Check(File.Exists(locked) && !File.Exists(free) && File.ReadAllText(Path.Combine(far, "pending", "free.txt")) == "free"
+                    && !config.DesktopBackup.Single().IsCopy && worker.OrganizeWarning.Contains("残留"), "partial move is not restorable as a full folder");
 
                 // 正常目录：源完全移除
                 string clean = Path.Combine(root, "xv-clean");
@@ -2193,6 +2234,40 @@ namespace AppManager
             Check(File.Exists(source2) && !File.Exists(Path.Combine(destDir, "rollback.txt")), "failed save left an orphan copy");
         }
 
+        private static void DesktopRefreshNames()
+        {
+            AppConfig config = RenameConfig("desktop-refresh");
+            DesktopOrganizer worker = new DesktopOrganizer(config);
+            string source = Path.Combine(DesktopOrganizer.PublicDesktop, "报告.copy-final.tmp");
+            File.WriteAllText(source, "keep");
+            Check(worker.Organize(new DesktopOrganizeOptions(false, false, true, false)) >= 1, "file not moved");
+            DesktopBackupEntry saved = config.DesktopBackup.Single(e => e.OriginalPath == source);
+            string staging = saved.CurrentPath + ".copy-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(staging, "unfinished");
+            worker.UpdateBackup();
+            worker.UpdateBackup();
+            Check(config.DesktopBackup.Contains(saved) && !config.DesktopBackup.Any(e => e.CurrentPath == staging), "refresh lost original or adopted staging file");
+            Check(worker.RestoreOne(saved) && File.ReadAllText(source) == "keep", "public desktop record cannot be restored");
+            File.Delete(source);
+            File.Delete(staging);
+        }
+
+        private static void DesktopLauncherSafety()
+        {
+            string desk = DesktopOrganizer.UserDesktop;
+            string foreign = Path.Combine(desk, "应用中心.lnk");
+            string self = Application.ExecutablePath;
+            MethodInfo create = typeof(DesktopOrganizer).GetMethod("CreateShortcut", StaticPrivate);
+            create.Invoke(null, new object[] { foreign, Path.Combine(root, "other.exe"), "other" });
+            byte[] before = File.ReadAllBytes(foreign);
+            DesktopOrganizer worker = new DesktopOrganizer(RenameConfig("desktop-launcher"));
+            DesktopOrganizeOptions files = new DesktopOrganizeOptions(false, false, true, false);
+            worker.TidyDesktop(self, files);
+            worker.TidyDesktop(self, files);
+            Check(File.ReadAllBytes(foreign).SequenceEqual(before), "existing unrelated shortcut overwritten");
+            Check(Directory.GetFiles(desk, "应用中心*.lnk").Count(DesktopOrganizer.IsSelfShortcut) == 1, "launcher duplicated or missing");
+        }
+
         private static void SelfShortcutTarget()
         {
             MethodInfo create = typeof(DesktopOrganizer).GetMethod("CreateShortcut", BindingFlags.Static | BindingFlags.NonPublic);
@@ -2213,6 +2288,45 @@ namespace AppManager
             Check(!DesktopOrganizer.IsSelfShortcut(misleading), "same-name shortcut to another executable was protected");
             Check(!(bool)skippable.Invoke(null, new object[] { Path.GetFileName(misleading), misleading }), "full organize protected a same-name shortcut to another executable");
             Check(!DesktopOrganizer.IsSelfShortcut(broken), "broken shortcut was treated as self");
+        }
+
+        private static void AutoStashInvalidOrigin()
+        {
+            AppConfig cfg = RenameConfig("invalid-origin");
+            string name = "invalid-" + Guid.NewGuid().ToString("N") + ".lnk";
+            string incoming = Path.Combine(DesktopOrganizer.UserDesktop, name);
+            string existing = Path.Combine(Paths.DesktopBackupDir, name);
+            Directory.CreateDirectory(Paths.DesktopBackupDir);
+            Scanner.SaveShortcut(incoming, Path.Combine(root, "incoming.exe"), "incoming");
+            byte[] before = File.ReadAllBytes(incoming);
+            File.WriteAllText(existing, "keep");
+            cfg.DesktopBackup.Add(new DesktopBackupEntry { OriginalPath = "bad|path", CurrentPath = existing });
+            int failed;
+            DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { incoming }, out failed);
+            Check(File.Exists(existing) && File.ReadAllText(existing) == "keep" && before.SequenceEqual(File.ReadAllBytes(incoming)) && failed == 1,
+                "failure before copy removed someone else's backup");
+            File.Delete(existing);
+            string reserved = Path.Combine(Paths.DesktopBackupDir, Path.GetFileNameWithoutExtension(name) + "_1.lnk");
+            cfg.DesktopBackup.Add(new DesktopBackupEntry { OriginalPath = Path.Combine(DesktopOrganizer.PublicDesktop, name), CurrentPath = reserved });
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { incoming }, out failed) == 1 && failed == 0
+                && !File.Exists(existing) && !File.Exists(reserved) && cfg.DesktopBackup.Count == 3,
+                "new shortcut reused the missing file of an older record");
+        }
+
+        private static void AutoStashSeparateDesktops()
+        {
+            AppConfig cfg = RenameConfig("separate-desktops");
+            string name = "dual-" + Guid.NewGuid().ToString("N") + ".lnk";
+            string user = Path.Combine(DesktopOrganizer.UserDesktop, name), shared = Path.Combine(DesktopOrganizer.PublicDesktop, name);
+            string target = Path.Combine(root, "common.exe");
+            Scanner.SaveShortcut(user, target, "user");
+            Scanner.SaveShortcut(shared, target, "shared");
+            byte[] first = File.ReadAllBytes(user), second = File.ReadAllBytes(shared);
+            int failed;
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { user, shared }, out failed) == 2 && failed == 0
+                && cfg.DesktopBackup.Count == 2, "different desktops merged");
+            Check(new DesktopOrganizer(cfg).RestoreAll() == 2 && first.SequenceEqual(File.ReadAllBytes(user)) && second.SequenceEqual(File.ReadAllBytes(shared)),
+                "both shortcuts must return to the right desktop unchanged");
         }
 
         private static void AutoStashReusesMatchingBackup()
@@ -2912,8 +3026,11 @@ namespace AppManager
                 Application.DoEvents();
                 Check(info.Visible && info.Left == collection.Right, "collection info moved or stayed hidden after restore");
 
-                // 设置页打开期间集合栏不得出现；关闭设置后集合栏和网格必须恢复对齐。
-                typeof(MainForm).GetField("currentCollection", Private).SetValue(form, null);
+                // 设置页临时遮住集合，后台刷新和开关变动都不能清掉当前位置。
+                Invoke(form, "OpenSettings");
+                Invoke(form, "UpdateCollectionUi");
+                Invoke(form, "CloseSettings");
+                Check(info.Visible && !grid.Visible, "settings refresh lost the collection info page");
                 typeof(MainForm).GetField("collectionEntered", Private).SetValue(form, true);
                 Invoke(form, "RefreshGrid");
                 Application.DoEvents();
@@ -2922,6 +3039,7 @@ namespace AppManager
                 Application.DoEvents();
                 Check(settings.Visible, "settings page did not open");
                 Check(!collection.Visible, "collection sidebar remained visible in settings");
+                ClickSettingsRow((Controls.SettingsPage)settings, "显示隐藏项", MouseButtons.Left);
                 Invoke(form, "HideToTray");
                 Application.DoEvents();
                 Invoke(form, "UpdateCollectionUi");
@@ -2936,6 +3054,13 @@ namespace AppManager
                 Check(!settings.Visible, "settings page did not close");
                 Check(collection.Visible && collection.Width == expandedWidth, "collection sidebar did not return after closing settings");
                 Check(collection.Left == sidebar.Width && grid.Left == collection.Right, "grid and collection sidebar are misaligned after closing settings");
+                Check((string)typeof(MainForm).GetField("currentCollection", Private).GetValue(form) == collectionKey
+                    && grid.Visible && grid.RowDeleteText == "移除", "settings refresh lost the active collection");
+                Invoke(form, "OpenSettings");
+                config.Collections.Clear();   // 模拟设置页中恢复了不含原集合的配置
+                Invoke(form, "CloseSettings");
+                Check(typeof(MainForm).GetField("currentCollection", Private).GetValue(form) == null
+                    && grid.RowDeleteText == "删除", "settings kept a stale collection filter after restore");
             }
         }
 
@@ -3017,6 +3142,7 @@ namespace AppManager
             {
                 if ((string)item.GetType().GetField("Title").GetValue(item) != title) continue;
                 Rectangle b = (Rectangle)item.GetType().GetField("Bounds").GetValue(item);
+                Check(page.ClientRectangle.Contains(b), "settings navigation item clipped: " + title);
                 Point p = new Point(b.Left + b.Width / 2, b.Top + b.Height / 2);
                 typeof(Control).GetMethod("OnMouseDown", Private).Invoke(page, new object[] { new MouseEventArgs(MouseButtons.Left, 1, p.X, p.Y, 0) });
                 typeof(Control).GetMethod("OnMouseUp", Private).Invoke(page, new object[] { new MouseEventArgs(MouseButtons.Left, 1, p.X, p.Y, 0) });
@@ -3038,6 +3164,173 @@ namespace AppManager
                 if (BusyChanged != null) BusyChanged(this, EventArgs.Empty);
             }
             public bool ScrollByWheel(int delta) { Wheel += delta; return true; }
+        }
+
+        private static void SettingsDesktopConflict()
+        {
+            AppConfig config = RenameConfig("settings-conflict");
+            config.AutoScan = config.OrganizeCopy = config.AutoOrganizeDesktop = false;
+            Check(config.Save(), "failed to create desktop options fixture");
+            using (MainForm form = new MainForm(config))
+            {
+                Invoke(form, "BuildControls");
+                AppConfig other = AppConfig.Load();
+                other.OrganizeCopy = other.AutoOrganizeDesktop = true;
+                Check(other.Save(), "failed to save newer desktop options");
+                Invoke(form, "SaveDesktopOptions", new DesktopOrganizeOptions(false, true, false, true), false);
+                Control panel = (Control)typeof(MainForm).GetField("desktopBackupPanel", Private).GetValue(form);
+                RadioButton copy = (RadioButton)panel.GetType().GetField("copy", Private).GetValue(panel);
+                Check(config.OrganizeCopy && config.AutoOrganizeDesktop && copy.Checked, "failed save overwrote reloaded desktop options");
+                config.ShowHidden = !config.ShowHidden;
+                Check(config.Save() && AppConfig.Load().OrganizeCopy, "an unrelated save reverted newer desktop options");
+                config.LoadFailed = true;   // 未能从数据库回填时，手动撤回本次编辑
+                Invoke(form, "SaveDesktopOptions", new DesktopOrganizeOptions(false, true, false, false), false);
+                Check(config.OrganizeCopy && config.AutoOrganizeDesktop && copy.Checked, "failed desktop edit was not reverted");
+                Controls.SettingsPage page = (Controls.SettingsPage)typeof(MainForm).GetField("settingsPage", Private).GetValue(form);
+                page.Size = new Size(1100, 650);
+                Invoke(form, "BindSettingsPage");
+                bool hidden = config.ShowHidden, tray = config.CloseToTray;
+                ClickSettingsRow(page, "显示隐藏项", MouseButtons.Left);
+                ClickSettingsRow(page, "关闭时隐藏到托盘", MouseButtons.Left);
+                page.SelectSection(Controls.SettingsPage.SettingsSection.Scan);
+                ClickSettingsRow(page, "自动扫描应用与桌面变化", MouseButtons.Left);
+                Check(config.ShowHidden == hidden && page.ShowHidden == hidden && config.CloseToTray == tray
+                    && page.CloseToTray == tray && !config.AutoScan && !page.AutoScan, "unsaved switches remained active");
+            }
+        }
+
+        private static void SettingsReloadFailure()
+        {
+            string original = Paths.ConfigFileOverride;
+            string dir = Path.Combine(root, "settings-reload");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                Paths.ConfigFileOverride = Path.Combine(dir, "config.xml");
+                AppConfig before = RenameConfig("settings-reload");
+                before.AutoScan = false;
+                using (MainForm form = new MainForm(before))
+                {
+                    typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
+                    form.ShowInTaskbar = false;
+                    form.StartPosition = FormStartPosition.Manual;
+                    form.Location = new Point(-3000, -3000);
+                    form.Show();
+                    Invoke(form, "OpenSettings");
+                    File.WriteAllText(Paths.ConfigFileOverride, "<broken>");
+                    bool warned = AnswerMessageDialog("配置重载失败", 1, delegate { Invoke(form, "ReloadAfterRestore"); });
+                    FieldInfo active = typeof(MainForm).GetField("config", Private);
+                    object panel = typeof(MainForm).GetField("desktopBackupPanel", Private).GetValue(form);
+                    Check(warned && ((AppConfig)active.GetValue(form)).LoadFailed && typeof(MainForm).GetField("autoScan", Private).GetValue(form) == null
+                        && (bool)Invoke(form, "DesktopWorkBlocked", panel), "failed reload still allows desktop work");
+                    Paths.ConfigFileOverride = Path.Combine(dir, "valid.xml");
+                    before.CategoryViewMode["常用"] = false;
+                    Check(before.Save(), "could not prepare valid settings");
+                    Invoke(form, "ReloadAfterRestore");
+                    Controls.ToggleSwitch toggle = (Controls.ToggleSwitch)typeof(MainForm).GetField("viewToggle", Private).GetValue(form);
+                    Check(!((AppConfig)active.GetValue(form)).LoadFailed && !(bool)Invoke(form, "DesktopWorkBlocked", panel)
+                        && !toggle.Checked, "valid reload did not restore the view and unlock desktop work");
+                }
+            }
+            finally { Paths.ConfigFileOverride = original; }
+        }
+
+        private static void SettingsPanelNavigation()
+        {
+            AppConfig config = RenameConfig("settings-navigation");
+            config.AutoScan = false;
+            using (MainForm form = new MainForm(config))
+            {
+                typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3000, -3000);
+                form.Show();
+                Controls.SettingsPage page = (Controls.SettingsPage)typeof(MainForm).GetField("settingsPage", Private).GetValue(form);
+                Controls.DesktopBackupPanel desktop = (Controls.DesktopBackupPanel)typeof(MainForm).GetField("desktopBackupPanel", Private).GetValue(form);
+                desktop.SetBusy(true);
+                Invoke(form, "OpenSettings");
+                Invoke(form, "OpenSettingsSection", Controls.SettingsPage.SettingsSection.Scan);
+                Check(!page.Visible && page.Section == Controls.SettingsPage.SettingsSection.General, "opened an unrelated settings section while locked");
+                desktop.SetBusy(false);
+                Invoke(form, "OpenSettingsSection", Controls.SettingsPage.SettingsSection.DesktopBackup);
+                Check(desktop.Visible, "settings stayed locked after desktop task finished");
+                Invoke(form, "CloseSettings");
+                int refreshes = 0;
+                desktop.RefreshRequested += delegate { refreshes++; };
+                Invoke(form, "OpenSettingsSection", Controls.SettingsPage.SettingsSection.Scan);
+                Check(!desktop.Visible && refreshes == 0 && page.Section == Controls.SettingsPage.SettingsSection.Scan,
+                    "direct settings navigation refreshed the old panel");
+                form.ClientSize = new Size(DpiHelper.Scale(960, form.LayoutDpi), DpiHelper.Scale(560, form.LayoutDpi));
+                Invoke(form, "OpenSettingsSection", Controls.SettingsPage.SettingsSection.ImportHistory);
+                ImportHistoryDialog history = (ImportHistoryDialog)typeof(MainForm).GetField("importHistoryPanel", Private).GetValue(form);
+                Rectangle tiles = (Rectangle)typeof(ImportHistoryDialog).GetField("tilesRect", Private).GetValue(history);
+                Check(tiles.Width >= DpiHelper.Scale(402, form.LayoutDpi), "import summary captions are clipped at minimum width");
+            }
+        }
+
+        private static void DesktopMoveConfirmation()
+        {
+            AppConfig config = RenameConfig("desktop-confirm-move");
+            config.OrganizeCopy = false;
+            using (MainForm form = CategoryForm(config))
+            using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
+            {
+                bool safe = false;
+                timer.Tick += delegate
+                {
+                    Form dialog = FindModalForm();
+                    if (dialog == null) return;
+                    timer.Stop();
+                    if (dialog is MessageForm && dialog.ActiveControl != null && dialog.ActiveControl.Text == "取消")
+                    {
+                        string message = (string)typeof(MessageForm).GetField("message", Private).GetValue(dialog);
+                        safe = message.Contains("个人") && message.Contains("公共桌面") && message.Contains("移动桌面原件");
+                    }
+                    dialog.Close();
+                };
+                timer.Start();
+                Invoke(form, "DoOrganize");
+                Check(safe && !(bool)Invoke(form, "DesktopWorkRunning"), "moving files was the default or the scope was hidden");
+            }
+        }
+
+        private static void DesktopRestoreConfirmation()
+        {
+            AppConfig config = RenameConfig("desktop-confirm");
+            config.AutoScan = false;
+            config.DesktopBackup.Add(new DesktopBackupEntry { CurrentPath = Path.Combine(Paths.DesktopBackupDir, "first.txt") });
+            using (MainForm form = CategoryForm(config))
+            using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
+            {
+                Controls.DesktopBackupPanel panel = (Controls.DesktopBackupPanel)typeof(MainForm).GetField("desktopBackupPanel", Private).GetValue(form);
+                timer.Tick += delegate
+                {
+                    Form dialog = FindModalForm();
+                    if (dialog == null) return;
+                    timer.Stop();
+                    config.DesktopBackup.Add(new DesktopBackupEntry { CurrentPath = Path.Combine(Paths.DesktopBackupDir, "new.txt") });
+                    if (dialog.Text != "全部还原" || !ClickMessageDialog(dialog, 1)) dialog.Close();
+                };
+                timer.Start();
+                Invoke(form, "RestoreAllDesktopEntries");
+                Check(!panel.Busy && config.DesktopBackup.Count == 2 && ((string)panel.GetType().GetField("status", Private).GetValue(panel)).Contains("重新确认"),
+                    "restore started with a larger list than the user confirmed");
+            }
+        }
+
+        private static void DesktopPartialResult()
+        {
+            AppConfig config = RenameConfig("desktop-partial");
+            DesktopOrganizer worker = new DesktopOrganizer(config);
+            string locked = Path.Combine(DesktopOrganizer.UserDesktop, "locked-item.txt");
+            string free = Path.Combine(DesktopOrganizer.UserDesktop, "free-item.txt");
+            File.WriteAllText(locked, "locked");
+            File.WriteAllText(free, "free");
+            DesktopOrganizeOptions options = new DesktopOrganizeOptions(false, false, true, false);
+            using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+                Check(worker.Organize(options) == 1 && worker.OrganizeWarning.Contains("1 项未完成") && !File.Exists(free), "locked item not reported separately");
+            Check(worker.Organize(options) == 1 && worker.OrganizeWarning.Length == 0, "retry did not clear previous warning");
         }
 
         private static void DesktopOptionsPanel()
@@ -3070,6 +3363,12 @@ namespace AppManager
                 Check(toggle.Enabled && toggle.Checked && changes == 2, "auto preference did not recover");
                 toggle.Checked = false;
                 Check(!DesktopOrganizeOptions.AutoEnabled(cfg) && changes == 3, "auto off not honored");
+                PressAndRelease(toggle, Keys.Space);
+                Check(toggle.Checked && changes == 4 && DesktopOrganizeOptions.AutoEnabled(cfg), "Space must toggle and save exactly once");
+                PressAndRelease(toggle, Keys.Enter);
+                Check(!toggle.Checked && changes == 5, "Enter must toggle and save exactly once");
+                panel.SetItems(new DesktopBackupEntry[] { null });
+                Check(!((Control)panel.GetType().GetField("restoreAll", Private).GetValue(panel)).Enabled, "empty list offers restore all");
                 panel.SetBusy(true);
                 Check(!toggle.Enabled && !shortcuts.Enabled, "busy panel still accepts edits");
             }
@@ -3235,6 +3534,9 @@ namespace AppManager
                     hover = SettingsClient(page, SettingsRowPoint(page, StoreB));
                     typeof(Control).GetMethod("OnMouseMove", Private).Invoke(page, new object[] { new MouseEventArgs(MouseButtons.None, 0, hover.X, hover.Y, 0) });
                     Check(tip.GetToolTip(page) == StoreB, "hovering a location does not offer its full path: " + tip.GetToolTip(page));
+                    page.SelectSection(Controls.SettingsPage.SettingsSection.General);
+                    Check(string.IsNullOrEmpty(tip.GetToolTip(page)), "previous location tooltip survived section switch");
+                    page.SelectSection(Controls.SettingsPage.SettingsSection.Storage);
                     hover = SettingsClient(page, SettingsRowPoint(page, AddRow));
                     typeof(Control).GetMethod("OnMouseMove", Private).Invoke(page, new object[] { new MouseEventArgs(MouseButtons.None, 0, hover.X, hover.Y, 0) });
                     Check(string.IsNullOrEmpty(tip.GetToolTip(page)), "path tooltip stayed on a row that is not a location");
@@ -3302,6 +3604,10 @@ namespace AppManager
                     Rectangle thumb = (Rectangle)thumbRect.Invoke(page, null);
                     Check(thumb.Height > 0, "scrollable page has no scroll thumb");
                     Point grab = new Point(thumb.Left + thumb.Width / 2, thumb.Top + 5);
+                    fire("OnMouseMove", MouseButtons.None, SettingsClient(page, SettingsRowPoint(page, StoreA)));
+                    page.ScrollByWheel(-120 * 200);
+                    Check(tip.GetToolTip(page) != StoreA, "previous location tooltip survived scrolling");
+                    page.ScrollToTop();
                     fire("OnMouseDown", MouseButtons.Left, grab);
                     Check((bool)dragging.GetValue(page), "pressing the scroll thumb did not start a drag");
                     fire("OnMouseMove", MouseButtons.Left, new Point(grab.X, grab.Y + 20));
@@ -3330,6 +3636,9 @@ namespace AppManager
                     Check(!(bool)dragging.GetValue(page), "releasing the mouse did not end the scroll drag");
                     page.Height = 1400;
                     Check(bottom > 0 && (int)scroll.GetValue(page) == 0, "scroll offset was not clamped after the page grew");
+                    page.Height = 340;
+                    ClickSettingsNav(page, "诊断");
+                    Check(page.Section == Controls.SettingsPage.SettingsSection.Diagnostics, "last section is not accessible on a short page");
                 }
                 finally
                 {
@@ -6726,7 +7035,9 @@ namespace AppManager
                 // 4. 进入设置页：放弃正在进行的选封面
                 page = openCover();
                 Check(page != null, "the cover page did not reopen");
-                Invoke(form, "OpenSettings");
+                ClickConfirmation(delegate { Invoke(form, "OpenSettings"); }, false);
+                Check(!settings.Visible && page.Visible && info.IsEditing && desc.Text == "改到一半", "cancelled settings navigation lost the edit");
+                ClickConfirmation(delegate { Invoke(form, "OpenSettings"); }, true);
                 Application.DoEvents();
                 Check(coverField.GetValue(form) == null && page.IsDisposed && settings.Visible, "opening settings left the cover page behind");
 
@@ -6872,6 +7183,17 @@ namespace AppManager
                 Check(restored.Count == 0, "restore started on key down");
                 up.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
                 Check(restored.Count == 1 && restored[0] == entry, "enter did not restore the selected entry");
+                down.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                list.SetItems(new DesktopBackupEntry[] { new DesktopBackupEntry(), entry });
+                up.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                down.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                list.SetBusy(true);
+                list.SetBusy(false);
+                up.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                down.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                down.Invoke(list, new object[] { new KeyEventArgs(Keys.End) });
+                up.Invoke(list, new object[] { new KeyEventArgs(Keys.Enter) });
+                Check(restored.Count == 1, "a stale Enter restored a desktop entry");
             }
 
             // 4 + 5. 勾选项只认左键；单选组只在选中项上停 Tab
@@ -7197,6 +7519,11 @@ namespace AppManager
             Check(SoftwarePickerDialog.Filter(all, "管理", false).Count == 0 && names(SoftwarePickerDialog.Filter(all, " 管理 ", true)) == "任务管理器",
                 "search ignored the system-tool switch");
             Check(SoftwarePickerDialog.Filter(null, "x", true).Count == 0, "null candidates not tolerated");
+            int hidden;
+            Check(SoftwarePickerDialog.Filter(all, "任务器", false, out hidden).Count == 0 && hidden == 1,
+                "hidden count must include only matching system tools");
+            Check(SoftwarePickerDialog.Filter(all, "", true, out hidden).Count == 7 && hidden == 0,
+                "visible system tools counted as hidden");
             AppInfo fuzzy = new AppInfo { Key = "lnk:picker-editor", Name = "Editor X", TargetPath = "D:\\APP\\EditorX\\editor.exe" };
             Check(names(SoftwarePickerDialog.Filter(new List<AppInfo> { fuzzy, excel, installed }, "ex", false)) == "Excel|Editor X",
                 "direct name match was not ranked before the fuzzy match");
@@ -7208,6 +7535,14 @@ namespace AppManager
 
             Check(SoftwarePickerDialog.Where(installed) == "D:\\APP\\ApiFox\\Apifox.exe" && SoftwarePickerDialog.Where(calc) == "应用商店应用"
                 && SoftwarePickerDialog.Where(null) == "", "software location wrong: " + SoftwarePickerDialog.Where(installed));
+
+            // 同一个程序文件既勾成「已安装的软件」又勾成便携 exe 时只留一条（UWP 没有可比对的文件路径）
+            List<string> pickedFiles = new List<string> { "D:\\tools\\a.exe", "D:\\other\\b.exe" };
+            List<string> merged = MainForm.SkipPickedPrograms(pickedFiles, new List<AppInfo> {
+                new AppInfo { TargetPath = "d:\\TOOLS\\A.EXE" },
+                new AppInfo { IsUwp = true, TargetPath = Scanner.AppsFolderPrefix + "Regression!App" } });
+            Check(merged.Count == 1 && merged[0] == "D:\\other\\b.exe", "same program file was registered twice: " + names(merged.ConvertAll(a => new AppInfo { Name = a })));
+            Check(MainForm.SkipPickedPrograms(null, null).Count == 0, "missing picked files not tolerated");
 
             // 关掉「显示系统工具」时已勾选的系统工具一并取消，不会把看不见的条目加进分类；被搜索筛掉的勾选保留
             using (Form host = new Form())
@@ -7221,9 +7556,28 @@ namespace AppManager
                 host.Controls.Add(page);
                 host.Show();
                 Check(page.ShowingInstalled && page.ListedApps.Count == 3, "the add-software page did not start with installed software");
+                host.ClientSize = new Size(960, 560);
+                Control searchBox = (Control)typeof(Controls.MediaAddPage).GetField("appSearch", Private).GetValue(page);
+                Control appList = (Control)typeof(Controls.MediaAddPage).GetField("fileList", Private).GetValue(page);
+                Check(appList.Top - searchBox.Bottom >= Theme.CaptionFont.Height, "software count has no space below search");
+                Controls.ToggleSwitch toggle = (Controls.ToggleSwitch)typeof(Controls.MediaAddPage).GetField("systemToggle", Private).GetValue(page);
+                page.StartAppPreview(cmd);
                 page.ToggleAllListed();
-                ((Controls.ToggleSwitch)typeof(Controls.MediaAddPage).GetField("systemToggle", Private).GetValue(page)).Checked = false;
+                toggle.Checked = false;
+                bool cleared = page.PreviewApp == null;
+                string status = page.StatusText;
+                page.StartAppPreview(installed);
                 ((Controls.SearchField)typeof(Controls.MediaAddPage).GetField("appSearch", Private).GetValue(page)).Text = "Excel";
+                Check(toggle.Focus(), "system toggle cannot receive focus");
+                typeof(Controls.MediaAddPage).GetMethod("ProcessCmdKey", Private).Invoke(page, new object[] { new Message(), Keys.Enter });
+                Check(cleared && page.PreviewApp == null && status.Contains("已选 2 个") && toggle.Checked && !page.Checking,
+                    "system preview cleared=" + cleared + ", search preview cleared=" + (page.PreviewApp == null) + ", status=" + status
+                    + ", toggle=" + toggle.Checked + ", checking=" + page.Checking);
+                // 按住回车的重复 KEYDOWN（lParam 第 30 位置位）不应再切一次，否则每次筛选都会重建列表
+                Message repeat = new Message();
+                repeat.LParam = (IntPtr)0x40000001;
+                typeof(Controls.MediaAddPage).GetMethod("ProcessCmdKey", Private).Invoke(page, new object[] { repeat, Keys.Enter });
+                Check(toggle.Checked, "held Enter toggled the system switch more than once");
                 Check(page.ListedApps.Count == 1 && names(page.CheckedApps) == "Apifox|Excel",
                     "hidden system tool stayed checked or a searched-out selection was dropped: " + names(page.CheckedApps));
             }
@@ -11569,6 +11923,8 @@ namespace AppManager
                 Check(restores == baseline + 2, "Enter pressed before an operation started restores afterwards");
                 enterDown(); list.SetItems(many, null); enterUp();
                 Check(restores == baseline + 2, "Enter pressed before the list reloaded restores afterwards");
+                enterDown(); press(Keys.Home); enterUp();
+                Check(restores == baseline + 2, "Enter restored a different backup after selection changed");
 
                 // Hover tip: only for a name that does not fit, and not while pointing at a button.
                 LayoutBackupInfo longName = new LayoutBackupInfo { Id = "20260201-000000", Name = new string('长', 80), Created = "2026-02-01 00:00:00" };

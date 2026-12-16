@@ -70,7 +70,7 @@ namespace AppManager.Controls
         private static readonly Color TintPurple = Color.FromArgb(124, 92, 235);
         private static readonly Color TintTeal = Color.FromArgb(16, 160, 170);
         private static readonly Color TintGray = Theme.NeutralTint;
-        private static readonly Color WarningText = Theme.WarningText;
+        private static readonly Color WarningText = Color.FromArgb(169, 84, 0);   // 小字号在卡片按下底色上也保持 4.5:1 对比度
 
         // 路径文本过长时省略中间，保留盘符和末级目录
         private static readonly StringFormat PathFormat = MakePathFormat();
@@ -92,6 +92,7 @@ namespace AppManager.Controls
             public string ButtonText;      // 按钮行右侧按钮文字
             public bool Enabled = true;    // 为假时置灰且不响应点击
             public bool Warning;           // 说明文字用警示色
+            public bool Success;
             public bool FirstInCard;
             public bool LastInCard;
             public Action Activate;        // 整行点击的动作；存储位置行和说明行为空
@@ -314,7 +315,7 @@ namespace AppManager.Controls
         {
             if (rescanState == state) return;
             rescanState = state;
-            Rebuild();
+            if (section == SettingsSection.Scan) Rebuild();
         }
 
         /// <summary>更新「运行自测」行：运行中置灰防止重复触发。</summary>
@@ -322,7 +323,7 @@ namespace AppManager.Controls
         {
             if (selfTestRunning == running) return;
             selfTestRunning = running;
-            Rebuild();
+            if (section == SettingsSection.Diagnostics) Rebuild();
         }
 
         /// <summary>自测结束后把结果写在「运行自测」行的说明里（不再弹出提示框）。</summary>
@@ -330,7 +331,7 @@ namespace AppManager.Controls
         {
             selfTestResult = text;
             selfTestWarning = warning;
-            Rebuild();
+            if (!selfTestRunning && section == SettingsSection.Diagnostics) Rebuild();
         }
 
         /// <summary>回到页面顶部（每次进入设置页时调用）。</summary>
@@ -391,7 +392,7 @@ namespace AppManager.Controls
             hoverZone = -1;
             pressedZone = -1;
             contentHeight = 0;
-            if (Width <= 0 || Height <= 0) return;
+            if (Width <= 0 || Height <= 0) { SetPathTip(null); return; }
 
             // 左侧目录：「返回」与标题同一行，下面是各目录项
             int navW = Dpi(NavW);
@@ -399,15 +400,17 @@ namespace AppManager.Controls
             backBtn.Enabled = !Busy;
             navTitleRect = new Rectangle(backBtn.Right + Dpi(12), Dpi(16), Math.Max(0, navW - backBtn.Right - Dpi(24)), Dpi(30));
             int ny = Dpi(NavTop);
+            int gap = Dpi(NavItemGap);
+            int navHeight = Math.Min(Dpi(NavItemH), Math.Max(Dpi(24), (Height - ny - Dpi(8) + gap) / navItems.Count - gap));
             foreach (NavItem item in navItems)
             {
-                item.Bounds = new Rectangle(Dpi(12), ny, navW - Dpi(24), Dpi(NavItemH));
-                ny += Dpi(NavItemH) + Dpi(NavItemGap);
+                item.Bounds = new Rectangle(Dpi(12), ny, navW - Dpi(24), navHeight);
+                ny += navHeight + gap;
             }
 
             // 右侧：页标题 + 说明，内容列靠左、限制最大宽度
             int left = navW + Dpi(PanePad);
-            int width = Math.Max(Dpi(320), Math.Min(Dpi(ContentMaxW), Width - left - Dpi(PanePad)));
+            int width = Math.Max(Dpi(240), Math.Min(Dpi(ContentMaxW), Width - left - Dpi(PanePad)));
             contentSpan = new Rectangle(left, 0, width, 0);
             paneTitleRect = new Rectangle(left, Dpi(22), width, Dpi(34));
             paneNoteRect = new Rectangle(left, Dpi(56), Math.Max(0, Width - left - Dpi(PanePad)), Dpi(22));
@@ -466,7 +469,7 @@ namespace AppManager.Controls
             if (cards.Count > 0) contentHeight = y - Dpi(SectionGap) + Dpi(28);
             if (scrollOffset > MaxScroll) scrollOffset = MaxScroll;
             LayoutPanels(left, width);
-            hoverZone = ZoneUnderCursor();
+            RefreshHover();
             Invalidate();
         }
 
@@ -491,7 +494,8 @@ namespace AppManager.Controls
                     pair.Value.Bounds = new Rectangle(left - Dpi(PanelShadow), viewport.Top,
                         w + Dpi(PanelShadow) * 2, Math.Max(0, viewport.Height - Dpi(24)));
                 }
-                if (pair.Value.Visible != show) pair.Value.Visible = show;
+                // 父页隐藏时 Visible 读到的总是 false，也需要显式隐藏上次的面板。
+                pair.Value.Visible = show;
             }
         }
 
@@ -588,7 +592,11 @@ namespace AppManager.Controls
             bool running = rescanState == RescanState.Running;
             Row r = ButtonRow(GlyphRefresh, TintTeal, "重新扫描", "立即重新读取应用、桌面和已收录的内容。",
                 running ? "扫描中…" : "立即扫描", running, delegate { Raise(RescanRequested); });
-            if (rescanState == RescanState.Done) r.Subtitle = "扫描完成，列表已更新。";
+            if (rescanState == RescanState.Done)
+            {
+                r.Subtitle = "扫描完成，列表已更新。";
+                r.Success = true;
+            }
             else if (rescanState == RescanState.Failed)
             {
                 r.Subtitle = "扫描失败，已保留当前列表。";
@@ -606,6 +614,7 @@ namespace AppManager.Controls
             {
                 r.Subtitle = selfTestResult;
                 r.Warning = selfTestWarning;
+                r.Success = !selfTestWarning;
             }
             return r;
         }
@@ -629,7 +638,11 @@ namespace AppManager.Controls
                 r.Title = storeLocations[i].Path;
                 r.Checked = enabled;
                 if (!enabled) r.Subtitle = "已停用：不再存入新资源，里面已有的资源照常显示。";
-                else if (i == firstEnabled) r.Subtitle = "优先使用。";
+                else if (i == firstEnabled)
+                {
+                    r.Subtitle = "优先使用";
+                    r.Success = true;
+                }
                 else r.Subtitle = "排在前面的位置不可用或放不下时使用。";
                 r.Toggle = delegate
                 {
@@ -744,7 +757,7 @@ namespace AppManager.Controls
             if (value > max) value = max;
             if (value == scrollOffset) return;
             scrollOffset = value;
-            hoverZone = ZoneUnderCursor();   // 滚动不触发 MouseMove，需按当前光标重算悬停区
+            RefreshHover();
             Invalidate();
         }
 
@@ -777,10 +790,13 @@ namespace AppManager.Controls
             GraphicsState state = g.Save();
             try
             {
-                g.SetClip(viewport);
+                g.IntersectClip(viewport);
                 g.TranslateTransform(0, viewport.Top - scrollOffset);
-                PaintCards(g);
-                for (int i = 0; i < rows.Count; i++) PaintRow(g, i);
+                int bottom = scrollOffset + viewport.Height;
+                foreach (Rectangle card in cards)
+                    Draw.DrawListCard(g, card, Dpi(CardRadius), scrollOffset, bottom);
+                for (int i = 0; i < rows.Count && rows[i].Bounds.Top < bottom; i++)
+                    if (rows[i].Bounds.Bottom > scrollOffset) PaintRow(g, i);
             }
             finally { g.Restore(state); }
 
@@ -829,18 +845,6 @@ namespace AppManager.Controls
             }
         }
 
-        private void PaintCards(Graphics g)
-        {
-            using (SolidBrush cardBrush = new SolidBrush(Theme.Card))
-            {
-                foreach (Rectangle card in cards)
-                {
-                    Draw.DrawShadow(g, card, Dpi(CardRadius), 0.18f);
-                    Draw.FillRoundedRect(g, cardBrush, card, Dpi(CardRadius));
-                }
-            }
-        }
-
         private void PaintRow(Graphics g, int index)
         {
             Row r = rows[index];
@@ -880,7 +884,7 @@ namespace AppManager.Controls
             Color titleColor = !r.Enabled ? Theme.TextTertiary : (r.Kind == RowKind.Add ? Theme.AccentText : Theme.TextPrimary);
             Font titleFont = Theme.FontOf(10F);
             using (SolidBrush titleBrush = new SolidBrush(titleColor))
-            using (SolidBrush subBrush = new SolidBrush(r.Warning ? WarningText : Theme.TextSecondary))
+            using (SolidBrush subBrush = new SolidBrush(r.Warning ? WarningText : r.Success ? Theme.SuccessText : Theme.TextSecondary))
             {
                 bool isPath = (r.Kind == RowKind.Store || r.Kind == RowKind.Note);
                 if (string.IsNullOrEmpty(r.Subtitle))
@@ -957,10 +961,10 @@ namespace AppManager.Controls
         /// <summary>存储位置行的上移/下移小按钮：悬停时显示浅底，不可用时图标变淡。</summary>
         private void PaintMoveButton(Graphics g, int row, ZoneKind kind, Rectangle rect, Arrow arrow, bool enabled)
         {
-            int zone = FindZone(row, kind);
-            if (enabled && zone >= 0 && zone == hoverZone && (pressedZone < 0 || pressedZone == zone))
+            if (enabled && hoverZone >= 0 && zones[hoverZone].Row == row && zones[hoverZone].Kind == kind
+                && (pressedZone < 0 || pressedZone == hoverZone))
             {
-                using (SolidBrush hb = new SolidBrush(pressedZone == zone ? Theme.SegmentBg : Theme.RowHover))
+                using (SolidBrush hb = new SolidBrush(pressedZone == hoverZone ? Theme.SegmentBg : Theme.RowHover))
                     Draw.FillRoundedRect(g, hb, rect, Dpi(6));
             }
             DrawChevron(g, Rectangle.Inflate(rect, -Dpi(8), -Dpi(8)), arrow, enabled ? Theme.TextSecondary : Theme.ControlBorder);
@@ -985,13 +989,6 @@ namespace AppManager.Controls
                 pen.LineJoin = LineJoin.Round;
                 g.DrawLines(pen, points);
             }
-        }
-
-        private int FindZone(int row, ZoneKind kind)
-        {
-            for (int i = 0; i < zones.Count; i++)
-                if (zones[i].Row == row && zones[i].Kind == kind) return i;
-            return -1;
         }
 
         /// <summary>行的高亮形状：卡片首行圆上角、末行圆下角、中间行直角，高亮不溢出卡片圆角。</summary>
@@ -1185,12 +1182,12 @@ namespace AppManager.Controls
             return -1;
         }
 
-        /// <summary>按指针当前位置取悬停区：内容重建或滚动后没有鼠标移动消息，需要主动重算。</summary>
-        private int ZoneUnderCursor()
+        /// <summary>内容重建或滚动不触发 MouseMove，点击区和完整路径提示必须一起更新。</summary>
+        private void RefreshHover()
         {
-            if (!IsHandleCreated || !Visible) return -1;
-            Point p = PointToClient(Cursor.Position);
-            return ClientRectangle.Contains(p) ? ZoneAt(p) : -1;
+            Point p = IsHandleCreated && Visible && !scrollDragging ? PointToClient(Cursor.Position) : new Point(-1, -1);
+            hoverZone = ZoneAt(p);
+            SetPathTip(PathAt(p));
         }
     }
 }

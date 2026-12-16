@@ -19,18 +19,27 @@ namespace AppManager
         /// </summary>
         internal static List<AppInfo> Filter(IList<AppInfo> candidates, string keyword, bool includeSystem)
         {
+            int hidden;
+            return Filter(candidates, keyword, includeSystem, out hidden);
+        }
+
+        internal static List<AppInfo> Filter(IList<AppInfo> candidates, string keyword, bool includeSystem, out int hidden)
+        {
+            hidden = 0;
             List<AppInfo> direct = new List<AppInfo>();
             List<AppInfo> fuzzy = new List<AppInfo>();
             if (candidates == null) return direct;
             string kw = (keyword ?? string.Empty).Trim();
+            string fuzzyKeyword = Scanner.NormalizeSearch(kw);   // 一次搜索只归一化一遍关键词
             for (int i = 0; i < candidates.Count; i++)
             {
                 AppInfo a = candidates[i];
                 if (a == null) continue;
-                if (!includeSystem && Scanner.IsSystemComponent(a)) continue;
                 string name = a.Name ?? string.Empty;
-                if (kw.Length == 0 || name.IndexOf(kw, StringComparison.CurrentCultureIgnoreCase) >= 0) direct.Add(a);
-                else if (Scanner.FuzzyMatch(name, kw)) fuzzy.Add(a);
+                bool exact = kw.Length == 0 || name.IndexOf(kw, StringComparison.CurrentCultureIgnoreCase) >= 0;
+                if (!exact && !Scanner.FuzzyMatchNormalized(name, fuzzyKeyword)) continue;
+                if (!includeSystem && Scanner.IsSystemComponent(a)) { hidden++; continue; }
+                (exact ? direct : fuzzy).Add(a);
             }
             direct.AddRange(fuzzy);
             return direct;

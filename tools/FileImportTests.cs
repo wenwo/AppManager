@@ -1150,6 +1150,26 @@ namespace AppManager
                         new ImportDuplicateContext { MemoryEntries = entries }, CancellationToken.None);
                     Check(!report.NeedsPrompt, "software record was reused by a resource import");
                 });
+                Test("identical software in another folder stays a separate record", delegate
+                {
+                    string dir = Path.Combine(root, "dup-software-" + Guid.NewGuid().ToString("N"));
+                    string first = Path.Combine(dir, "first", "tool.exe"), second = Path.Combine(dir, "second", "tool.exe");
+                    Directory.CreateDirectory(Path.GetDirectoryName(first));
+                    Directory.CreateDirectory(Path.GetDirectoryName(second));
+                    File.WriteAllBytes(first, new byte[] { 61, 62, 63 });
+                    File.Copy(first, second);
+                    List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { Path = first, Category = "工具甲", IsResource = false } };
+                    ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = entries };
+                    ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(new[] { second }, "工具乙", false, context, CancellationToken.None);
+                    Check(!report.NeedsPrompt && report.OtherCategoryContent == 0 && report.SameCategoryContent == 0,
+                        "identical software in another folder was treated as a duplicate");
+                    ImportBatch batch = new ImportBatch { Category = "工具乙", Resource = false };
+                    batch.Items.Add(new ImportItem { Source = second, Origin = second, Target = second });
+                    Check(ImportDuplicateInspector.InspectAndApply(batch, new[] { second }, "工具乙", false, context, CancellationToken.None),
+                        "software inspection cancelled");
+                    Check(!batch.Items[0].Reference && string.Equals(batch.Items[0].Source, second, StringComparison.OrdinalIgnoreCase),
+                        "software kept pointing at the other folder's program");
+                });
                 Test("alternate data streams are reported unchecked instead of content duplicates", delegate
                 {
                     string dir = Path.Combine(root, "dup-ads-" + Guid.NewGuid().ToString("N"));

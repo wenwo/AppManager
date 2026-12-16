@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 
 namespace AppManager
 {
@@ -59,7 +58,7 @@ namespace AppManager
     }
 
     /// <summary>
-    /// 桌面一键收纳/还原：递归扫描桌面（最多 2 层），按「收纳范围」（快捷方式/文件/文件夹）
+    /// 桌面一键收纳/还原：只扫描桌面顶层，按「收纳范围」（快捷方式/文件/文件夹）
     /// 与「收纳模式」（搬家=移动 / 副本=拷贝）处理，并清理桌面、保留「应用中心」入口。
     /// 生成备份清单（config.DesktopBackup），支持单条还原与一键全部还原。
     /// </summary>
@@ -82,6 +81,17 @@ namespace AppManager
 
         /// <summary>最近一次 RestoreOne 的失败原因，供界面显示，避免统一误报“备份已不存在”。</summary>
         public string LastRestoreError { get; private set; }
+
+        internal int FailedItems { get; private set; }
+        internal int IncompleteMoves { get; private set; }
+        internal string OrganizeWarning
+        {
+            get
+            {
+                return (FailedItems > 0 ? FailedItems + " 项未完成，请检查占用或权限后重试。" : "")
+                    + (IncompleteMoves > 0 ? IncompleteMoves + " 项在桌面有残留，请核对收纳清单。" : "");
+            }
+        }
 
         /// <summary>备份目录路径（供外部判断/重扫使用）。</summary>
         public static string BackupPath { get { return BackupDir; } }
@@ -155,31 +165,36 @@ namespace AppManager
                 foreach (string path in paths)
                 {
                     if (string.IsNullOrEmpty(path) || !File.Exists(path) || IsAutoStashSuppressed(path)) continue;
-                    if (!IsShortcutFile(path) || IsSelfShortcut(path) || !IsSoftwareShortcut(path)) continue;
-                    string dest = null;
+                    if (!IsShortcutFile(path) || !IsSoftwareShortcut(path)) continue;
+                    string dest = null;   // 仅在复制或替换成功后登记，不能回滚未经本次操作的目标。
                     bool sourceRemoved = false;
                     bool reused = false;
                     DesktopBackupEntry added = null;
                     try
                     {
                         if (!Directory.Exists(ShortcutDestDir)) Directory.CreateDirectory(ShortcutDestDir);
-                        dest = Path.Combine(ShortcutDestDir, Path.GetFileName(path));
-                        if (File.Exists(dest) && SameShortcutLaunch(dest, path))
+                        string candidate = Path.Combine(ShortcutDestDir, Path.GetFileName(path));
+                        // 个人与公共桌面的同名入口必须分别保留，不能用同一份备份还原两处。
+                        DesktopBackupEntry previous = cfg.DesktopBackup.Find(delegate(DesktopBackupEntry value)
                         {
-                            reused = TryReplaceShortcut(path, dest);
+                            return value != null && string.Equals(value.CurrentPath, candidate, StringComparison.OrdinalIgnoreCase);
+                        });
+                        if (previous != null && File.Exists(candidate) && IsPublicItem(previous.OriginalPath) == IsPublicItem(path)
+                            && SameShortcutLaunch(candidate, path))
+                        {
+                            reused = TryReplaceShortcut(path, candidate);
                         }
                         if (!reused)
                         {
-                            if (File.Exists(dest)) dest = UniquePath(ShortcutDestDir, Path.GetFileName(path), false);
-                            File.Copy(path, dest, false);
+                            if (previous != null || File.Exists(candidate) || Directory.Exists(candidate))
+                                candidate = UniquePath(ShortcutDestDir, Path.GetFileName(path), false, cfg.DesktopBackup);
+                            File.Copy(path, candidate, false);
                         }
+                        dest = candidate;
                         try { File.Delete(path); sourceRemoved = true; }
                         catch (Exception ex) { Paths.LogError(new IOException("自动收纳已复制但源快捷方式未删除: " + path, ex)); }
 
-                        DesktopBackupEntry entry = cfg.DesktopBackup.Find(delegate(DesktopBackupEntry value)
-                        {
-                            return value != null && string.Equals(value.CurrentPath, dest, StringComparison.OrdinalIgnoreCase);
-                        });
+                        DesktopBackupEntry entry = reused ? previous : null;
                         if (entry == null)
                         {
                             entry = new DesktopBackupEntry();
@@ -222,6 +237,11 @@ namespace AppManager
                 }
                 return moved;
             }
+        }
+
+        private static bool IsPublicItem(string path)
+        {
+            return string.Equals(Path.GetDirectoryName(path), NormalizeRoot(PublicDesktop), StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool SameShortcutLaunch(string left, string right)
@@ -305,7 +325,7 @@ namespace AppManager
         }
 
         /// <summary>保存失败时撤回本次收纳：搬家移回原位，副本删除本次新建的目标。</summary>
-        private static void RollbackBackedItem(string source, string dest, bool isDir, bool sourceRemoved)
+        private static void RollbackBackedItem(string source, string dest, bool isDir, bool sourceRemoved, List<string> copied)
         {
             try
             {
@@ -316,10 +336,28 @@ namespace AppManager
                     if (isDir) MoveDirectory(dest, source);
                     else MoveFile(dest, source);
                 }
-                else if (isDir) Directory.Delete(dest, true);
-                else File.Delete(dest);
+                else if (isDir)
+                {
+                    // 仅清理复制快照中的目标，保留后来新增的内容，不改动只读源文件。
+                    string root = NormalizeRoot(Path.GetFullPath(source));
+                    for (int i = copied.Count - 1; i >= 0; i--)
+                    {
+                        string path = Path.Combine(dest, copied[i].Substring(root.Length).TrimStart('\\', '/'));
+                        SafeDirectory.EnsureNoLinks(path);
+                        if (Directory.Exists(path)) Directory.Delete(path, false);
+                        else if (File.Exists(path)) DeleteBackupCopy(path);
+                    }
+                }
+                else DeleteBackupCopy(dest);
             }
             catch (Exception ex) { Paths.LogError(new IOException("收纳保存失败后撤回失败: " + dest, ex)); }
+        }
+
+        private static void DeleteBackupCopy(string path)
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            File.Delete(path);
         }
         // 各类目标的备份落点：快捷方式沿用历史扁平布局，文件/文件夹各归子目录
         private static string ShortcutDestDir { get { return BackupDir; } }
@@ -340,60 +378,44 @@ namespace AppManager
             lock (OperationLock)
             {
                 int count = Organize(options);
-                EnsureLauncherShortcutOnDesktop(exePath);
+                try { EnsureLauncherShortcutOnDesktop(exePath); }
+                catch (Exception ex) { FailedItems++; Paths.LogError(new IOException("创建应用中心快捷方式失败。", ex)); }
                 return count;
             }
         }
 
-        /// <summary>在桌面生成/刷新「应用中心」快捷方式（收纳后桌面仅留它）。</summary>
+        /// <summary>复用自己的入口；同名项属于其他程序或无法识别时，另取新名，绝不覆盖。</summary>
         public static void EnsureLauncherShortcutOnDesktop(string exePath)
         {
             if (string.IsNullOrEmpty(exePath)) return;
-            try
+            string desk = UserDesktop;
+            if (string.IsNullOrEmpty(desk)) return;
+            string lnk = Path.Combine(desk, "应用中心.lnk");
+            for (int i = 1; File.Exists(lnk) || Directory.Exists(lnk); i++)
             {
-                string desk = UserDesktop;
-                if (string.IsNullOrEmpty(desk)) return;
-                string lnk = Path.Combine(desk, "应用中心.lnk");
-                CreateShortcut(lnk, exePath, "应用中心");
-                // 通知 shell 刷新图标缓存，避免因图标变更后仍显示旧的兜底图标
-                try { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero); }
-                catch { }
+                if (IsSelfShortcut(lnk)) return;
+                lnk = Path.Combine(desk, "应用中心_" + i + ".lnk");
             }
-            catch { }
+            CreateShortcut(lnk, exePath, "应用中心");
         }
 
-        private const int SHCNE_ASSOCCHANGED = 0x08000000;
-        private const uint SHCNF_IDLIST = 0x0000;
-        [DllImport("shell32.dll")]
-        private static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
-
-        /// <summary>用 PowerShell 创建快捷方式，避免引入 WSH COM 依赖；显式写入 IconLocation。</summary>
+        /// <summary>先写入并校验临时快捷方式，最后以不覆盖方式发布。</summary>
         private static void CreateShortcut(string lnkPath, string target, string desc)
         {
+            string temp = Path.Combine(Path.GetDirectoryName(lnkPath), "." + Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
-                string script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + lnkPath.Replace("'", "''") + "');" +
-                    "$s.TargetPath='" + target.Replace("'", "''") + "';" +
-                    "$s.IconLocation='" + target.Replace("'", "''") + ",0';" +
-                    "$s.Description='" + desc.Replace("'", "''") + "';" +
-                    "$s.WindowStyle=1;$s.Save();";
-                Process p = new Process();
-                p.StartInfo.FileName = "powershell.exe";
-                p.StartInfo.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command " + EscapeArg(script);
-                p.StartInfo.UseShellExecute = false;
-                p.StartInfo.CreateNoWindow = true;
-                p.Start();
-                p.WaitForExit(4000);
+                Scanner.SaveShortcut(temp, target, desc);
+                AppInfo saved = Scanner.ResolveShortcut(temp, "Desktop");
+                if (saved == null || !string.Equals(saved.TargetPath, target, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("应用中心快捷方式校验失败。");
+                File.Move(temp, lnkPath);
             }
-            catch { }
-        }
-
-        private static string EscapeArg(string a)
-        {
-            if (string.IsNullOrEmpty(a)) return "\"\"";
-            if (a.IndexOf(' ') >= 0 || a.IndexOf('"') >= 0)
-                return "\"" + a.Replace("\"", "\"\"") + "\"";
-            return a;
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); }
+                catch (Exception ex) { Paths.LogError(ex); }
+            }
         }
 
         /// <summary>收纳桌面条目（按配置的范围与模式）；返回收纳条目数。配置读取失败时拒绝执行。</summary>
@@ -401,6 +423,7 @@ namespace AppManager
         {
             lock (OperationLock)
             {
+                FailedItems = IncompleteMoves = 0;
                 if (config.LoadFailed) throw new IOException("配置读取失败，已停止整理桌面：" + config.DatabaseError);
                 List<string> desktops = new List<string>
                 {
@@ -429,42 +452,37 @@ namespace AppManager
         {
             int count = 0;
 
-            string[] files;
-            try { files = Directory.GetFiles(dir); }
-            catch { files = new string[0]; }
-            foreach (string f in files)
+            if (options.Shortcuts || options.Files)
             {
-                string name = Path.GetFileName(f);
-                if (IsSkippable(name, f)) continue;
-                if (IsShortcutFile(f))
+                string[] files;
+                try { files = Directory.GetFiles(dir); }
+                catch (Exception ex) { FailedItems++; Paths.LogError(ex); files = new string[0]; }
+                foreach (string f in files)
                 {
-                    if (!options.Shortcuts || !IsSoftwareShortcut(f)) continue;
-                    count += BackupItem(f, ShortcutDestDir, name, false, true, options.Copy);
-                }
-                else
-                {
-                    if (!options.Files) continue;
-                    count += BackupItem(f, FileDestDir, name, false, false, options.Copy);
+                    bool shortcut = IsShortcutFile(f);
+                    if (shortcut ? !options.Shortcuts : !options.Files) continue;
+                    string name = Path.GetFileName(f);
+                    if (IsSkippable(name, f)) continue;
+                    count += BackupItem(f, shortcut ? ShortcutDestDir : FileDestDir, name, false, shortcut, options.Copy);
                 }
             }
 
+            if (!options.Folders) return count;
             string[] subs;
             try { subs = Directory.GetDirectories(dir); }
-            catch { subs = new string[0]; }
+            catch (Exception ex) { FailedItems++; Paths.LogError(ex); return count; }
             foreach (string s in subs)
             {
                 string name = Path.GetFileName(s);
-                if (IsSkippable(name, s) || IsReparsePoint(s)) continue;
-                if (options.Folders)
-                    count += BackupItem(s, FolderDestDir, name, true, false, options.Copy);   // 整目录收纳
-                // 未勾选“收纳文件夹”时不得进入桌面文件夹内部抽取文件，否则会破坏用户目录结构。
+                if (IsSkippable(name, s)) continue;
+                count += BackupItem(s, FolderDestDir, name, true, false, options.Copy);
             }
             return count;
         }
 
         /// <summary>
         /// 备份单个桌面条目：搬家=移动（默认），副本=拷贝（保留原件）。
-        /// 同名目标始终另存新名字；只有源确实已移除才登记为搬家，保存失败则撤回本次搬运。
+        /// 同名目标另存新名字；跨卷目录先登记完整搬家目标，再尝试清理源目录。
         /// </summary>
         private int BackupItem(string source, string destDir, string name, bool isDir, bool isShortcut, bool copy)
         {
@@ -474,32 +492,38 @@ namespace AppManager
             {
                 if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
                 dest = Path.Combine(destDir, name);
-                bool destExists = isDir ? Directory.Exists(dest) : File.Exists(dest);
-                if (destExists) dest = UniquePath(destDir, name, isDir);
+                if (Directory.Exists(dest) || File.Exists(dest)) dest = UniquePath(destDir, name, isDir);
 
-                if (copy)
+                List<string> copied = null;
+                if (isDir)
                 {
-                    if (isDir) CopyDir(source, dest);
-                    else File.Copy(source, dest, false);
+                    if (copy || !SameVolumeAs(source, dest)) copied = CopyDir(source, dest);
+                    else { Directory.Move(source, dest); sourceRemoved = true; }
                 }
-                else
-                {
-                    sourceRemoved = isDir ? MoveDirectory(source, dest) : MoveFile(source, dest);
-                }
+                else if (copy) File.Copy(source, dest, false);
+                else sourceRemoved = MoveFile(source, dest);
 
-                Record(source, dest, isDir, isShortcut, copy || !sourceRemoved);
+                Record(source, dest, isDir, isShortcut, copy || (!isDir && !sourceRemoved));
                 if (!config.Save("physical.desktop.organize"))
                 {
                     DesktopBackupEntry added = config.DesktopBackup.Count == 0 ? null : config.DesktopBackup[config.DesktopBackup.Count - 1];
                     if (added != null && string.Equals(added.CurrentPath, dest, StringComparison.OrdinalIgnoreCase))
                         config.DesktopBackup.Remove(added);
-                    RollbackBackedItem(source, dest, isDir, sourceRemoved);
+                    RollbackBackedItem(source, dest, isDir, sourceRemoved, copied);
                     throw new IOException("收纳清单未能保存：" + config.DatabaseError);
                 }
+                // 保存失败时源目录尚未改动。部分删源时保留完整搬家记录，还原会避开残留目录。
+                if (!copy && copied != null)
+                {
+                    DeleteCopiedSource(NormalizeRoot(Path.GetFullPath(source)), Path.GetFullPath(dest), copied);
+                    sourceRemoved = !Directory.Exists(source);
+                }
+                if (!copy && !sourceRemoved) IncompleteMoves++;
                 return 1;
             }
             catch (Exception ex)
             {
+                FailedItems++;
                 Debug.WriteLine("收纳失败 " + source + ": " + ex.Message);
                 Paths.LogError(ex);
                 return 0;
@@ -537,35 +561,34 @@ namespace AppManager
         {
             if (!string.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase)) return true;
             AppInfo app = Scanner.ResolveShortcut(path, "Desktop");
-            return app == null || Scanner.IsSoftwareTarget(app);
+            return app == null || (!Scanner.IsSelfTarget(app.TargetPath) && Scanner.IsSoftwareTarget(app));
         }
 
         /// <summary>是否跳过：本程序入口、desktop.ini/缩略图缓存、隐藏或系统属性项。</summary>
         private static bool IsSkippable(string name, string fullPath)
         {
             if (string.IsNullOrEmpty(name)) return true;
-            if (IsShortcutFile(fullPath) && IsSelfShortcut(fullPath)) return true;
             string lower = name.ToLowerInvariant();
             if (lower == "desktop.ini" || lower == "thumbs.db") return true;
             try
             {
                 FileAttributes at = File.GetAttributes(fullPath);
-                if ((at & FileAttributes.ReparsePoint) != 0) return true;
-                if ((at & FileAttributes.Hidden) != 0 || (at & FileAttributes.System) != 0) return true;
+                if ((at & (FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System)) != 0) return true;
+                return (at & FileAttributes.Directory) == 0 && IsShortcutFile(fullPath) && !IsSoftwareShortcut(fullPath);
             }
-            catch { }
-            return false;
+            catch (Exception ex) { Paths.LogError(ex); return true; }
         }
 
         /// <summary>在目标目录取不冲突的唯一路径（重名追加 _1/_2…）。</summary>
-        private static string UniquePath(string dir, string name, bool isDir)
+        private static string UniquePath(string dir, string name, bool isDir, List<DesktopBackupEntry> reserved = null)
         {
             string baseName = isDir ? name : Path.GetFileNameWithoutExtension(name);
             string ext = isDir ? string.Empty : Path.GetExtension(name);
             int i = 1;
             string cand;
             do { cand = Path.Combine(dir, baseName + "_" + i + ext); i++; }
-            while (File.Exists(cand) || Directory.Exists(cand));
+            while (File.Exists(cand) || Directory.Exists(cand) || (reserved != null && reserved.Exists(delegate(DesktopBackupEntry e)
+                { return e != null && string.Equals(e.CurrentPath, cand, StringComparison.OrdinalIgnoreCase); })));
             return cand;
         }
 
@@ -1004,7 +1027,7 @@ namespace AppManager
                 Dictionary<string, DesktopBackupEntry> existing =
                     new Dictionary<string, DesktopBackupEntry>(StringComparer.OrdinalIgnoreCase);
                 foreach (DesktopBackupEntry e in config.DesktopBackup)
-                    if (!string.IsNullOrEmpty(e.CurrentPath)) existing[e.CurrentPath] = e;
+                    if (e != null && !string.IsNullOrEmpty(e.CurrentPath)) existing[e.CurrentPath] = e;
 
                 List<DesktopBackupEntry> fresh = new List<DesktopBackupEntry>();
                 HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1023,7 +1046,7 @@ namespace AppManager
                 {
                     if (e == null || string.IsNullOrEmpty(e.CurrentPath) || seen.Contains(e.CurrentPath)) continue;
                     bool exists = e.IsDir ? Directory.Exists(e.CurrentPath) : File.Exists(e.CurrentPath);
-                    if (exists && !IsTemporaryBackupName(e.CurrentPath)) { fresh.Add(e); seen.Add(e.CurrentPath); }
+                    if (exists) { fresh.Add(e); seen.Add(e.CurrentPath); }
                 }
 
                 config.DesktopBackup.Clear();

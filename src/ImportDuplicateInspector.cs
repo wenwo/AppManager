@@ -314,6 +314,9 @@ namespace AppManager
                     continue;
                 }
 
+                // 软件按路径识别：内容相同的程序放在不同目录各有自己的配置和数据，不能当重复复用
+                if (!resource) continue;
+
                 if (item.Folder || !File.Exists(item.Source)) continue;
                 FileState state = null;
                 string reason = null;

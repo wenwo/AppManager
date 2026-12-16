@@ -80,6 +80,19 @@ namespace AppManager
         [ClassInterface(ClassInterfaceType.None)]
         private class CShellLink { }
 
+        internal static void SaveShortcut(string path, string target, string description)
+        {
+            IShellLinkW link = (IShellLinkW)new CShellLink();
+            try
+            {
+                link.SetPath(target);
+                link.SetIconLocation(target, 0);
+                link.SetDescription(description);
+                ((IPersistFile)link).Save(path, true);
+            }
+            finally { Marshal.FinalReleaseComObject(link); }
+        }
+
         public Scanner(AppConfig cfg) { config = cfg; }
 
         // 按名称去重的索引（NormalizeEntryName → 条目）：MergeByName 由 O(n²) 遍历改为 O(1) 查找
@@ -715,8 +728,23 @@ namespace AppManager
         {
             if (string.IsNullOrEmpty(keyword)) return true;
             if (string.IsNullOrEmpty(text)) return false;
-            string k = NormalizeName(keyword);
+            string k = NormalizeSearch(keyword);
             if (k.Length == 0) return true;      // 关键词仅由标点/空白组成，视为无约束
+            return FuzzyMatchNormalized(text, k);
+        }
+
+        /// <summary>搜索关键词的归一化形式：一次搜索里只算一遍，配合 FuzzyMatchNormalized 复用。</summary>
+        internal static string NormalizeSearch(string keyword)
+        {
+            return NormalizeName(keyword);
+        }
+
+        /// <summary>关键词已经归一化时的模糊匹配，判定规则与 FuzzyMatch 相同。internal 供搜索复用。</summary>
+        internal static bool FuzzyMatchNormalized(string text, string normalizedKeyword)
+        {
+            if (string.IsNullOrEmpty(normalizedKeyword)) return true;
+            if (string.IsNullOrEmpty(text)) return false;
+            string k = normalizedKeyword;
             string t = NormalizeName(text);
             if (t.Length == 0) return false;
             if (t.IndexOf(k, StringComparison.Ordinal) >= 0) return true;

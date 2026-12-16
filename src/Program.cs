@@ -160,6 +160,7 @@ namespace AppManager
                         if (config.LoadFailed) throw new IOException("配置读取失败，已停止整理：" + config.DatabaseError);
                         DesktopOrganizer organizer = new DesktopOrganizer(config);
                         count = organizer.TidyDesktop(Application.ExecutablePath);
+                        if (organizer.OrganizeWarning.Length > 0) error = "已收纳 " + count + " 项。" + organizer.OrganizeWarning;
                     }
                     catch (Exception ex) { error = ex.Message; }
                     WriteTidyLog(count, error);

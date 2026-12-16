@@ -59,8 +59,10 @@ namespace AppManager.Controls
                 // 关掉开关表示不要系统工具：已勾选的系统工具一并取消，避免把列表里看不见的条目加进分类
                 if (!systemToggle.Checked)
                 {
+                    int before = checkedApps.Count;
                     foreach (AppInfo app in new List<AppInfo>(checkedApps))
                         if (Scanner.IsSystemComponent(app)) RemoveCheckedApp(app);
+                    if (checkedApps.Count != before) notice = null;
                     CheckedChanged();
                 }
                 if (showingApps) RefreshApps();
@@ -92,7 +94,9 @@ namespace AppManager.Controls
         {
             string keyword = appSearch.Text;
             bool includeSystem = systemToggle.Checked;
-            List<AppInfo> visible = SoftwarePickerDialog.Filter(installed, keyword, includeSystem);
+            int hidden;
+            List<AppInfo> visible = SoftwarePickerDialog.Filter(installed, keyword, includeSystem, out hidden);
+            if (previewPath != null || (previewApp != null && !visible.Contains(previewApp))) ClearPreview();
             listedFiles.Clear();
             listedApps.Clear();
             listedApps.AddRange(visible);
@@ -100,7 +104,6 @@ namespace AppManager.Controls
             foreach (AppInfo app in visible) rows.Add(AppRow(app));
             bool searching = (keyword ?? string.Empty).Trim().Length > 0;
             // 关着「显示系统工具」时，说明还有多少项没列出来，避免以为软件丢了
-            int hidden = includeSystem ? 0 : SoftwarePickerDialog.Filter(installed, keyword, true).Count - visible.Count;
             string empty = hidden > 0 ? "没有" + (searching ? "匹配的" : "可添加的") + "已安装软件；打开「显示系统工具」还有 " + hidden + " 项。"
                 : installed.Count == 0 ? "没有可添加的已安装软件。便携程序可以从左侧的位置里找 .exe。"
                 : "没有匹配的软件。便携程序可以从左侧的位置里找 .exe。";
@@ -148,8 +151,8 @@ namespace AppManager.Controls
                 appSearch.Visible = showingApps;
                 systemToggle.Visible = showingApps;
             }
-            LayoutSoftwareHeader();
-            Invalidate(BrowseHeaderRect());
+            if (appSearch != null) RefreshLayout();
+            else Invalidate(BrowseHeaderRect());
         }
 
         private void LayoutSoftwareHeader()
@@ -165,26 +168,26 @@ namespace AppManager.Controls
             appSearch.Bounds = new Rectangle(left, browseFrame.Y + Dpi(6), searchW, Dpi(32));
         }
 
-        /// <summary>列已安装的软件时的中栏顶部：搜索框右侧是数量，开关左侧是「显示系统工具」，下方一条分隔线。</summary>
+        /// <summary>数量独占一行，窄窗口也能看清隐藏的系统工具数。</summary>
         private void PaintInstalledHeader(Graphics g)
         {
             Rectangle browse = browseFrame;
-            int summaryX = appSearch.Right + Dpi(10);
-            Rectangle summary = new Rectangle(summaryX, browse.Y + Dpi(8), Math.Max(0, systemLabelRect.X - Dpi(8) - summaryX), Dpi(28));
+            Rectangle summary = new Rectangle(appSearch.Left, browse.Y + Dpi(40), Math.Max(0, browse.Width - Dpi(16)), Dpi(22));
             if (summary.Width > 0 && !string.IsNullOrEmpty(folderSummary))
                 TextRenderer.DrawText(g, folderSummary, Theme.CaptionFont, summary, Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "显示系统工具", Theme.CaptionFont, systemLabelRect, Theme.TextSecondary,
+            TextRenderer.DrawText(g, "显示系统工具", Theme.CaptionFont, systemLabelRect,
+                systemToggle != null && !systemToggle.Enabled ? Theme.TextTertiary : Theme.TextSecondary,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             using (Pen line = new Pen(Theme.Separator, 1))
-                g.DrawLine(line, browse.X + 1, browse.Y + Dpi(43), browse.Right - 2, browse.Y + Dpi(43));
+                g.DrawLine(line, browse.X + 1, BrowseHeaderRect().Bottom - 1, browse.Right - 2, BrowseHeaderRect().Bottom - 1);
         }
 
         /// <summary>点「显示系统工具」几个字也能切换开关。</summary>
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && showingApps && systemToggle != null && systemLabelRect.Contains(e.Location))
+            if (e.Button == MouseButtons.Left && showingApps && !checking && systemLabelRect.Contains(e.Location))
                 systemToggle.Checked = !systemToggle.Checked;
         }
 
@@ -238,7 +241,10 @@ namespace AppManager.Controls
 
         private void InvalidateAppRow(AppInfo app)
         {
-            for (int i = 0; i < fileList.Items.Count; i++)
+            int first = fileList.TopIndex;
+            if (first < 0) return;
+            int end = Math.Min(fileList.Items.Count, first + fileList.ClientSize.Height / fileList.ItemHeight + 1);
+            for (int i = first; i < end; i++)
             {
                 FileRow row = fileList.Items[i] as FileRow;
                 if (row != null && ReferenceEquals(row.App, app)) { fileList.InvalidateRow(i); return; }

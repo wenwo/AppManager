@@ -46,9 +46,26 @@ namespace AppManager
                 {
                     AddPickedSoftware(apps, category);
                     List<string> files = new List<string>();
-                    foreach (string file in picked) if (IsSoftwareFile(file)) files.Add(file);
+                    foreach (string file in SkipPickedPrograms(picked, apps)) if (IsSoftwareFile(file)) files.Add(file);
                     if (files.Count > 0) AddPaths(files.ToArray(), category);
                 });
+        }
+
+        /// <summary>
+        /// 去掉已作为「已安装软件」勾选的同一个程序文件：同一个 exe 两种身份各登记一次会出两条记录。
+        /// internal 供回归测试。
+        /// </summary>
+        internal static List<string> SkipPickedPrograms(IEnumerable<string> files, IEnumerable<AppInfo> apps)
+        {
+            List<string> result = new List<string>();
+            if (files == null) return result;
+            HashSet<string> programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (apps != null)
+                foreach (AppInfo app in apps)
+                    if (app != null && !app.IsUwp && !string.IsNullOrEmpty(app.TargetPath)) programs.Add(app.TargetPath);
+            foreach (string file in files)
+                if (!string.IsNullOrEmpty(file) && !programs.Contains(file)) result.Add(file);
+            return result;
         }
 
         /// <summary>

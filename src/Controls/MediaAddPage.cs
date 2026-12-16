@@ -1300,6 +1300,7 @@ namespace AppManager.Controls
             confirmButton.Accent = ready;
             upButton.Enabled = !checking && !showingChecked && !showingApps && ParentFolder(currentFolder) != null;
             allButton.Enabled = !checking && listedFiles.Count + listedApps.Count > 0;
+            if (systemToggle != null) systemToggle.Enabled = !checking;
             allButton.Text = AllListedChecked() ? "取消全选" : "全选";
             bool rootFolder = previewIsFolder && IsDriveRoot(previewPath);
             checkButton.Enabled = !checking && (previewApp != null || previewPath != null) && !rootFolder;
@@ -1481,6 +1482,11 @@ namespace AppManager.Controls
                 // 在输入框里只处理输入的路径，在中栏选中的是文件夹就进入它；只有焦点在中栏文件或「添加」上才是添加
                 if (cancelButton.Focused || backButton.Focused) RequestCancel();
                 else if (SearchFocused) FocusBrowseList();
+                else if (systemToggle != null && systemToggle.Focused)
+                {
+                    // 按住回车时系统会重复投递 KEYDOWN（lParam 第 30 位置位）：只认首次，避免列表反复重建
+                    if ((msg.LParam.ToInt64() & 0x40000000L) == 0) systemToggle.Checked = !systemToggle.Checked;
+                }
                 else if (pathBox.Focused) Check(false);
                 else if (upButton.Focused) GoUp();
                 else if (allButton.Focused) ToggleAllListed();
@@ -1602,7 +1608,8 @@ namespace AppManager.Controls
             upButton.Bounds = new Rectangle(browseFrame.X + Dpi(8), browseFrame.Y + Dpi(8), Dpi(92), Dpi(28));
             allButton.Bounds = new Rectangle(Math.Max(upButton.Right, browseFrame.Right - Dpi(8) - Dpi(96)), browseFrame.Y + Dpi(8), Dpi(96), Dpi(28));
             LayoutSoftwareHeader();
-            Rectangle content = new Rectangle(browseFrame.X + Dpi(4), browseFrame.Y + Dpi(46), Math.Max(0, browseFrame.Width - Dpi(8)), Math.Max(0, browseFrame.Height - Dpi(50)));
+            int contentTop = BrowseHeaderRect().Bottom + Dpi(2);
+            Rectangle content = new Rectangle(browseFrame.X + Dpi(4), contentTop, Math.Max(0, browseFrame.Width - Dpi(8)), Math.Max(0, browseFrame.Bottom - contentTop - Dpi(4)));
             if (imageMode) grid.Bounds = content;
             else
             {
@@ -1624,7 +1631,7 @@ namespace AppManager.Controls
 
         private Rectangle BrowseHeaderRect()
         {
-            return new Rectangle(browseFrame.X, browseFrame.Y, browseFrame.Width, Dpi(44));
+            return new Rectangle(browseFrame.X, browseFrame.Y, browseFrame.Width, Dpi(showingApps ? 66 : 44));
         }
 
         // ===== 绘制 =====

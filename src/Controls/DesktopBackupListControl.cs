@@ -64,6 +64,7 @@ namespace AppManager.Controls
             if (source != null)
                 foreach (DesktopBackupEntry entry in source) if (entry != null) items.Add(entry);
             if (selected >= items.Count) selected = items.Count - 1;
+            enterArmed = false;
             pressedCard = -1;
             pressedAction = -1;
             SetContentHeight(ContentHeight());
@@ -75,6 +76,7 @@ namespace AppManager.Controls
         public void SetBusy(bool value)
         {
             busy = value;
+            enterArmed = false;
             pressedCard = -1;
             pressedAction = -1;
             UpdateHover();
@@ -185,6 +187,7 @@ namespace AppManager.Controls
             Rectangle card = CardBounds(index);
             EnsureVisible(card.Top - Dpi(TopPad), card.Bottom + Dpi(8));
             if (index == selected) return;
+            enterArmed = false;
             selected = index;
             Invalidate();
         }

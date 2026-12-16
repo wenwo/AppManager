@@ -55,6 +55,7 @@ namespace AppManager
                 Run("latest-operation undo, redo and stale rollback rejection", Undo);
                 Run("stale writer rejected; failed transaction keeps all rows", Concurrency);
                 Run("consistent online backup and integrity", Backup);
+                Run("restore rejects unreadable settings and keeps the current database usable", RestoreInvalidSettings);
                 Run("backup overwrite is atomic and reflects the latest commit", BackupOverwrite);
                 Run("indexed keyset pagination, exclusions, hidden and multi-membership", Paging);
                 Run("scoped search uses exact category and collection groups with stable cursors", ScopedSearchPaging);
@@ -541,6 +542,32 @@ namespace AppManager
             string safety = c.Database.Restore(path);
             Check(File.Exists(safety) && c.Database.Read().Favorites.Count == 1, "restore or safety copy failed");
             Check(!c.Save(), "pre-restore in-memory state overwrote restored data");
+        }
+
+        private static void RestoreInvalidSettings()
+        {
+            AppConfig config = Fixture("restore-invalid-settings");
+            string path = Path.Combine(root, "bad-settings.db");
+            config.Database.Backup(path);
+            using (Sqlite db = new Sqlite(path, false))
+            {
+                db.Execute("BEGIN IMMEDIATE");
+                db.Execute("INSERT INTO operations(utc,action,actor,session,pid) VALUES('t','fixture','t','t',0)");
+                db.Execute("UPDATE write_context SET operation_id=? WHERE id=1", db.LastId);
+                db.Execute("UPDATE records SET payload='<ShowHidden>' WHERE section='Settings' AND slot='ShowHidden'");
+                Check(db.Scalar("SELECT changes()") == "1", "missing settings fixture");
+                db.Execute("UPDATE write_context SET operation_id=NULL WHERE id=1");
+                db.Execute("COMMIT");
+            }
+            config.Favorites.Add("after-backup");
+            Check(config.Save(), config.DatabaseError);
+            bool rejected = false;
+            try { config.Database.Restore(path); }
+            catch (System.Xml.XmlException) { rejected = true; }
+            Check(rejected, "restore accepted unreadable settings");
+            Check(config.Database.Read().Favorites.Contains("after-backup"), "failed restore changed the live data");
+            config.ShowHidden = !config.ShowHidden;
+            Check(config.Save() && config.Database.Read().ShowHidden == config.ShowHidden, "failed restore broke subsequent saves");
         }
 
         private static void BackupOverwrite()

@@ -411,6 +411,7 @@ namespace AppManager.Controls
             if (index < 0 || index >= items.Count) return;
             if (reveal) EnsureVisible(index);
             if (index == selected) return;
+            enterArmed = false;
             selected = index;
             Invalidate();
         }

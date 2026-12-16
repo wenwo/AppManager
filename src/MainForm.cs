@@ -863,11 +863,16 @@ namespace AppManager
             return true;
         }
 
-        /// <summary>设置关闭主窗口行为并落盘。</summary>
-        private void SetCloseToTray(bool toTray)
+        /// <summary>保存失败时优先使用数据库回填的新值；没能重新读取时撤回本次点击。</summary>
+        private bool SaveSettingsSwitch(ref bool setting, bool value, [System.Runtime.CompilerServices.CallerMemberName] string action = "")
         {
-            config.CloseToTray = toTray;
-            config.Save();
+            bool previous = setting;
+            long revision = config.DatabaseRevision;
+            setting = value;
+            if (config.Save(action)) return true;
+            if (config.DatabaseRevision == revision) setting = previous;
+            BindSettingsPage();
+            return false;
         }
 
         // ===== 窗体空白区（顶栏等）接受外部文件/文件夹拖入 =====
@@ -1170,20 +1175,17 @@ namespace AppManager
             settingsPage.BackRequested += delegate { CloseSettings(); };
             settingsPage.ShowHiddenChanged += delegate
             {
-                config.ShowHidden = settingsPage.ShowHidden;
-                config.Save();
-                RefreshGrid();
+                SaveSettingsSwitch(ref config.ShowHidden, settingsPage.ShowHidden);   // 返回主界面时统一刷新列表
             };
 
             settingsPage.AutoScanChanged += delegate
             {
-                config.AutoScan = settingsPage.AutoScan;
-                config.Save();
+                if (!SaveSettingsSwitch(ref config.AutoScan, settingsPage.AutoScan)) return;
                 if (config.AutoScan) StartAutoScan();
                 else StopAutoScan();
                 desktopBackupPanel.Bind(config);
             };
-            settingsPage.CloseToTrayChanged += delegate { SetCloseToTray(settingsPage.CloseToTray); };
+            settingsPage.CloseToTrayChanged += delegate { SaveSettingsSwitch(ref config.CloseToTray, settingsPage.CloseToTray, "SetCloseToTray"); };
             settingsPage.StorageAddRequested += delegate { AddStoreLocationFromSettings(); };
             settingsPage.StorageEnabledRequested += delegate(int index, bool enabled)
             {
@@ -3303,8 +3305,8 @@ namespace AppManager
         /// <summary>刷新集合侧边栏与信息页：可见性、集合列表与封面、选中态、信息页数据。</summary>
         private void UpdateCollectionUi()
         {
-            // 添加页只临时遮住集合栏。保留当前位置，关闭页面时由 RefreshGrid 补做同步。
-            if (addPage != null) return;
+            // 添加页和设置页只临时遮住集合栏。保留当前位置，关闭页面时由 RefreshGrid 补做同步。
+            if (addPage != null || settingsOpen) return;
             Dictionary<string, string> keyMap = pendingCollectionSidebarKeyMap;
             pendingCollectionSidebarKeyMap = null;
             if (search != null)
@@ -3320,7 +3322,7 @@ namespace AppManager
             if (!CanShowCollectionSidebar)
             {
                 keyMap = null;
-                currentCollection = null;   // 离开可编辑资源分类/进入设置页：集合上下文失效
+                currentCollection = null;   // 离开可编辑资源分类：集合上下文失效
                 collectionEntered = false;
                 revealActiveCollection = false;
                 collectionInfo.Visible = false;
@@ -6673,14 +6675,18 @@ namespace AppManager
             List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             items.Add(MkMenu("立即整理", DoOrganize));
             items.Add(MkMenu("桌面收纳设置…", delegate { OpenSettingsSection(SettingsPage.SettingsSection.DesktopBackup); }));
-            MenuWindow mw = new MenuWindow(items, 184);
-            mw.Location = FixLocation(organizeBtn.PointToScreen(new Point(0, organizeBtn.Height)), mw.Size);
+            MenuWindow mw = new MenuWindow(items, 164);
+            Size size = new Size(Dpi(mw.Width), Dpi(mw.Height));
+            mw.Location = FixLocation(organizeBtn.PointToScreen(new Point(organizeBtn.Width - size.Width, organizeBtn.Height + Dpi(4))), size);
             TrackTopBarMenu(mw, organizeBtn);
+            organizeBtn.MenuOpen = true;
+            mw.FormClosed += delegate { if (!organizeBtn.IsDisposed) organizeBtn.MenuOpen = false; };
             mw.Show(this);
         }
 
         private void DoUpdateBackup()
         {
+            if (DesktopWorkBlocked(desktopBackupPanel)) return;
             if (!ConfirmDialog.Show("更新备份清单", "重新扫描收纳目录并刷新还原清单？\n不会移动或删除桌面文件。", "更新", "取消")) return;
             RunDesktopOperation("正在更新备份清单…", delegate { return organizer.UpdateBackup(); },
                 delegate(int n) { return "备份清单已更新，当前 " + n + " 项。"; });
@@ -6688,6 +6694,7 @@ namespace AppManager
 
         private void DoOrganize()
         {
+            if (DesktopWorkBlocked(desktopBackupPanel)) return;
             DesktopOrganizeOptions options = new DesktopOrganizeOptions(config);
             if (options.ScopeText.Length == 0)
             {
@@ -6696,8 +6703,9 @@ namespace AppManager
                 return;
             }
             using (MessageForm confirm = new MessageForm("整理桌面", "方式：" + options.ModeText
-                + (options.Copy ? "（保留桌面原件）" : "（移动桌面原件）") + "\r\n范围：" + options.ScopeText,
-                new string[] { "开始整理", "修改设置", "取消" }, new DialogResult[] { DialogResult.OK, DialogResult.Retry, DialogResult.Cancel }, 0, DialogResult.Cancel))
+                + (options.Copy ? "（保留桌面原件）" : "（移动桌面原件）") + "\r\n范围：" + options.ScopeText
+                + "\r\n将处理个人和公共桌面，公共桌面变动会影响其他用户。",
+                new string[] { "开始整理", "修改设置", "取消" }, new DialogResult[] { DialogResult.OK, DialogResult.Retry, DialogResult.Cancel }, options.Copy ? 0 : 2, DialogResult.Cancel))
             {
                 ConfirmDialog.ShowModal(confirm, this);
                 if (confirm.Result == DialogResult.Retry) OpenSettingsSection(SettingsPage.SettingsSection.DesktopBackup);
@@ -6705,15 +6713,14 @@ namespace AppManager
             }
             DesktopOrganizer worker = organizer;
             RunDesktopOperation("正在整理桌面…", delegate { return worker.TidyDesktop(Application.ExecutablePath, options); },
-                delegate(int n) { return "已收纳 " + n + " 个桌面条目（" + options.ModeText + "）。"; });
+                delegate(int n) { return "已收纳 " + n + " 项（" + options.ModeText + "）。"; }, worker);
         }
 
-        private void RunDesktopOperation(string status, Func<int> operation, Func<int, string> successText)
+        private void RunDesktopOperation(string status, Func<int> operation, Func<int, string> successText, DesktopOrganizer organized = null)
         {
             if (!BeginDesktopPanelWork(desktopBackupPanel)) return;
             desktopBackupPanel.SetStatus(status, false);
             ShowStatusBar(status, 0, 0);
-            if (autoScan != null) autoScan.Pause();   // 整理过程中大量文件变动只登记，结束后合并一次重扫
             AppConfig cfg = config;
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -6727,7 +6734,6 @@ namespace AppManager
                 RunOnUi(delegate
                 {
                     EndDesktopPanelWork(desktopBackupPanel);
-                    if (autoScan != null) autoScan.Resume();
                     HideStatusBar();
                     RefreshDesktopBackupPanel();   // 设置页里的桌面备份清单开着时，换上整理或还原之后的清单
                     ReportBatchSaveFailure(cfg, saveError);
@@ -6742,8 +6748,10 @@ namespace AppManager
                     ReloadLibrary();
                     if (saveError == null)
                     {
-                        desktopBackupPanel.SetStatus(successText(count), false);
-                        if (!settingsOpen) ShowNotice(successText(count));
+                        string warning = organized == null ? string.Empty : organized.OrganizeWarning;
+                        string text = successText(count) + warning;
+                        desktopBackupPanel.SetStatus(text, warning.Length > 0);
+                        if (!settingsOpen) ShowNotice(text);
                     }
                 });
             });
@@ -6770,14 +6778,23 @@ namespace AppManager
         private void ReloadAfterRestore()
         {
             config = AppConfig.Load();
+            // 恢复已提交后不能再沿用旧会话。加载失败时默认配置的自动扫描也不能启动。
+            if (config.LoadFailed) config.AutoScan = false;
             BindDatabaseErrors();
             InvalidateAddedIndex();   // config 对象已整体替换：旧索引仍指向旧配置，必须重建
             scanner = new Scanner(config);
             organizer = new DesktopOrganizer(config);
             grid.GridMode = GetCategoryGridMode(currentCategory);
+            RestoreViewToggle(grid.GridMode);
             SyncHeaderStrip();
             BindSettingsPage();
             StartAutoScan();
+            if (config.LoadFailed)
+            {
+                MessageDialog.Show(this, "无法读取更新后的配置，已暂停自动扫描和桌面操作。请重新启动应用并检查数据。",
+                    "配置重载失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             SeparateCrossModeCategories();   // 布局备份等旧快照可能带回同名分类
             MigrateSoftwareFiles();          // 旧快照也可能带回软件页面里的文件条目
             RebuildSidebar();
@@ -6938,7 +6955,10 @@ namespace AppManager
                     InvalidateAddedIndex();   // 整库覆盖：旧索引对应旧 config，必须重建
                     scanner = new Scanner(config);
                     organizer = new DesktopOrganizer(config);
-                    currentCategory = "全部软件";
+                    currentCategory = contentMode == SidebarControl.ContentMode.Website ? "全部资源" : "全部软件";
+                    currentCollection = null;
+                    collectionEntered = true;
+                    revealActiveCollection = false;
                     RebuildSidebar();
                     sidebar.SetActive(currentCategory);
                     RestoreViewToggle(GetCategoryGridMode(currentCategory));
@@ -7038,7 +7058,20 @@ namespace AppManager
         /// <summary>进入设置页：隐藏主内容区控件，设置页铺满标题行以下区域。</summary>
         private void OpenSettings()
         {
-            if (settingsOpen) return;
+            OpenSettingsSection(settingsPage.Section);
+        }
+
+        /// <summary>直达指定目录时先选中再显示，避免短暂唤醒上次打开的面板。</summary>
+        private void OpenSettingsSection(SettingsPage.SettingsSection section)
+        {
+            if (settingsOpen) { settingsPage.SelectSection(section); return; }
+            if (settingsPage.Busy)
+            {
+                importTip.Show("正在处理桌面文件，请在操作完成后打开设置。", this, settingsBtn.Left, settingsBtn.Bottom, 3500);
+                return;
+            }
+            if (collectionInfo.HasUnsavedEdit && !ConfirmDialog.Show("打开设置",
+                "当前集合还有未保存的修改。打开设置会放弃这些修改。", "放弃并打开", "继续编辑")) return;
             DiscardAddPage();   // 托盘菜单「设置」：放弃正在进行的添加；主内容区马上又要隐藏，不必先恢复
             DiscardCoverPage();   // 同样放弃正在进行的选封面
             settingsOpen = true;
@@ -7047,6 +7080,7 @@ namespace AppManager
             HideArchiveViewer();
             HideVideoPlayer();
             HideMusicPlayer();   // 只收起完整播放器，音乐继续播放；返回后由迷你播放器接管
+            settingsPage.SelectSection(section);
             // 重新进入时清掉上次的扫描结果提示；扫描回调丢失时也不让「正在扫描」一直卡住
             if (!scanRunning) settingsRescan = false;
             settingsPage.SetRescanState(settingsRescan
@@ -7061,16 +7095,6 @@ namespace AppManager
             Invalidate();
         }
 
-        /// <summary>
-        /// 进入设置页并直接切到指定目录（「备份清单…」「导入记录…」等菜单入口用）。
-        /// 设置页里有面板正忙（备份、恢复、还原还在进行）时目录不切换，留在当前目录。
-        /// </summary>
-        private void OpenSettingsSection(SettingsPage.SettingsSection section)
-        {
-            OpenSettings();
-            settingsPage.SelectSection(section);
-        }
-
         /// <summary>退出设置页：按当前内容模式与分类恢复主内容区控件。</summary>
         private void CloseSettings()
         {
@@ -7079,6 +7103,17 @@ namespace AppManager
             settingsOpen = false;
             settingsPage.Visible = false;
             settingsBtn.Visible = true;
+            // 恢复或撤销可能移除了原集合，查询主列表前先校验过滤范围。
+            if (currentCollection != null)
+            {
+                ResourceCollection current = FindCollectionByKey(currentCollection);
+                if (!CanShowCollectionSidebar || current == null || current.Parent != currentCategory)
+                {
+                    currentCollection = null;
+                    collectionEntered = true;
+                    revealActiveCollection = false;
+                }
+            }
             SetMainContentVisible(true);
             LayoutControls();
             RefreshGrid();   // 开关可能改变了条目可见性，返回时同步刷新
@@ -7491,6 +7526,11 @@ namespace AppManager
                 if (keyData == Keys.Escape) { coverPage.Close(); return true; }
                 return base.ProcessCmdKey(ref msg, keyData);
             }
+            if (settingsOpen)
+            {
+                if (keyData == Keys.Escape) { CloseSettings(); return true; }
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
             if (keyData == Keys.Escape && collectionSidebar != null && collectionSidebar.IsInternalDragActive)
             {
                 collectionSidebar.CancelInternalDrag();
@@ -7530,12 +7570,7 @@ namespace AppManager
                 PutItemsOnClipboard(grid.SelectedApps, keyData == (Keys.Control | Keys.X));
                 return true;
             }
-            // Esc：设置页优先返回主内容区；页内编辑先取消编辑；再清空搜索；最后按集合层级回退
-            if (keyData == Keys.Escape && settingsOpen)
-            {
-                CloseSettings();
-                return true;
-            }
+            // Esc：页内编辑先取消编辑；再清空搜索；最后按集合层级回退
             if (keyData == Keys.Escape && addPage != null)
             {
                 CloseAddPage();

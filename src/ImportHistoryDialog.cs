@@ -530,7 +530,9 @@ namespace AppManager
                 bool embedded = Embedded;
                 int width = ClientSize.Width, height = ClientSize.Height, pad = Dpi(embedded ? 8 : 24);
                 int top = Dpi(embedded ? 40 : 82), bottom = Math.Max(top + 1, height - Dpi(embedded ? 46 : 72));
-                leftFrame = Rectangle.FromLTRB(pad, top, pad + Dpi(288), bottom);
+                // 设置页窄窗口优先给四个统计项留足文字宽度，宽窗仍用原来的批次栏宽度。
+                int batchWidth = embedded ? Math.Max(Dpi(220), Math.Min(Dpi(288), width - 2 * pad - Dpi(448))) : Dpi(288);
+                leftFrame = Rectangle.FromLTRB(pad, top, pad + batchWidth, bottom);
                 rightFrame = Rectangle.FromLTRB(leftFrame.Right + Dpi(12), top, Math.Max(leftFrame.Right + Dpi(13), width - pad), bottom);
                 batchList.Bounds = Rectangle.Inflate(leftFrame, -Dpi(4), -Dpi(4));
 
@@ -668,7 +670,8 @@ namespace AppManager
             string[] labels = { current.Batch.Committed ? "已入库" : "已复制", "已收录 / 跳过",
                 current.HasRolledBack ? "失败 / 撤回" : "失败", "原件待清理" };
             int[] values = { current.Stored, current.Existing, current.Failed, current.Cleanup };
-            int gap = Dpi(8), tileWidth = (tilesRect.Width - gap * 3) / 4, inset = Dpi(12);
+            int gap = Dpi(8), tileWidth = (tilesRect.Width - gap * 3) / 4;
+            int inset = Embedded && tileWidth < Dpi(104) ? Dpi(6) : Dpi(12);
             if (tileWidth <= inset * 2) return;
             for (int i = 0; i < 4; i++)
             {

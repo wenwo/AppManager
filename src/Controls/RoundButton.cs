@@ -41,6 +41,9 @@ namespace AppManager.Controls
         [Category("外观")]
         public bool DropDown { get { return _dropDown; } set { _dropDown = value; Invalidate(); } }
 
+        private bool menuOpen;
+        internal bool MenuOpen { get { return menuOpen; } set { menuOpen = value; Invalidate(); } }
+
         /// <summary>
         /// 外观按停用态绘制（灰底浅字、无悬停反馈），但控件仍然可用：
         /// 停用的控件收不到鼠标消息，悬停提示与点击说明都发不出去，需要「现在不可用」又能解释原因的按钮用它。
@@ -123,11 +126,11 @@ namespace AppManager.Controls
             }
             else
             {
-                Color bg = Theme.Card;
+                Color bg = menuOpen ? Theme.SelectionBg : Theme.Card;
                 if (_pressed) bg = Blend(bg, Color.Black, 0.06f);
-                else if (_hover) bg = Theme.CardHover;
+                else if (_hover && !menuOpen) bg = Theme.CardHover;
                 using (SolidBrush b = new SolidBrush(bg)) Draw.FillRoundedRect(g, b, r, radius);
-                Color border = _hover ? Blend(Theme.ControlBorder, Theme.Accent, 0.2f) : Theme.ControlBorder;
+                Color border = _hover || menuOpen ? Blend(Theme.ControlBorder, Theme.Accent, 0.2f) : Theme.ControlBorder;
                 using (Pen p = new Pen(border, 1)) Draw.DrawRoundedRect(g, p, r, radius);
             }
             Color tc = _accent || _danger ? Color.White : Theme.TextPrimary;
