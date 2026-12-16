@@ -60,6 +60,7 @@ namespace AppManager
             organizer = new DesktopOrganizer(config);
             if (currentCollection != null && FindCollectionByKey(currentCollection) == null) currentCollection = null;
             grid.GridMode = GetCategoryGridMode(currentCategory);
+            RestoreViewToggle(grid.GridMode);
             SyncHeaderStrip();
             if (settingsPage != null) BindSettingsPage();
             StartAutoScan();

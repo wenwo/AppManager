@@ -132,7 +132,9 @@ namespace AppManager
                 Run("list row actions stay clear of all columns in narrow windows", NarrowListColumns);
                 Run("list row actions have readable contrast on hover and selection", ListActionContrast);
                 Run("list row actions and opening an item require distinct left clicks", ListActionButtons);
-                Run("toolbar reserves room for long counts and lets the mini player fill the gap", ToolbarCountAndPlayerWidth);
+                Run("toolbar keeps counts in the title and the mini player reachable", ToolbarCountAndPlayerWidth);
+                Run("toolbar rolls back a failed view change and allows retry", ToolbarViewSaveFailure);
+                Run("toolbar mini player ignores empty controls and invisible progress", ToolbarMiniPlayer);
                 Run("grid measures only visible rows; column width grows while scrolling to wider rows", GridVisibleMeasurement);
                 Run("list header paints before rows for empty and populated lists with bounded measurement", GridHeaderFirstPaint);
                 Run("main grid paint failures render a fallback instead of throwing", GridPaintFailureFallback);
@@ -4699,6 +4701,17 @@ namespace AppManager
                 Check(!info.Visible && grid.Visible, "cancel from the contents did not restore the grid");
                 Check(CollectionOps.FindByKey(config, newRoot + "/草稿") == null, "cancelled drafts were saved");
 
+                // 搜索已生效或仍在防抖时，右键编辑都要直接展示目标集合。
+                foreach (bool pending in new bool[] { false, true })
+                {
+                    search.Text = "不存在的照片";
+                    if (!pending) Invoke(form, "FlushPendingSearch");
+                    Invoke(form, "EditCollection", CollectionOps.FindByKey(config, childA));
+                    Check(info.Visible && info.IsEditing && nameBox().Text == "P2024" && search.Text == ""
+                        && !((System.Windows.Forms.Timer)ReadField(form, "searchDebounce")).Enabled, "search blocked collection editing");
+                    info.CancelEdit();
+                }
+
                 // 编辑：改名 + 换位置一次保存，子树、成员和数据库里的分组 ID 都跟着走
                 Invoke(form, "EditCollection", CollectionOps.FindByKey(config, childA));
                 Check(info.IsEditing && !info.IsCreating && info.EditParentKey == rootA && nameBox().Text == "P2024",
@@ -6988,6 +7001,7 @@ namespace AppManager
                 // 1. 打开：嵌在主窗口里、铺满标题行以下、在最上面；编辑页原样留着，侧栏收起（它的标题在标题行里，页面盖不到）
                 CoverPickerDialog page = openCover();
                 Check(page != null && !page.TopLevel && page.Parent == form && page.Visible, "the cover page did not open inside the main window");
+                Check(!((Control)ReadField(form, "countLabel")).Visible, "main count leaked into the cover page title");
                 Check(page.Left == 0 && page.Top > 0 && page.Width == form.ClientSize.Width && page.Bottom == form.ClientSize.Height,
                     "the cover page does not fill the area below the title row: " + page.Bounds);
                 Check(form.Controls.GetChildIndex(page) == 0 && !sidebar.Visible, "the cover page is not on top or the sidebar title still shows");
@@ -7019,6 +7033,7 @@ namespace AppManager
                 keys.Invoke(form, new object[] { new Message(), Keys.Escape });
                 Application.DoEvents();
                 Check(coverField.GetValue(form) == null && page.IsDisposed, "escape did not close the cover page");
+                Check(((Control)ReadField(form, "countLabel")).Visible, "main count did not return after cover selection");
                 Check(info.IsEditing && desc.Text == "改到一半" && (string)editCover.GetValue(info) == coverBefore && sidebar.Visible,
                     "cancelling the cover page changed the edit page");
 
@@ -10163,34 +10178,101 @@ namespace AppManager
                 Label count = (Label)typeof(MainForm).GetField("countLabel", Private).GetValue(form);
                 Control mini = (Control)typeof(MainForm).GetField("miniMusic", Private).GetValue(form);
                 Control search = (Control)typeof(MainForm).GetField("search", Private).GetValue(form);
-                int miniMin = DpiHelper.Scale(190, dpi), miniMax = DpiHelper.Scale(960, dpi);
-                Invoke(form, "UpdateCount", 3, 9);
-                bool fitsWithShortCount = mini.Visible;
-                foreach (int[] numbers in new int[][] { new int[] { 200, 216 }, new int[] { 123456, 1234567 }, new int[] { 0, 0 } })
+                Control toggle = (Control)ReadField(form, "viewToggle"), settings = (Control)ReadField(form, "settingsBtn");
+                foreach (Controls.SidebarControl.ContentMode mode in new[] { Controls.SidebarControl.ContentMode.Software, Controls.SidebarControl.ContentMode.Website })
                 {
-                    Invoke(form, "UpdateCount", numbers[0], numbers[1]);
-                    int needed = TextRenderer.MeasureText(count.Text, count.Font).Width;
-                    // 计数优先完整显示；唯一例外是播放器已让到最小宽度（再让就会被隐藏并暂停音乐）
-                    Check(count.Width >= needed || (mini.Visible && mini.Width == miniMin),
-                        "count '" + count.Text + "' does not fit on one line: width=" + count.Width + " text=" + needed + " mini=" + mini.Width);
-                    Check(!fitsWithShortCount || mini.Visible, "a longer count hid the mini player: '" + count.Text + "'");
-                    Check(!mini.Visible || mini.Right <= count.Left, "mini player overlaps the count '" + count.Text + "'");
-                    Check(search.Right <= mini.Left, "search box overlaps the mini player");
+                    Invoke(form, "OnModeChanged", mode);
+                    foreach (int width in new[] { 960, 1072, 2400 })
+                    {
+                        form.Width = DpiHelper.Scale(width, dpi);
+                        Rectangle player = mini.Bounds;
+                        Check(mini.Visible && mini.Width >= DpiHelper.Scale(190, dpi) && mini.Width <= DpiHelper.Scale(960, dpi),
+                            "player unavailable at " + width + " in " + mode + ": " + player);
+                        Check(search.Right <= mini.Left && mini.Right < toggle.Left && (mini.Width == DpiHelper.Scale(960, dpi)
+                            || toggle.Left - mini.Right <= DpiHelper.Scale(16, dpi)), "unexpected player overlap or gap");
+                        foreach (string text in new[] { "0 / 0", "200 / 216", "123456 / 1234567", "扫描失败，已保留当前列表" })
+                        {
+                            count.Text = text;
+                            Check(count.Visible && count.Bottom <= search.Top && count.Left >= search.Left + DpiHelper.Scale(76, dpi)
+                                && count.Right < settings.Left && count.Width >= TextRenderer.MeasureText(text, count.Font).Width,
+                                "count crowded the title or wrapped at " + width + ": " + count.Bounds);
+                            Check(mini.Bounds == player && mini.Visible, "count changed the player bounds");
+                        }
+                    }
                 }
-                // 宽窗口：播放器要么到达上限，要么一直排到计数文字跟前，不在中间留空档
-                form.Size = new Size(Math.Min(2400, Screen.PrimaryScreen.WorkingArea.Width), form.Height);
-                Application.DoEvents();
-                Check(mini.Visible, "mini player hidden in a wide window");
-                Check(mini.Width <= miniMax, "mini player exceeds its maximum width");
-                foreach (string text in new string[] { "200 / 216", "扫描失败，已保留当前列表", "0 / 0" })
+                Controls.IconButton max = (Controls.IconButton)ReadField(form, "maxBtn");
+                Invoke(form, "ToggleMaximize");
+                Check(max.Kind == Controls.IconKind.Restore && max.AccessibleName == "还原", "maximize left a stale accessible name");
+                Invoke(form, "ToggleMaximize");
+                Check(max.Kind == Controls.IconKind.Maximize && max.AccessibleName == "最大化", "restore left a stale accessible name");
+            }
+        }
+
+        private static void ToolbarViewSaveFailure()
+        {
+            AppConfig config = RenameConfig("toolbar-view");
+            config.AutoScan = false;
+            config.CategoryViewMode["常用"] = false;
+            Check(config.Save(), "could not prepare the saved view");
+            using (MainForm form = new MainForm(config))
+            {
+                typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
+                ShowMain(form);
+                Invoke(form, "OnSidebarSelect", "常用");
+                Controls.ToggleSwitch toggle = (Controls.ToggleSwitch)ReadField(form, "viewToggle");
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                Control caption = (Control)ReadField(form, "toggleLabel"), header = (Control)ReadField(form, "headerStrip");
+                using (Sqlite db = new Sqlite(config.Database.FilePath, false))
                 {
-                    count.Text = text;   // 直接赋值（扫描失败提示走这条路径）也必须重排
-                    int needed = TextRenderer.MeasureText(count.Text, count.Font).Width;
-                    Check(count.Width >= needed, "'" + text + "' does not fit in a wide toolbar: width=" + count.Width + " text=" + needed);
-                    int gap = count.Right - needed - mini.Right;
-                    Check(mini.Width == miniMax || gap <= DpiHelper.Scale(68, dpi),
-                        "wide toolbar leaves a gap of " + gap + " before '" + text + "': mini=" + mini.Bounds + " count=" + count.Bounds);
+                    db.Execute("BEGIN IMMEDIATE");
+                    try
+                    {
+                        Check(AnswerMessageDialog("保存失败", 1, delegate { toggle.Checked = true; Application.DoEvents(); }),
+                            "no warning after the blocked view save");
+                    }
+                    finally { db.Execute("ROLLBACK"); }
                 }
+                Check(!toggle.Checked && !grid.GridMode && caption.Text == "列表" && header.Visible && !config.CategoryViewMode["常用"],
+                    "failed view change left the switch and list out of sync");
+                toggle.Checked = true;
+                Check(grid.GridMode && caption.Text == "网格" && !header.Visible && AppConfig.Load().CategoryViewMode["常用"],
+                    "view change could not be retried");
+                config.LoadFailed = true;
+                toggle.Checked = false;
+                Check(toggle.Checked && grid.GridMode && config.CategoryViewMode["常用"], "read-only view preference changed");
+                Invoke(form, "OnSidebarSelect", "全部软件");
+                bool fallback = grid.GridMode;
+                toggle.Checked = !fallback;
+                Check(!config.CategoryViewMode.ContainsKey("全部软件") && toggle.Checked == fallback && grid.GridMode == fallback,
+                    "failed first toggle left an explicit view preference");
+            }
+        }
+
+        private static void ToolbarMiniPlayer()
+        {
+            using (Controls.MusicPlaybackSession session = new Controls.MusicPlaybackSession())
+            using (Controls.MiniMusicPlayerControl mini = new Controls.MiniMusicPlayerControl())
+            {
+                mini.AttachSession(session);
+                mini.CreateControl();
+                int dpi = DpiHelper.ForControl(mini);
+                mini.Size = new Size(DpiHelper.Scale(519, dpi), DpiHelper.Scale(34, dpi));
+                Func<string, int> hit = delegate(string field) {
+                    Rectangle rect = (Rectangle)ReadField(mini, field);
+                    return (int)mini.GetType().GetMethod("HitTest", Private).Invoke(mini, new object[] { new Point(rect.Left + 2, rect.Top + 2) });
+                };
+                Check(hit("previousRect") == -1 && hit("nextRect") == -1 && hit("playRect") == 2 && hit("collectionRect") == 0,
+                    "empty player exposes unavailable buttons");
+                session.Restore(new List<string> { "A.wav", "B.wav" }, 0, 0, 120);
+                Check(hit("previousRect") == 1 && hit("nextRect") == 3, "track controls stayed disabled");
+                int repaints = 0;
+                mini.Invalidated += delegate { repaints++; };
+                for (int i = 1; i <= 100; i++) session.Seek(i);
+                Check(repaints == 0 && (double)ReadField(mini, "position") == 100, "compact player repainted invisible progress or lost position");
+                mini.Width = DpiHelper.Scale(520, dpi);
+                repaints = 0;
+                session.Seek(101);
+                Check(repaints > 0 && hit("seekRect") == 4, "wide player stopped updating progress");
             }
         }
 
@@ -10706,12 +10788,30 @@ namespace AppManager
                 search.Text = "alpha";
                 Invoke(form, "FlushPendingSearch");
                 Check(search.ContainsFocus && ((List<AppInfo>)ReadField(form, "shownApps")).Single().Key == first.Key, "fixture did not show alpha");
+                TextBox input = (TextBox)ReadField(search, "box");
+                input.Select(2, 0);
+                press(Keys.Control | Keys.F);
+                Check(input.Focused && input.SelectedText == "alpha", "Ctrl+F did not select the current search");
+                search.Text = "br";
+                Invoke(form, "OnSidebarSelect", "文档");
+                Check(!timer.Enabled && ((List<AppInfo>)ReadField(form, "shownApps")).Single().Key == second.Key,
+                    "switching categories did not consume the pending query");
+                search.Text = "alpha";
+                Invoke(form, "FlushPendingSearch");
                 search.Text = "bravo";
                 Check(timer.Enabled, "fixture did not schedule search");
                 press(Keys.Return);
                 Check(viewer.Visible && viewer.CurrentPath == second.TargetPath && !timer.Enabled,
                     "immediate Enter opened the wrong search result: " + viewer.CurrentPath);
-                Invoke(form, "HideTextViewer");
+                PumpUntil(delegate { return !(bool)ReadField(viewer, "loading"); }, 5000);
+                MakeTextDirty(viewer);
+                press(Keys.Control | Keys.F);
+                Check(AnswerMessageDialog("文本", 2, delegate { press(Keys.Down); }) && viewer.Visible && (bool)ReadField(viewer, "dirty"),
+                    "cancelling return to search lost unsaved text");
+                press(Keys.Control | Keys.F);
+                Check(AnswerMessageDialog("文本", 7, delegate { press(Keys.Down); }), "return did not ask about the pending edit");
+                Check(!viewer.Visible && grid.Focused && grid.SingleSelectedApp.Key == second.Key && search.Text == "bravo",
+                    "Down did not return from the viewer to the unchanged search results");
                 search.FocusInput();
                 search.Text = "noresults";
                 press(Keys.Return);
@@ -12320,6 +12420,28 @@ namespace AppManager
                     t.GetMethod("NoteMenuPress", Private).Invoke(form, new object[] { organize });
                     Check(!(bool)t.GetMethod("ConsumeMenuToggle", Private).Invoke(form, new object[] { organize }),
                         "a closed menu was still treated as open");
+                }
+                int selected = 0;
+                using (MenuWindow menu = new MenuWindow(new List<MenuWindow.MenuItem> {
+                    new MenuWindow.MenuItem { Disabled = true }, new MenuWindow.MenuItem { Action = delegate { selected = -1; } },
+                    new MenuWindow.MenuItem { Separator = true }, new MenuWindow.MenuItem { Action = delegate { selected++; } }
+                }, 180))
+                {
+                    t.GetMethod("TrackTopBarMenu", Private).Invoke(form, new object[] { menu, organize });
+                    Action<Keys> press = delegate(Keys key) {
+                        Check((bool)typeof(MenuWindow).GetMethod("ProcessCmdKey", Private).Invoke(menu, new object[] { new Message(), key }),
+                            "unhandled toolbar menu key " + key);
+                    };
+                    press(Keys.Down);
+                    Check((int)ReadField(menu, "hover") == 1, "selected a disabled item");
+                    press(Keys.Down);
+                    Check((int)ReadField(menu, "hover") == 3, "selected a separator");
+                    press(Keys.Down);
+                    Check((int)ReadField(menu, "hover") == 1, "menu did not wrap");
+                    press(Keys.Up);
+                    Check((int)ReadField(menu, "hover") == 3 && selected == 0, "Up executed an action or failed to wrap");
+                    press(Keys.Enter);
+                    Check(menu.IsDisposed && selected == 1, "Enter did not execute the menu item exactly once");
                 }
             }
         }

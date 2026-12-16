@@ -427,7 +427,7 @@ namespace AppManager
             formMaximized = true;
             WindowState = FormWindowState.Normal;
             Bounds = Screen.FromControl(this).Bounds;
-            if (maxBtn != null) maxBtn.Kind = IconKind.Restore;
+            SyncMaximizeButton();
         }
 
         private bool IsFormMaximized
@@ -458,7 +458,7 @@ namespace AppManager
             formMaximized = true;
             WindowState = FormWindowState.Normal;
             Bounds = target;
-            if (maxBtn != null) maxBtn.Kind = IconKind.Restore;
+            SyncMaximizeButton();
         }
 
         /// <summary>还原普通最大化前的窗口位置。</summary>
@@ -468,7 +468,16 @@ namespace AppManager
             formMaximized = false;
             WindowState = FormWindowState.Normal;
             if (!target.IsEmpty) Bounds = target;
-            if (maxBtn != null) maxBtn.Kind = IconKind.Maximize;
+            SyncMaximizeButton();
+        }
+
+        private void SyncMaximizeButton()
+        {
+            if (maxBtn == null) return;
+            IconKind kind = IsFormMaximized ? IconKind.Restore : IconKind.Maximize;
+            if (maxBtn.Kind == kind) return;
+            maxBtn.Kind = kind;
+            maxBtn.AccessibleLabel = kind == IconKind.Restore ? "还原" : "最大化";
         }
 
         /// <summary>点「×」：按设置彻底退出或关闭时隐藏到系统托盘。</summary>
@@ -1052,18 +1061,10 @@ namespace AppManager
             // 输入防抖：连续按键期间不反复全量刷新（RefreshGrid 遍历全集较重），停顿 250ms 后刷新一次；
             // 清空搜索时立即刷新，保证 Esc/删空即时恢复全量列表
             searchDebounce = new System.Windows.Forms.Timer { Interval = 250 };
-            searchDebounce.Tick += delegate
-            {
-                searchDebounce.Stop();
-                RefreshGrid();
-            };
+            searchDebounce.Tick += delegate { RefreshGrid(); };
             search.TextChanged += delegate
             {
-                if (string.IsNullOrEmpty(search.Text))
-                {
-                    searchDebounce.Stop();
-                    RefreshGrid();
-                }
+                if (string.IsNullOrEmpty(search.Text)) RefreshGrid();
                 else
                 {
                     searchDebounce.Stop();
@@ -1082,14 +1083,9 @@ namespace AppManager
             countLabel = new Label();
             countLabel.AutoSize = false;
             countLabel.BackColor = Color.Transparent;
-            countLabel.Font = Theme.ButtonFont;
-            countLabel.ForeColor = Theme.TextPrimary;
-            countLabel.TextAlign = ContentAlignment.MiddleRight;
-            // 计数位数变化或换成「扫描失败」提示都会改变它需要的宽度：重排工具行，让播放器让位
-            countLabel.TextChanged += delegate
-            {
-                if (_ready && !DpiChangeInProgress && CountReserveWidth() != countReserve) LayoutControls();
-            };
+            countLabel.Font = Theme.CaptionFont;
+            countLabel.ForeColor = Theme.TextSecondary;
+            countLabel.TextAlign = ContentAlignment.MiddleLeft;
             Controls.Add(countLabel);
 
             viewToggle = new ToggleSwitch();
@@ -1099,8 +1095,8 @@ namespace AppManager
             viewToggle.CheckedChanged += delegate
             {
                 if (restoringViewToggle) { UpdateToggleLabel(); return; }
-                SetCategoryGridMode(currentCategory, viewToggle.Checked);
-                config.Save();
+                if (!SaveCategoryGridMode(currentCategory, viewToggle.Checked))
+                    RestoreViewToggle(GetCategoryGridMode(currentCategory));
                 grid.GridMode = viewToggle.Checked;
                 StartIconLoad();
                 SyncHeaderStrip();
@@ -1114,6 +1110,7 @@ namespace AppManager
             toggleLabel.BackColor = Color.Transparent;
             toggleLabel.Font = Theme.ButtonFont;
             toggleLabel.ForeColor = Theme.TextPrimary;
+            toggleLabel.Cursor = Cursors.Hand;
             toggleLabel.TabStop = false;   // 开关本身已可聚焦，标签只作为可点击的补充
             toggleLabel.Click += delegate { viewToggle.Checked = !viewToggle.Checked; };
             Controls.Add(toggleLabel);
@@ -1158,8 +1155,7 @@ namespace AppManager
             Controls.Add(minBtn);
 
             maxBtn = new IconButton();
-            maxBtn.Kind = IconKind.Maximize;
-            maxBtn.AccessibleLabel = "最大化";
+            SyncMaximizeButton();
             maxBtn.TabIndex = 7;
             maxBtn.Click += delegate { ToggleMaximize(); };
             Controls.Add(maxBtn);
@@ -1283,7 +1279,7 @@ namespace AppManager
             if (WindowState == FormWindowState.Minimized) return;
             int top = Dpi(Theme.TopBarHeight);
             int row1 = Dpi(Theme.TitleRowHeight);    // 行1：标题 + 窗口按钮
-            int row2 = Dpi(Theme.ToolbarRowHeight);  // 行2：搜索/计数 + 视图切换 + 操作按钮
+            int row2 = Dpi(Theme.ToolbarRowHeight);  // 行2：搜索和播放 + 视图切换 + 操作按钮
             int sb = Dpi(sidebar.CurrentWidth);
             int footerH = Dpi(ContentFooterH);
 
@@ -1296,8 +1292,10 @@ namespace AppManager
             maxBtn.Location = new Point(closeBtn.Left - maxBtn.Width, (row1 - maxBtn.Height) / 2);
             minBtn.Location = new Point(maxBtn.Left - minBtn.Width, (row1 - minBtn.Height) / 2);
             settingsBtn.Location = new Point(minBtn.Left - settingsBtn.Width, (row1 - settingsBtn.Height) / 2);
-            // 最大化/还原图标随窗口状态切换
-            maxBtn.Kind = IsFormMaximized ? IconKind.Restore : IconKind.Maximize;
+            SyncMaximizeButton();
+            // 计数和扫描提示独占标题旁的一行，避开顶边缩放区；位数变化不再挤压播放器或触发整窗排版。
+            countLabel.SetBounds(sb + Dpi(16 + 84), Dpi(8), Dpi(240), row1 - Dpi(16));
+            countLabel.Visible = !settingsOpen && !OverlayPageOpen;
 
             // 行2（工具行）：搜索靠左；操作按钮自右缘向左排布，与行1右缘对齐
             search.Location = new Point(sb + Dpi(16), row1 + (row2 - Dpi(34)) / 2);
@@ -1313,29 +1311,19 @@ namespace AppManager
             viewToggle.Location = new Point(toggleLabel.Left - viewToggle.Width - Dpi(6), row1 + (row2 - viewToggle.Height) / 2);
 
             int contentWidth = Math.Max(0, ClientSize.Width - sb);
-            int searchAvailable = Math.Max(0, viewToggle.Left - Dpi(12 + 68) - search.Left);
-            // 搜索框按内容宽 26% 取 200~480px：比原先略宽，长文件名/集合名不必过早省略
-            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), (int)(contentWidth * 0.26)));
-            search.Size = new Size(Math.Min(searchWidth, searchAvailable), Dpi(34));
-            int miniLeft = search.Right + Dpi(12);
-            int countRight = viewToggle.Left - Dpi(12);
             int miniMin = Dpi(190);
-            int miniAvailable = Math.Max(0, countRight - miniLeft - Dpi(68));
-            // 计数文字变长时从播放器让出宽度，但不把放得下的播放器挤到最小宽度以下：
-            // 播放器被隐藏会连带暂停音乐，不能因为计数位数变化而发生
-            countReserve = CountReserveWidth();
-            if (miniAvailable >= miniMin)
-                miniAvailable -= Math.Min(countReserve - Dpi(68), miniAvailable - miniMin);
-            // 迷你播放器占满搜索框与计数之间的余量（上限 960），宽窗口下工具行不再中间空出一段
-            int miniWidth = Math.Min(Dpi(960), miniAvailable);
+            int miniRight = viewToggle.Left - Dpi(12);
+            int searchAvailable = miniRight - Dpi(12) - miniMin - search.Left;
+            // 搜索框通常取内容宽的 26%（200~480），窄窗可收至 160，给播放按钮留出空间。
+            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), (int)(contentWidth * 0.26)));
+            search.Size = new Size(Math.Min(searchWidth, Math.Max(Dpi(160), searchAvailable)), Dpi(34));
+            int miniLeft = search.Right + Dpi(12);
+            int miniWidth = Math.Min(Dpi(960), Math.Max(0, miniRight - miniLeft));
             miniMusic.Location = new Point(miniLeft, row1 + (row2 - Dpi(34)) / 2);
             miniMusic.Size = new Size(miniWidth, Dpi(34));
             bool miniFits = miniWidth >= miniMin;
             if (!miniFits) PauseMusicIfUnreachable();
             miniMusic.Visible = !settingsOpen && addPage == null && miniFits;
-            int countLeft = miniMusic.Visible ? miniMusic.Right + Dpi(8) : miniLeft;
-            countLabel.Location = new Point(countLeft, row1);
-            countLabel.Size = new Size(Math.Max(0, countRight - countLeft), row2);
 
             int gridHeight = ClientSize.Height - top;
             // 集合侧边栏可见时占据主侧栏与内容区之间，网格与各查看器按该宽度让位
@@ -1410,19 +1398,6 @@ namespace AppManager
                 videoPlayer.Size = ClientSize;
             }
             InvalidateContentFooter();   // 窗口宽度/侧栏显隐变化后重绘底部留白与集合文案
-        }
-
-        private int countReserve;   // 上次排版为计数文字预留的宽度
-
-        /// <summary>
-        /// 计数文字（如「200 / 216」或「扫描失败，已保留当前列表」）需要的宽度：不低于 68、不超过 200。
-        /// 固定只留 68 时，三位数以上的计数会在工具行里折成两行。
-        /// </summary>
-        private int CountReserveWidth()
-        {
-            int text = string.IsNullOrEmpty(countLabel.Text) ? 0
-                : TextRenderer.MeasureText(countLabel.Text, countLabel.Font).Width + Dpi(8);
-            return Math.Max(Dpi(68), Math.Min(Dpi(200), text));
         }
 
         private void UpdateToggleLabel()
@@ -1762,10 +1737,21 @@ namespace AppManager
             return config.ViewGrid && contentMode != SidebarControl.ContentMode.Website;
         }
 
-        /// <summary>设置指定分类的网格/列表偏好。</summary>
-        private void SetCategoryGridMode(string cat, bool grid)
+        /// <summary>保存失败时优先采用数据库重载的偏好；未能重载时还原原值（包括未设置）。</summary>
+        private bool SaveCategoryGridMode(string cat, bool gridMode)
         {
-            config.CategoryViewMode[cat] = grid;
+            Dictionary<string, bool> modes = config.CategoryViewMode;
+            bool previous;
+            bool hadValue = modes.TryGetValue(cat, out previous);
+            modes[cat] = gridMode;
+            if (config.Save("BuildControls")) return true;   // 沿用原操作记录中的「修改设置」
+            if (ReferenceEquals(modes, config.CategoryViewMode))
+            {
+                if (hadValue) modes[cat] = previous;
+                else modes.Remove(cat);
+            }
+            if (config.LoadFailed) importTip.Show("配置读取失败，请重新启动应用后重试。", viewToggle, 0, viewToggle.Height, 3500);
+            return false;
         }
 
         /// <summary>
@@ -2163,9 +2149,7 @@ namespace AppManager
         /// <summary>键盘取结果或打开查看器前应用最新搜索，避免随后延迟刷新。</summary>
         private void FlushPendingSearch()
         {
-            if (!searchDebounce.Enabled) return;
-            searchDebounce.Stop();
-            RefreshGrid();
+            if (searchDebounce.Enabled) RefreshGrid();
         }
 
         /// <summary>刷新列表；keepViewers=true 时保留打开中的图片/视频查看器（自动收录的静默重扫不打断播放）。</summary>
@@ -2176,6 +2160,8 @@ namespace AppManager
             cachedVisiblePool = null;   // 列表内容即将重建，资源池缓存同步失效
             if (!keepViewers)
             {
+                // 切分类等主动刷新也会使用最新关键词，消费待执行的搜索，避免稍后重置选择。
+                searchDebounce.Stop();
                 // 列表内容即将变化（切分类/搜索/手动重扫），先退出图片/视频查看器，避免浏览序列过期
                 HideImageViewer();
                 HideTextViewer();
@@ -3963,7 +3949,9 @@ namespace AppManager
             collectionEntered = false;
             revealActiveCollection = true;
             collectionSidebar.SetActive(key);
-            RefreshGrid();          // 先展示信息页，再进入编辑态
+            // 搜索态会隐藏信息页；清空时 TextChanged 同步刷新，不能再刷第二次。
+            if (search.Text.Length > 0) search.Text = string.Empty;
+            else RefreshGrid();
             collectionSidebar.ScrollToKey(key);
             collectionInfo.BeginEdit(c.Parent, c.ParentCollection);
         }
@@ -6059,6 +6047,7 @@ namespace AppManager
         /// <summary>登记当前展开的顶栏菜单，关闭时自动清空。</summary>
         private void TrackTopBarMenu(MenuWindow menu, Control owner)
         {
+            menu.KeyboardNavigation = true;
             topBarMenu = menu;
             topBarMenuOwner = owner;
             menu.FormClosed += delegate
@@ -7467,7 +7456,7 @@ namespace AppManager
         {
             Control[] hits = new Control[]
             {
-                search, viewToggle, toggleLabel, organizeBtn, addBtn, settingsBtn, minBtn, maxBtn, closeBtn
+                search, miniMusic, viewToggle, toggleLabel, organizeBtn, addBtn, settingsBtn, minBtn, maxBtn, closeBtn
             };
             // 控件外扩一圈才判定为命中：紧贴控件边缘的空白仍可拖动，避免误触把窗口拖走。
             // 外扩量按 DPI 换算，高缩放下保护范围与控件尺寸同比例放大。
@@ -7540,9 +7529,9 @@ namespace AppManager
             // 否则「点分类 → Enter 启动 / Delete 移除」这套既有操作会因为焦点转移而失效
             if ((keyData == Keys.Return || keyData == Keys.Delete) && RailHasFocus()
                 && grid != null && grid.Visible && grid.HandleKey(keyData)) return true;
-            if (keyData == (Keys.Control | Keys.F))
+            if (keyData == (Keys.Control | Keys.F) && search.Visible)
             {
-                search.Focus();
+                search.FocusInput();
                 return true;
             }
             // 防抖期间 shownApps 仍是旧结果，取首项或转移焦点前先应用当前输入。
@@ -7551,7 +7540,16 @@ namespace AppManager
                 FlushPendingSearch();
                 if (shownApps.Count == 0) return true;
                 if (keyData == Keys.Return) OnLaunch(shownApps[0]);
-                else grid.FocusSearchResults();
+                else
+                {
+                    // 关键词未变时不会重新过滤，先收起覆盖结果的查看器，保留刚才的选择。
+                    if (!grid.Visible && SearchActive)
+                    {
+                        if (textViewer.Visible && !textViewer.ConfirmLeave()) return true;
+                        HideOtherViewers(null);
+                    }
+                    if (grid.Visible) grid.FocusSearchResults();
+                }
                 return true;
             }
             // Ctrl+V：集合信息页编辑态粘贴剪贴板图片作为封面（焦点在名称/简介输入框时按普通文本粘贴）

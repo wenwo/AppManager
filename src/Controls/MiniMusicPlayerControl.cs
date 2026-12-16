@@ -117,8 +117,11 @@ namespace AppManager.Controls
 
         private void Session_StateChanged()
         {
+            string oldTitle = title;
+            bool wasPlaying = playing;
             SyncFromSession(false);
-            Invalidate();
+            // 紧凑布局不显示进度和音量，仍同步数值供展开时使用。
+            if (!seekRect.IsEmpty || wasPlaying != playing || oldTitle != title) Invalidate();
         }
 
         private void Session_TrackChanged()
@@ -205,8 +208,11 @@ namespace AppManager.Controls
             using (Pen pen = new Pen(Theme.ControlBorder, 1F)) Draw.DrawRoundedRect(g, pen, card, Dpi(Theme.RadiusControl));
             LayoutPlayer();
             DrawHover(g, collectionRect, 0);
-            DrawHover(g, previousRect, 1);
-            DrawHover(g, nextRect, 3);
+            if (paths.Count > 0)
+            {
+                DrawHover(g, previousRect, 1);
+                DrawHover(g, nextRect, 3);
+            }
             DrawPreviousNext(g, previousRect, false);
             using (Brush brush = new SolidBrush(pressed == 2 ? Theme.AccentPressed : hover == 2 ? Theme.AccentHover : Theme.Accent))
                 g.FillEllipse(brush, playRect);
@@ -283,7 +289,7 @@ namespace AppManager.Controls
         {
             int direction = next ? 1 : -1;
             int center = rect.X + rect.Width / 2, y = rect.Y + rect.Height / 2;
-            using (Brush brush = new SolidBrush(Theme.IconColor))
+            using (Brush brush = new SolidBrush(paths.Count > 0 ? Theme.IconColor : Theme.TextTertiary))
             {
                 g.FillPolygon(brush, new Point[] { new Point(center - direction * Dpi(4), y - Dpi(5)),
                     new Point(center - direction * Dpi(4), y + Dpi(5)), new Point(center + direction * Dpi(3), y) });
@@ -295,10 +301,10 @@ namespace AppManager.Controls
         {
             LayoutPlayer();
             if (collectionRect.Contains(point)) return 0;
-            if (previousRect.Contains(point)) return 1;
+            if (paths.Count > 0 && previousRect.Contains(point)) return 1;
             if (playRect.Contains(point)) return 2;
-            if (nextRect.Contains(point)) return 3;
-            if (seekRect.Contains(point)) return 4;
+            if (paths.Count > 0 && nextRect.Contains(point)) return 3;
+            if (duration > 0 && seekRect.Contains(point)) return 4;
             if (muteRect.Contains(point)) return 5;
             if (volumeRect.Contains(point)) return 6;
             return -1;

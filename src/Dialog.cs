@@ -35,6 +35,7 @@ namespace AppManager
 
         private readonly List<MenuItem> items;
         private int hover = -1;
+        internal bool KeyboardNavigation { get; set; }   // 顶栏的单层菜单启用，级联菜单沿用原有行为
         private const int ItemH = 32;
         private const int PadX = 14;
         private const int ArrowW = 16;      // 父项右侧箭头占位宽度
@@ -243,7 +244,11 @@ namespace AppManager
         protected override void OnMouseClick(MouseEventArgs e)
         {
             if (IsDisposed) return;
-            int idx = IndexAt(e.Y);
+            ActivateItem(IndexAt(e.Y));
+        }
+
+        private void ActivateItem(int idx)
+        {
             if (idx < 0 || idx >= items.Count) { CloseChain(); return; }
             MenuItem it = items[idx];
             if (it.Separator || it.Disabled) return;
@@ -300,6 +305,25 @@ namespace AppManager
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (keyData == Keys.Escape) { CloseChain(); return true; }
+            if (KeyboardNavigation && (keyData == Keys.Down || keyData == Keys.Up))
+            {
+                int step = keyData == Keys.Down ? 1 : -1;
+                int index = hover < 0 && step < 0 ? 0 : hover;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    index = (index + step + items.Count) % items.Count;
+                    if (items[index].Separator || items[index].Disabled) continue;
+                    hover = index;
+                    Invalidate();
+                    break;
+                }
+                return true;
+            }
+            if (KeyboardNavigation && keyData == Keys.Enter && hover >= 0)
+            {
+                ActivateItem(hover);
+                return true;
+            }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
