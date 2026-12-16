@@ -151,6 +151,7 @@ namespace AppManager
                 Run("tray hide keeps the music playlist and current track", TrayHideKeepsMusicPlaylist);
                 Run("opening settings keeps the music playlist and position", SettingsKeepsMusicPlaylist);
                 Run("opening a video pauses music and keeps the playlist and position", VideoKeepsMusicPlaylist);
+                Run("fullscreen video keeps wheel and keyboard input above the sidebar", VideoFullscreenInput);
                 Run("video survives a pending search refresh", VideoSurvivesPendingSearchRefresh);
                 Run("image, text, archive and music viewers survive pending search refreshes", ViewersSurvivePendingSearchRefresh);
                 Run("opening video invalidates pending mini music loads", OpeningVideoInvalidatesMiniMusicLoads);
@@ -3698,6 +3699,49 @@ namespace AppManager
                 Invoke(form, "HideVideoPlayer");
             }
             if (File.Exists(MusicResumeState.FilePath)) File.Delete(MusicResumeState.FilePath);
+        }
+
+        private static void VideoFullscreenInput()
+        {
+            using (MainForm form = MusicStateForm())
+            {
+                Type t = typeof(MainForm);
+                Control video = (Control)t.GetField("videoPlayer", Private).GetValue(form);
+                Control sidebar = (Control)t.GetField("sidebar", Private).GetValue(form);
+                Point over = sidebar.PointToScreen(new Point(12, sidebar.Height / 2));
+                IntPtr position = new IntPtr(((over.Y & 0xffff) << 16) | (over.X & 0xffff));
+                video.Visible = true;
+                video.BringToFront();
+                video.Focus();
+                // 保持测试窗体在屏幕外，按全屏布局覆盖两侧栏。
+                t.GetField("prePlayerBounds", Private).SetValue(form, form.Bounds);
+                FieldInfo fullscreen = t.GetField("playerFullscreen", Private);
+                fullscreen.SetValue(form, true);
+                Invoke(form, "LayoutControls");
+                Message wheel = Message.Create(video.Handle, 0x020A, new IntPtr(120 << 16), position);
+                Check(!form.PreFilterMessage(ref wheel), "sidebar swallowed the fullscreen video wheel");
+                Message fromRail = Message.Create(sidebar.Handle, 0x020A, new IntPtr(120 << 16), position);
+                FieldInfo volume = video.GetType().GetField("volume", Private);
+                int before = (int)volume.GetValue(video);
+                Check(form.PreFilterMessage(ref fromRail) && (int)volume.GetValue(video) == before + 5,
+                    "wheel from the underlying sidebar did not adjust fullscreen volume exactly once");
+                MethodInfo command = t.GetMethod("ProcessCmdKey", Private);
+                foreach (Keys key in new[] { Keys.Control | Keys.F, Keys.Control | Keys.V, Keys.Tab, Keys.Shift | Keys.Tab,
+                    Keys.Shift | Keys.Up, Keys.Shift | Keys.Down, Keys.Shift | Keys.Left, Keys.Shift | Keys.Right })
+                    Check((bool)command.Invoke(form, new object[] { new Message(), key }) && video.Focused,
+                        "fullscreen lost focus on " + key);
+                foreach (Keys key in new[] { Keys.Up, Keys.Down })
+                {
+                    Message arrow = Message.Create(video.Handle, 0x0100, (IntPtr)key, IntPtr.Zero);
+                    Check(video.PreProcessMessage(ref arrow) && video.Focused, "fullscreen navigation escaped on " + key);
+                }
+                MethodInfo playerKey = video.GetType().GetMethod("ProcessCmdKey", Private);
+                playerKey.Invoke(video, new object[] { new Message(), Keys.Escape });
+                Check(!(bool)fullscreen.GetValue(form) && video.Visible, "first Escape closed the player");
+                Check(form.PreFilterMessage(ref wheel), "windowed sidebar no longer receives the wheel");
+                playerKey.Invoke(video, new object[] { new Message(), Keys.Escape });
+                Check(!video.Visible, "second Escape did not exit the player");
+            }
         }
 
         private static void VideoSurvivesPendingSearchRefresh()

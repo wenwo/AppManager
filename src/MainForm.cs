@@ -623,6 +623,13 @@ namespace AppManager
             if (m.Msg != WM_MOUSEWHEEL) return false;
             // 只路由发往主窗口的滚轮：模态对话框（属性、数据维护等）叠在侧栏上方时，滚轮属于对话框，不能被侧栏吞掉
             if (!IsMainWindowMessage(m.HWnd)) return false;
+            // 全屏播放器覆盖侧栏，不能再用背后控件的矩形截获滚轮。
+            if (playerFullscreen && videoPlayer.Visible)
+            {
+                if (m.HWnd == videoPlayer.Handle) return false;
+                SendMessage(videoPlayer.Handle, m.Msg, m.WParam, m.LParam);
+                return true;
+            }
             long lp = m.LParam.ToInt64();
             Point screen = new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
             int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
@@ -7467,6 +7474,16 @@ namespace AppManager
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (playerFullscreen && videoPlayer.Visible)
+            {
+                if (keyData == Keys.Escape) { OnVideoCloseRequested(); return true; }
+                // 播放器已处理左右切换。剩下的方向键和 Tab 不能让 WinForms 把焦点移到背后。
+                Keys navigation = keyData & ~Keys.Shift;
+                if (navigation == Keys.Tab || navigation == Keys.Up || navigation == Keys.Down
+                    || navigation == Keys.Left || navigation == Keys.Right
+                    || keyData == (Keys.Control | Keys.F) || keyData == (Keys.Control | Keys.V)) return true;
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
             // 选封面页打开时，按键先由页面自己处理（Esc、回车、退格）；到这里的只剩主窗口的快捷键，
             // 它们作用的是被页面盖住的内容（搜索框、粘贴封面、粘贴导入……），一律不响应。
             if (coverPage != null)

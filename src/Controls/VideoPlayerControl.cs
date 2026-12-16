@@ -76,6 +76,7 @@ namespace AppManager.Controls
         // 单击视频区暂停/双击全屏：单击先挂起，超过系统双击间隔仍无第二击才触发暂停，
         // 第二击在间隔内则由 OnMouseDoubleClick 接管为全屏（避免双击时误触发一次暂停）
         private readonly Timer clickTimer = new Timer();
+        private bool videoPress;
 
         /// <summary>当前播放的视频；无内容时为 null。</summary>
         public string CurrentPath
@@ -89,9 +90,6 @@ namespace AppManager.Controls
         private static readonly Color TextDim = Color.FromArgb(160, 255, 255, 255);
         private int TopBarH { get { return Dpi(44); } }
         private int PillH { get { return Dpi(40); } }
-        private int PillBtnW { get { return Dpi(44); } }
-        private int TimeColW { get { return Dpi(96); } }
-        private int VolSliderW { get { return Dpi(72); } }
         private int ChromePad { get { return Dpi(16); } }       // 视频卡片与内容区之间的留白
         private int CardGap { get { return Dpi(12); } }         // 视频卡片 / 操作条 / 信息栏之间的间距
         private int InfoBarH { get { return Dpi(44); } }        // 底部信息栏高度（与侧边栏底栏一致）
@@ -112,7 +110,7 @@ namespace AppManager.Controls
             seekSink = delegate(double seconds)
             {
                 MpvEngine p = mpv;
-                if (p != null) { try { p.Seek(seconds); } catch { } }
+                if (p != null && p.Seek(seconds) && seconds < duration) eofReached = false;
             };
             pollTimer.Tick += OnPoll;
             clickTimer.Interval = SystemInformation.DoubleClickTime;
@@ -206,6 +204,7 @@ namespace AppManager.Controls
         /// <summary>加载当前视频并自动播放；失败进入占位态（不再回退外部播放器）。</summary>
         private void LoadCurrent()
         {
+            CancelGesture();
             loadFailed = false;
             fileLoaded = false;
             voChecked = false;
@@ -213,7 +212,6 @@ namespace AppManager.Controls
             duration = 0;
             position = 0;
             playing = false;
-            seeking = false;
             string path = paths[index];
             if (mpv == null || !File.Exists(path))
             {
@@ -223,7 +221,7 @@ namespace AppManager.Controls
             try
             {
                 mpv.LoadFile(path);
-                mpv.SetPause(false);
+                if (!mpv.SetPause(false)) { MarkFailed("无法开始播放，请重新打开视频"); return; }
                 loadDeadline = DateTime.UtcNow.AddSeconds(12);
                 pollTimer.Start();
                 if (host != null) host.Visible = true;
@@ -242,10 +240,11 @@ namespace AppManager.Controls
             loadFailed = true;
             failText = text;
             pollTimer.Stop();
-            seeking = false;
+            CancelGesture();
+            fileLoaded = false;
+            position = duration = 0;
             playing = false;
             eofReached = false;
-            clickTimer.Stop();
             if (mpv != null) { try { mpv.Stop(); } catch { } }
             if (host != null) host.Visible = false;
             Invalidate();
@@ -276,18 +275,18 @@ namespace AppManager.Controls
                 else
                 {
                     double d;
-                    if (p.TryGetDouble("duration", out d) && d > 0 && !double.IsNaN(d)) duration = d;
+                    if (p.TryGetDouble("duration", out d) && d > 0 && !double.IsInfinity(d)) duration = d;
                     bool eof;
                     if (p.TryGetFlag("eof-reached", out eof)) eofReached = eof;
                     if (!seeking)
                     {
                         double t;
-                        if (p.TryGetDouble("time-pos", out t) && t >= 0) position = t;
+                        if (eofReached && duration > 0) position = duration;
+                        else if (p.TryGetDouble("time-pos", out t) && t >= 0 && !double.IsInfinity(t)) position = t;
                     }
                     bool paused;
                     if (!p.TryGetFlag("pause", out paused)) paused = true;
                     playing = !paused && !eofReached;
-                    if (eofReached && duration > 0) position = duration;   // 停在终点，按钮回到「播放」
                     // 声音已在走、加载后 3 秒仍没有画面：显卡后端起不来，明确提示而不是只放声音。
                     if (!voChecked && playing && position >= 1 && DateTime.UtcNow > voCheckAt)
                     {
@@ -301,35 +300,31 @@ namespace AppManager.Controls
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("读取视频播放状态失败: " + ex.Message);
+                MarkFailed("读取播放状态失败，请重新打开视频");
+                return;
+            }
             DisableHostInput();
             Invalidate();
         }
 
         private void TogglePlay()
         {
-            if (loadFailed) return;
             MpvEngine p = mpv;
-            if (p == null) return;
-            try
+            if (p == null || !fileLoaded || loadFailed) return;
+            if (eofReached)
             {
-                if ((!playing || eofReached) && fileLoaded)
-                {
-                    Action starting = PlaybackStarting;
-                    if (starting != null) starting();
-                }
-                if (eofReached)
-                {
-                    // 播放结束停在终点：重新播放从头开始
-                    p.Seek(0);
-                    position = 0;
-                    eofReached = false;
-                    p.SetPause(false);
-                }
-                else if (playing) p.SetPause(true);
-                else p.SetPause(false);
+                if (!p.Seek(0)) return;
+                position = 0;
+                eofReached = false;
             }
-            catch { }
+            // 两次操作可能落在同一个轮询间隔内，命令成功后立即同步按钮和下一次操作的依据。
+            if (!p.SetPause(playing)) { MarkFailed("无法切换播放状态，请重新打开视频"); return; }
+            playing = !playing;
+            Action starting = PlaybackStarting;
+            if (playing && starting != null) starting();
             Invalidate();
         }
 
@@ -413,8 +408,7 @@ namespace AppManager.Controls
         private void StopPlayback()
         {
             pollTimer.Stop();
-            clickTimer.Stop();   // 取消挂起的单击，避免隐藏后延迟触发暂停/播放
-            seeking = false;
+            CancelGesture();
             playing = false;
             eofReached = false;
             fileLoaded = false;
@@ -445,9 +439,9 @@ namespace AppManager.Controls
         private int HitButton(Point p)
         {
             if (backRect.Contains(p)) return 3;
-            if (prevRect.Contains(p)) return 0;
-            if (playRect.Contains(p)) return 1;
-            if (nextRect.Contains(p)) return 2;
+            if (paths.Count > 1 && prevRect.Contains(p)) return 0;
+            if (fileLoaded && !loadFailed && playRect.Contains(p)) return 1;
+            if (paths.Count > 1 && nextRect.Contains(p)) return 2;
             if (volRect.Contains(p)) return 4;
             return -1;
         }
@@ -455,11 +449,19 @@ namespace AppManager.Controls
         /// <summary>进度条命中：操作条内、按钮与时间列之外的横向条带。</summary>
         private bool HitSeek(Point p)
         {
-            return pillRect.Contains(p)
-                && p.X >= seekRect.X - 6 && p.X <= seekRect.Right + 6;
+            return duration > 0 && seekRect.Width > 0 && pillRect.Contains(p)
+                && p.X >= seekRect.X - Dpi(6) && p.X <= seekRect.Right + Dpi(6);
         }
 
         // ===== 交互 =====
+
+        private void CancelGesture()
+        {
+            clickTimer.Stop();
+            videoPress = volDrag = seeking = false;
+            press = hover = -1;
+            if (Capture) Capture = false;
+        }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -467,13 +469,14 @@ namespace AppManager.Controls
             Focus();
             if (e.Button == MouseButtons.Right)
             {
-                clickTimer.Stop();
+                CancelGesture();
                 RequestResourceContext(PointToScreen(e.Location));
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
             clickTimer.Stop();   // 任何新的按下都取消挂起的单击动作（改按按钮/拖动则不触发暂停）
             Capture = true;
+            videoPress = VideoArea.Contains(e.Location);
             int btn = HitButton(e.Location);
             if (btn >= 0) { press = btn; Invalidate(); return; }
             if (HitVolumeSlider(e.Location))
@@ -496,17 +499,19 @@ namespace AppManager.Controls
             if (seeking) { UpdateSeekPreview(e.X); return; }
             int h = HitButton(e.Location);
             if (h != hover) { hover = h; Invalidate(); }
-            Cursor = Cursors.Default;
+            Cursor = h >= 0 || HitSeek(e.Location) || HitVolumeSlider(e.Location) ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            videoPress = false;
             bool dragged = volDrag || seeking;
             if (volDrag) { SetVolumeByX(e.X); volDrag = false; }
             else if (seeking) { UpdateSeekPreview(e.X); seeking = false; CommitSeek(); }
             if (dragged) { Capture = false; return; }
-            if (e.Button == MouseButtons.Left && press >= 0)
+            if (press >= 0)
             {
                 int btn = press;
                 press = -1;
@@ -533,6 +538,7 @@ namespace AppManager.Controls
         {
             base.OnMouseCaptureChanged(e);
             if (Capture) return;
+            videoPress = false;
             if (!volDrag && !seeking && press < 0) return;
             volDrag = false;
             seeking = false;
@@ -544,7 +550,7 @@ namespace AppManager.Controls
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
-            if (e.Button != MouseButtons.Left || loadFailed) return;
+            if (e.Button != MouseButtons.Left || !videoPress || loadFailed) return;
             if (!VideoArea.Contains(e.Location)) return;
             clickTimer.Start();
         }
@@ -553,7 +559,7 @@ namespace AppManager.Controls
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (e.Button != MouseButtons.Left || loadFailed) return;
+            if (e.Button != MouseButtons.Left || !videoPress || loadFailed) return;
             if (!VideoArea.Contains(e.Location)) return;
             clickTimer.Stop();
             Action h = FullscreenRequested;
@@ -578,7 +584,7 @@ namespace AppManager.Controls
         {
             switch (keyData)
             {
-                case Keys.Escape: RequestClose(); return true;
+                case Keys.Escape: CancelGesture(); RequestClose(); return true;
                 // 快捷键优先于挂起的单击：先取消挂起，避免延迟再触发一次暂停/播放
                 case Keys.Left: clickTimer.Stop(); Prev(); return true;
                 case Keys.Right: clickTimer.Stop(); Next(); return true;
@@ -661,9 +667,11 @@ namespace AppManager.Controls
 
         private void LayoutChrome()
         {
+            videoCardRect = VideoArea;
             // 顶栏：左侧返回，右侧为音量提示位（文件名/序号在底部信息栏）
-            backRect = new Rectangle(ChromePad, 6, DpiHelper.Scale(76, DpiHelper.ForControl(this)), TopBarH - 12);   // 宽度随缩放：字变大后「返回」不被截断
-            hintRect = new Rectangle(Math.Max(0, Width - ChromePad - 180), 0, 180, TopBarH);
+            backRect = new Rectangle(ChromePad, Dpi(6), Dpi(76), TopBarH - Dpi(12));
+            int hintX = backRect.Right + Dpi(8);
+            hintRect = new Rectangle(hintX, 0, Math.Max(0, Width - ChromePad - hintX), TopBarH);
 
             // 底部信息栏：平铺底栏，高度与侧边栏「新建」底栏一致
             int infoTop = Height - InfoBarH;
@@ -671,21 +679,40 @@ namespace AppManager.Controls
 
             // 底部居中悬浮操作条：上一张/播放暂停/进度条/时间/下一张/音量滑块/静音
             int avail = Math.Max(0, Width - ChromePad * 2);
-            int pillW = Math.Min(Math.Min(640, avail), Math.Max(360, avail - 24));
+            int pillW = Math.Min(Dpi(640), avail);
             pillRect = new Rectangle((Width - pillW) / 2, infoTop - CardGap - PillH, pillW, PillH);
-            prevRect = new Rectangle(pillRect.X + 8, pillRect.Y, PillBtnW, PillH);
-            playRect = new Rectangle(prevRect.Right, pillRect.Y, PillBtnW, PillH);
-            volRect = new Rectangle(pillRect.Right - 8 - PillBtnW, pillRect.Y, PillBtnW, PillH);
-            volSliderRect = new Rectangle(volRect.Left - 8 - VolSliderW, pillRect.Y + (PillH - 20) / 2,
-                VolSliderW, 20);
-            nextRect = new Rectangle(volSliderRect.Left - 8 - PillBtnW, pillRect.Y, PillBtnW, PillH);
-            timeRect = new Rectangle(nextRect.Left - TimeColW, pillRect.Y, TimeColW, PillH);
-            int seekX = playRect.Right + 10;
-            seekRect = new Rectangle(seekX, pillRect.Y + PillH / 2 - 2,
-                Math.Max(0, timeRect.Left - 10 - seekX), 4);
+            int gap = Dpi(8), inset = Dpi(10);
+            int button = Math.Min(Dpi(44), Math.Max(0, (pillW - 2 * gap - 2 * inset - Dpi(48)) / 4));
+            if (button < Dpi(20))
+            {
+                if (seeking || volDrag) CancelGesture();
+                pillRect = prevRect = playRect = nextRect = volRect = Rectangle.Empty;
+                seekRect = timeRect = volSliderRect = Rectangle.Empty;
+                return;
+            }
+            prevRect = new Rectangle(pillRect.X + gap, pillRect.Y, button, PillH);
+            playRect = new Rectangle(prevRect.Right, pillRect.Y, button, PillH);
+            volRect = new Rectangle(pillRect.Right - gap - button, pillRect.Y, button, PillH);
 
-            // 视频卡片区与宿主边界共用同一 Geometry
-            videoCardRect = VideoArea;
+            // 按总时长预留两列，跨小时不跳动。空间紧张时先收起音量滑块，再收起时间，保留可拖动的进度条。
+            string total = FmtTime(duration);
+            int timeW = Math.Max(Dpi(duration >= 3600 ? 120 : 96),
+                TextRenderer.MeasureText(total + " / " + total, Theme.CaptionFont, Size.Empty, TextFormatFlags.SingleLine).Width);
+            int seekX = playRect.Right + inset;
+            int room = volRect.Left - button - inset - seekX;
+            if (room < timeW + Dpi(48)) timeW = 0;
+            int sliderW = Math.Min(Dpi(72), room - timeW - 2 * gap - Dpi(96));
+            bool showSlider = timeW > 0 && sliderW >= Dpi(40);
+            Rectangle oldSlider = volSliderRect, oldSeek = seekRect;
+            volSliderRect = showSlider ? new Rectangle(volRect.Left - gap - sliderW,
+                pillRect.Y + (PillH - Dpi(20)) / 2, sliderW, Dpi(20)) : Rectangle.Empty;
+            int nextRight = showSlider ? volSliderRect.Left - gap : volRect.Left;
+            nextRect = new Rectangle(nextRight - button, pillRect.Y, button, PillH);
+            timeRect = new Rectangle(nextRect.Left - timeW, pillRect.Y, timeW, PillH);
+            seekRect = new Rectangle(seekX, pillRect.Y + (PillH - Dpi(4)) / 2,
+                Math.Max(0, timeRect.Left - inset - seekX), Dpi(4));
+            // 窗口缩放或首次读到时长都可能改变轨道，旧坐标不能再用于提交。
+            if ((volDrag && oldSlider != volSliderRect) || (seeking && oldSeek != seekRect)) CancelGesture();
         }
 
         /// <summary>音量滑块命中：纵向放宽便于按住拖动，横向不含两侧按钮。</summary>
@@ -693,7 +720,7 @@ namespace AppManager.Controls
         {
             if (volSliderRect.Width <= 0) return false;
             Rectangle r = volSliderRect;
-            r.Inflate(0, 8);
+            r.Inflate(Dpi(4), Dpi(8));
             return r.Contains(p);
         }
 
@@ -726,26 +753,27 @@ namespace AppManager.Controls
         {
             if (infoBarRect.Width <= 0 || infoBarRect.Height <= 0) return;
             using (Pen p = new Pen(Theme.Separator, 1))
-                g.DrawLine(p, 12, infoBarRect.Y, infoBarRect.Width - 12, infoBarRect.Y);
+                g.DrawLine(p, ChromePad, infoBarRect.Y, infoBarRect.Width - ChromePad, infoBarRect.Y);
 
-            const int pad = 16;
-            const int countW = 80;
+            int pad = ChromePad;
+            string count = (index + 1) + " / " + paths.Count;
+            int countW = TextRenderer.MeasureText(count, Theme.CaptionFont).Width;
             Rectangle countR = new Rectangle(infoBarRect.Right - pad - countW, infoBarRect.Y,
                 countW, infoBarRect.Height);
             Rectangle nameR = new Rectangle(infoBarRect.X + pad, infoBarRect.Y,
-                Math.Max(0, countR.Left - 12 - (infoBarRect.X + pad)), infoBarRect.Height);
+                Math.Max(0, countR.Left - CardGap - (infoBarRect.X + pad)), infoBarRect.Height);
 
             string name = paths.Count > 0 && index < paths.Count ? Path.GetFileName(paths[index]) : string.Empty;
             TextRenderer.DrawText(g, name, Theme.BodyFont, nameR, Theme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
-                | TextFormatFlags.SingleLine);
-            string count = (index + 1) + " / " + paths.Count;
+                | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, count, Theme.CaptionFont, countR, Theme.TextSecondary,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
 
         private void DrawPill(Graphics g)
         {
+            if (pillRect.IsEmpty) return;
             // 深色悬浮底：浅色背景上保持播放控件的对比度，投影拉开层次
             Draw.DrawShadow(g, pillRect, PillH / 2, 0.8f);
             using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
@@ -767,28 +795,39 @@ namespace AppManager.Controls
             Rectangle r = volSliderRect;
             if (r.Width <= 0 || r.Height <= 0) return;
             int cy = r.Y + r.Height / 2;
-            Rectangle track = new Rectangle(r.X, cy - 1, r.Width, 3);
+            int h = Dpi(3);
+            Rectangle track = new Rectangle(r.X, cy - h / 2, r.Width, h);
             using (SolidBrush b = new SolidBrush(Color.FromArgb(70, 255, 255, 255)))
-                Draw.FillRoundedRect(g, b, track, 2);
+                Draw.FillRoundedRect(g, b, track, h / 2);
             int lvl = muted ? 0 : Math.Max(0, Math.Min(100, volume));
             int w = (int)Math.Round(r.Width * lvl / 100.0);
             if (w > 0)
             {
-                Rectangle fill = new Rectangle(r.X, cy - 1, w, 3);
+                Rectangle fill = new Rectangle(r.X, track.Y, w, h);
                 using (SolidBrush b = new SolidBrush(TextWhite))
-                    Draw.FillRoundedRect(g, b, fill, 2);
+                    Draw.FillRoundedRect(g, b, fill, h / 2);
             }
-            float kx = r.X + (float)Math.Round(r.Width * lvl / 100.0);
+            int radius = Dpi(4);
             using (SolidBrush b = new SolidBrush(TextWhite))
-                g.FillEllipse(b, kx - 4F, cy - 4F, 8F, 8F);
+                g.FillEllipse(b, r.X + w - radius, cy - radius, radius * 2, radius * 2);
+        }
+
+        // 图标沿用 96 DPI 下的局部坐标，围绕按钮中心缩放，热区和悬停底色使用实际像素。
+        private GraphicsState BeginIcon(Graphics g, Rectangle button)
+        {
+            GraphicsState state = g.Save();
+            g.TranslateTransform(button.X + button.Width / 2F, button.Y + button.Height / 2F);
+            float scale = DpiHelper.ForControl(this) / 96F;
+            g.ScaleTransform(scale, scale);
+            return state;
         }
 
         /// <summary>静音按钮：喇叭主体 + 声波（静音时画 ×），与操作条其他按钮同风格。</summary>
         private void DrawVolumeBtn(Graphics g)
         {
             DrawPillButtonBg(g, 4, volRect);
-            float cx = volRect.X + volRect.Width / 2F - 2;
-            float cy = volRect.Y + volRect.Height / 2F;
+            GraphicsState state = BeginIcon(g, volRect);
+            const float cx = -2, cy = 0;
             using (GraphicsPath sp = new GraphicsPath())
             {
                 sp.AddLine(cx - 8, cy - 2.5F, cx - 5, cy - 2.5F);
@@ -814,6 +853,7 @@ namespace AppManager.Controls
                     g.DrawArc(pen, cx + 1, cy - 5, 8, 10, -55, 110);
                 }
             }
+            g.Restore(state);
         }
 
         /// <summary>悬浮条图标按钮：‹ › 前后切换；single 时前后切换弱化。</summary>
@@ -821,8 +861,8 @@ namespace AppManager.Controls
         {
             DrawPillButtonBg(g, id, r);
             Color c = dim ? Color.FromArgb(90, 255, 255, 255) : TextWhite;
-            float cx = r.X + r.Width / 2F;
-            float cy = r.Y + r.Height / 2F;
+            GraphicsState state = BeginIcon(g, r);
+            const float cx = 0, cy = 0;
             using (Pen pen = new Pen(c, 1.8F))
             {
                 pen.StartCap = LineCap.Round;
@@ -838,15 +878,16 @@ namespace AppManager.Controls
                     g.DrawLine(pen, cx + 3, cy, cx - 3, cy + 6);
                 }
             }
+            g.Restore(state);
         }
 
         /// <summary>播放/暂停：播放中双竖线，其余三角（播放结束回到三角，可重播）。</summary>
         private void DrawPlayPause(Graphics g)
         {
             DrawPillButtonBg(g, 1, playRect);
-            float cx = playRect.X + playRect.Width / 2F;
-            float cy = playRect.Y + playRect.Height / 2F;
-            using (SolidBrush b = new SolidBrush(TextWhite))
+            GraphicsState state = BeginIcon(g, playRect);
+            const float cx = 0, cy = 0;
+            using (SolidBrush b = new SolidBrush(fileLoaded ? TextWhite : Color.FromArgb(90, 255, 255, 255)))
             {
                 if (playing)
                 {
@@ -864,32 +905,36 @@ namespace AppManager.Controls
                     }
                 }
             }
+            g.Restore(state);
         }
 
         /// <summary>进度条：浅色轨道 + 强调色播放进度 + 白色圆钮（时长未知时只画轨道）。</summary>
         private void DrawSeek(Graphics g)
         {
+            if (seekRect.Width <= 0) return;
             using (SolidBrush track = new SolidBrush(Color.FromArgb(60, 255, 255, 255)))
-                Draw.FillRoundedRect(g, track, seekRect, 2);
+                Draw.FillRoundedRect(g, track, seekRect, Dpi(2));
             if (duration > 0)
             {
                 int w = (int)Math.Round(seekRect.Width * (position / duration));
-                Rectangle fill = new Rectangle(seekRect.X, seekRect.Y, Math.Max(2, Math.Min(w, seekRect.Width)), seekRect.Height);
+                Rectangle fill = new Rectangle(seekRect.X, seekRect.Y, Math.Max(0, Math.Min(w, seekRect.Width)), seekRect.Height);
                 using (SolidBrush b = new SolidBrush(Theme.Accent))
-                    Draw.FillRoundedRect(g, b, fill, 2);
+                    Draw.FillRoundedRect(g, b, fill, Dpi(2));
                 float kx = fill.Right;
                 float ky = seekRect.Y + seekRect.Height / 2F;
+                int radius = Dpi(5);
                 using (SolidBrush b = new SolidBrush(TextWhite))
-                    g.FillEllipse(b, kx - 5F, ky - 5F, 10F, 10F);
+                    g.FillEllipse(b, kx - radius, ky - radius, radius * 2, radius * 2);
             }
         }
 
         /// <summary>时间列：当前 / 总时长，右侧对齐。</summary>
         private void DrawTime(Graphics g)
         {
+            if (timeRect.Width <= 0) return;
             string text = FmtTime(position) + " / " + FmtTime(duration);
             TextRenderer.DrawText(g, text, Theme.CaptionFont, timeRect, TextWhite,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
 
         private static string FmtTime(double sec)
@@ -919,7 +964,7 @@ namespace AppManager.Controls
             if (press != id && hover != id) return;
             Color fill = press == id ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(34, 255, 255, 255);
             using (SolidBrush b = new SolidBrush(fill))
-                Draw.FillRoundedRect(g, b, r, 10);
+                Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
         }
 
         // ===== Win32 辅助 =====
@@ -983,7 +1028,8 @@ namespace AppManager.Controls
             private const int EndFileReasonError = 4;
 
             private IntPtr ctx;
-            private bool awaitingStart;   // loadfile 之后、START_FILE 之前到达的事件属于上一首
+            private long requestedEntryId;
+            private bool currentEntryStarted;
 
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
             private static extern IntPtr mpv_create();
@@ -1073,18 +1119,21 @@ namespace AppManager.Controls
 
             public void LoadFile(string path)
             {
-                awaitingStart = true;
-                Command("loadfile", path);
+                currentEntryStarted = false;
+                // loadfile 默认替换整个列表。队列里可能还留有上一个文件的 START_FILE 和解码结果。
+                if (Command("loadfile", path) < 0 ||
+                    mpv_get_property_int64(ctx, "playlist/0/id", FormatInt64, ref requestedEntryId) < 0)
+                    throw new InvalidOperationException("mpv 未能加载播放条目");
             }
-            public void SetPause(bool paused) { SetString("pause", paused ? "yes" : "no"); }
+            public bool SetPause(bool paused) { return SetString("pause", paused ? "yes" : "no"); }
             public void SetVolume(int volume)
             {
                 SetString("volume", volume.ToString(CultureInfo.InvariantCulture));
             }
             public void SetMute(bool mute) { SetString("mute", mute ? "yes" : "no"); }
-            public void Seek(double seconds)
+            public bool Seek(double seconds)
             {
-                Command("seek", seconds.ToString("0.###", CultureInfo.InvariantCulture), "absolute");
+                return Command("seek", seconds.ToString("0.###", CultureInfo.InvariantCulture), "absolute") >= 0;
             }
             public void Stop() { Command("stop"); }
 
@@ -1143,13 +1192,18 @@ namespace AppManager.Controls
                     if (evp == IntPtr.Zero) return;
                     MpvEvent ev = (MpvEvent)Marshal.PtrToStructure(evp, typeof(MpvEvent));
                     if (ev.EventId == 0) return;   // MPV_EVENT_NONE：队列已空
-                    if (ev.EventId == EventStartFile) { awaitingStart = false; continue; }
-                    if (awaitingStart) continue;   // 上一首遗留的 FILE_LOADED/END_FILE 不能算到新文件上
+                    if (ev.EventId == EventStartFile)
+                    {
+                        // mpv_event_start_file 的首字段为 int64_t playlist_entry_id，FILE_LOADED 本身没有 ID。
+                        currentEntryStarted = ev.Data != IntPtr.Zero && Marshal.ReadInt64(ev.Data) == requestedEntryId;
+                        continue;
+                    }
+                    if (!currentEntryStarted) continue;
                     if (ev.EventId == EventFileLoaded) fileLoaded = true;
                     else if (ev.EventId == EventEndFile && ev.Data != IntPtr.Zero)
                     {
                         MpvEventEndFile ef = (MpvEventEndFile)Marshal.PtrToStructure(ev.Data, typeof(MpvEventEndFile));
-                        if (ef.Reason == EndFileReasonError) error = true;
+                        if (ef.PlaylistEntryId == requestedEntryId && ef.Reason == EndFileReasonError) error = true;
                     }
                 }
             }
@@ -1161,10 +1215,9 @@ namespace AppManager.Controls
                 ctx = IntPtr.Zero;
             }
 
-            private void SetString(string name, string value)
+            private bool SetString(string name, string value)
             {
-                if (ctx == IntPtr.Zero) return;
-                mpv_set_property_string(ctx, name, value);
+                return ctx != IntPtr.Zero && mpv_set_property_string(ctx, name, value) >= 0;
             }
 
             private int SetOption(string name, string value)

@@ -64,6 +64,8 @@ namespace AppManager
                 Run("expanded and mini views share one engine without reloading", MusicSharedSession);
                 Run("mini player commits a seek only when dragging ends", MiniSeekCommitsOnce);
                 Run("video player previews a seek while dragging and commits it once", VideoSeekCommitsOnce);
+                Run("video controls keep separate hit areas at 96 to 192 DPI", VideoLayout);
+                Run("video clicks stay separate from slider and button gestures", VideoGestures);
                 Run("music stops on a missing track and the hidden mini player pauses", MusicSilencedWhenUnreachable);
                 Run("music mode changes during loading and failure keep the requested track", MusicModeDuringLoad);
                 Run("mini player cancels cross-button presses and stale seek gestures", MiniMusicGestures);
@@ -71,6 +73,8 @@ namespace AppManager
                 Run("music controls keep distinct hit zones and release cover images", MusicControlLayout);
                 Run("video output uses valid backends and detects a missing picture", VideoOutputCheck);
                 Run("video failure placeholder does not block previous/next switching", VideoFailureSwitching);
+                Run("video switches discard old errors and rapid toggles follow the engine", VideoRapidSwitching);
+                Run("video keeps seek previews and resumes from the chosen position at EOF", VideoEndSeek);
                 Run("music single-track shuffle replays; sequential end leaves the playing state", MusicSingleTrackModes);
                 Run("music exit state saves atomically and loads back with hostile input filtered", MusicResumeStateFile);
                 Run("restored music waits paused, seeks without engine and yields to new playback", MusicRestorePending);
@@ -645,6 +649,101 @@ namespace AppManager
                 Check((double)Field(video, "position") == 100, "oversized preview was not clamped to the end");
                 Check(seeks == 1, "preview updates submitted extra seeks");
                 host.Hide();
+            }
+        }
+
+        private static void VideoLayout()
+        {
+            using (DpiAwareForm form = new DpiAwareForm())
+            using (VideoPlayerControl video = new VideoPlayerControl())
+            {
+                form.Controls.Add(video);
+                foreach (int dpi in new[] { 96, 120, 144, 168, 192 })
+                {
+                    SetTestDpi(form, dpi, new Rectangle(10, 10, 960, 560));
+                    Check(DpiHelper.ForControl(video) == dpi, "fixture did not apply " + dpi + " DPI");
+                    foreach (int width in new[] { 320, 360, 400, 480, 584, 960 })
+                    foreach (double seconds in new[] { 3599.0, 3600.0, 45270.0 })
+                    {
+                        Set(video, "duration", seconds);
+                        video.Size = new Size(DpiHelper.Scale(width, dpi), DpiHelper.Scale(472, dpi));
+                        Call(video, "LayoutChrome");
+                        Rectangle pill = (Rectangle)Field(video, "pillRect");
+                        int right = pill.Left;
+                        foreach (string part in new[] { "prevRect", "playRect", "seekRect", "timeRect", "nextRect", "volSliderRect", "volRect" })
+                        {
+                            Rectangle r = (Rectangle)Field(video, part);
+                            if (r.Width == 0 && width < 584 && (part == "timeRect" || part == "volSliderRect")) continue;
+                            Check(r.Width > 0 && r.Left >= right && pill.Contains(r), part + " overlap at " + width + " / " + dpi);
+                            right = r.Right;
+                        }
+                        Rectangle seek = (Rectangle)Field(video, "seekRect");
+                        Check(((Rectangle)Field(video, "timeRect")).Width > 0 || ((Rectangle)Field(video, "volSliderRect")).IsEmpty,
+                            "volume slider reappeared after hiding the time at " + width + " / " + dpi);
+                        Check(seek.Width >= DpiHelper.Scale(width >= 584 ? 96 : 32, dpi), "short seek at " + width + " / " + dpi);
+                        Check((bool)Call(video, "HitSeek", new Point(seek.Right, seek.Top)), "seek endpoint not clickable");
+                    }
+                    video.Width = DpiHelper.Scale(190, dpi);
+                    Call(video, "LayoutChrome");
+                    Check(((Rectangle)Field(video, "seekRect")).IsEmpty && ((Rectangle)Field(video, "playRect")).IsEmpty,
+                        "invisible controls retained hit zones");
+                }
+                video.Width = DpiHelper.Scale(584, DpiHelper.ForControl(video));
+                Set(video, "duration", 0.0);
+                Call(video, "LayoutChrome");
+                Rectangle track = (Rectangle)Field(video, "seekRect");
+                Check(track.Width > 0 && !(bool)Call(video, "HitSeek", track.Location), "unknown duration accepted a seek");
+            }
+        }
+
+        private static void VideoGestures()
+        {
+            using (VideoPlayerControl video = new VideoPlayerControl { Size = new Size(800, 480) })
+            {
+                Set(video, "fileLoaded", true);
+                Set(video, "duration", 100.0);
+                Call(video, "LayoutChrome");
+                int seeks = 0, fullscreen = 0;
+                Set(video, "seekSink", (Action<double>)delegate { seeks++; });
+                video.FullscreenRequested += delegate { fullscreen++; };
+                System.Windows.Forms.Timer click = (System.Windows.Forms.Timer)Field(video, "clickTimer");
+                MouseEventArgs inside = new MouseEventArgs(MouseButtons.Left, 1, 300, 130, 0);
+                foreach (string part in new[] { "seekRect", "volSliderRect", "playRect" })
+                {
+                    Rectangle r = (Rectangle)Field(video, part);
+                    Call(video, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, r.Left + r.Width / 2, r.Top + r.Height / 2, 0));
+                    Call(video, "OnMouseMove", inside);
+                    // WinForms 先分发 Click，再分发 MouseUp，即使这次手势从操作条开始。
+                    Call(video, "OnMouseClick", inside);
+                    Call(video, "OnMouseUp", inside);
+                    Check(!click.Enabled && !video.Capture, part + " release scheduled a play/pause or retained capture");
+                }
+                Check(seeks == 1, "drag did not commit once");
+                Call(video, "OnMouseDown", inside);
+                Call(video, "OnMouseClick", inside);
+                Call(video, "OnMouseUp", inside);
+                Check(click.Enabled, "video click did not schedule play/pause");
+                Call(video, "OnMouseDown", inside);
+                Call(video, "OnMouseDoubleClick", inside);
+                Call(video, "OnMouseUp", inside);
+                Check(!click.Enabled && fullscreen == 1, "double click also toggled playback");
+                foreach (string part in new[] { "volSliderRect", "seekRect" })
+                {
+                    video.Width = DpiHelper.Scale(500, DpiHelper.ForControl(video));
+                    Set(video, "duration", part == "volSliderRect" ? 0.0 : 3600.0);
+                    Call(video, "LayoutChrome");
+                    Rectangle r = (Rectangle)Field(video, part);
+                    Check(r.Width > 0, "missing drag fixture: " + part);
+                    MouseEventArgs middle = new MouseEventArgs(MouseButtons.Left, 1, r.Left + r.Width / 2, r.Top + r.Height / 2, 0);
+                    Call(video, "OnMouseDown", middle);
+                    int volume = (int)Field(video, "volume");
+                    if (part == "volSliderRect") Set(video, "duration", 3600.0);
+                    else video.Width = DpiHelper.Scale(180, DpiHelper.ForControl(video));
+                    Call(video, "LayoutChrome");
+                    Call(video, "OnMouseUp", middle);
+                    Check(seeks == 1 && volume == (int)Field(video, "volume") && !video.Capture,
+                        "layout change while dragging submitted a stale " + part);
+                }
             }
         }
 
@@ -1241,6 +1340,80 @@ namespace AppManager
                 host.Hide();
             }
             Check(MpvShutdown.WaitAll(1000), "player disposal left an engine behind");
+        }
+
+        private static void VideoRapidSwitching()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            string bad = Path.Combine(root, "rapid-bad.mp4"), good = WriteSilence("rapid-good.wav", 10);
+            File.WriteAllText(bad, "not a video");
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-2000, -2000) })
+            using (VideoPlayerControl video = new VideoPlayerControl { Dock = DockStyle.Fill })
+            {
+                host.Controls.Add(video);
+                host.Show();
+                int starts = 0;
+                video.PlaybackStarting += delegate { starts++; };
+                video.Open(new List<string> { bad, good }, 0);
+                object engine = Field(video, "mpv");
+                Func<string, bool> flag = delegate(string name)
+                {
+                    object[] args = { name, false };
+                    return (bool)engine.GetType().GetMethod("TryGetFlag").Invoke(engine, args) && (bool)args[1];
+                };
+                // 暂停 UI 轮询，让损坏项的 START 和 END 留在队列中，再加载下一项。
+                ((System.Windows.Forms.Timer)Field(video, "pollTimer")).Stop();
+                Check(PumpUntil(delegate { return flag("idle-active"); }, 5000), "bad video did not finish");
+                Call(video, "Next");
+                Check(PumpUntil(delegate { return (bool)Field(video, "fileLoaded") || (bool)Field(video, "loadFailed"); }, 5000)
+                    && (bool)Field(video, "playing") && starts == 1, "stale failure stopped current video");
+                for (int i = 0; i < 3; i++)
+                {
+                    Call(video, "TogglePlay");
+                    Check(flag("pause") && !(bool)Field(video, "playing") && starts == i + 1, "pause state lagged");
+                    Call(video, "TogglePlay");
+                    Check(!flag("pause") && (bool)Field(video, "playing") && starts == i + 2, "resume state lagged");
+                }
+                Call(video, "Prev");
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 5000) && starts == 4,
+                    "current decode error was discarded or announced playback");
+            }
+        }
+
+        private static void VideoEndSeek()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-2000, -2000) })
+            using (VideoPlayerControl video = new VideoPlayerControl { Dock = DockStyle.Fill })
+            {
+                host.Controls.Add(video);
+                host.Show();
+                video.Open(new List<string> { WriteSilence("video-end.wav", 8) }, 0);
+                Check(PumpUntil(delegate { return (bool)Field(video, "playing"); }, 5000), "fixture did not play");
+                foreach (bool drag in new[] { true, false })
+                {
+                    Set(video, "position", 8.0);
+                    Call(video, "CommitSeek");
+                    Check(PumpUntil(delegate { return (bool)Field(video, "eofReached"); }, 5000), "fixture did not reach EOF");
+                    if (drag)
+                    {
+                        Set(video, "seeking", true);
+                        Set(video, "position", 4.0);
+                        Call(video, "OnPoll", null, EventArgs.Empty);
+                        Check((double)Field(video, "position") == 4, "EOF replaced the seek preview");
+                        Set(video, "seeking", false);
+                        Call(video, "CommitSeek");
+                    }
+                    Call(video, "TogglePlay");
+                    Check((double)Field(video, "position") == (drag ? 4 : 0), "wrong replay position after EOF");
+                    Check(PumpUntil(delegate { return (bool)Field(video, "playing") && (double)Field(video, "position") > (drag ? 4 : 0); }, 2500),
+                        "playback did not advance from the selected point");
+                }
+            }
         }
 
         private static bool EngineFlag(object control, string property)
