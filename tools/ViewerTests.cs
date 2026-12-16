@@ -56,6 +56,8 @@ namespace AppManager
                 Run("PDF renders both pages through Windows API and releases file", PdfPages);
                 Run("PDF corrupt/missing/oversize/cancelled inputs recover", PdfFailures);
                 Run("PDF repeated rendering releases GDI handles", PdfRepeated);
+                Run("PDF first-page timeout cancels the load and unblocks navigation", PdfFirstPageTimeout);
+                Run("PDF toolbar icons scale at 96 to 192 DPI", PdfToolbarDpi);
                 Run("viewer rapid switch/close and text selection keys", ViewerLifecycle);
                 Run("viewer resource context reports current item and preserves text body menu", ViewerResourceContext);
                 Run("viewer right clicks at 96/144 dpi", ViewerRealMouseInput);
@@ -86,9 +88,13 @@ namespace AppManager
                 Run("music probe rejects short voice audio, accepts a normal song and surfaces corrupt files", MusicProbeContent);
                 Run("music tags with download-site watermarks fall back to file name and defaults", MusicJunkTags);
                 Run("markdown renders common syntax and keeps unsupported text", MarkdownRendering);
+                Run("markdown preserves literal code, paths and wide tables", MarkdownLiterals);
                 Run("markdown hostile nesting and unclosed markers stay bounded and cancellable", MarkdownHostile);
                 Run("markdown/text view switch renders live edits", MarkdownViewSwitch);
+                Run("document controls cancel drags, restore clean state and reject stale previews", DocumentInteraction);
+                Run("text editor refuses lossy RichEdit conversions and preview tracks small resizes", TextEditingBoundaries);
                 Run("text edits save with original encoding, BOM and newlines", TextSaving);
+                Run("text save checks identity, content and cancellation before publishing", TextPublishSafety);
                 Run("lossy decoding opens read-only; mixed newlines detected; failed save keeps original", TextSafety);
                 Run("text save keeps hard links, resolves symlinks and recreates missing files", TextLinks);
                 Run("PDF page navigation and image pan in both directions", ViewerNavigation);
@@ -1551,6 +1557,19 @@ namespace AppManager
             string path = WriteText("large.txt", new string('x', TextPreview.MaxCharacters + 1), new UTF8Encoding(false));
             TextPreview preview = TextPreview.Read(path, CancellationToken.None);
             Check(preview.Truncated && preview.Content.Length == TextPreview.MaxCharacters, "truncate");
+            string prefix = new string('x', TextPreview.MaxCharacters - 1);
+            foreach (Encoding encoding in new Encoding[] { new UTF8Encoding(false), Encoding.Unicode, Encoding.UTF32 })
+            {
+                File.WriteAllText(path, prefix + "\uD83D\uDE00z", encoding);
+                preview = TextPreview.Read(path, CancellationToken.None);
+                Check(preview.Truncated && preview.ReadOnlyReason != null && preview.Content == prefix, "split surrogate " + encoding.WebName);
+                File.WriteAllText(path, prefix + "z", encoding);
+                preview = TextPreview.Read(path, CancellationToken.None);
+                Check(!preview.Truncated && preview.ReadOnlyReason == null && preview.Content == prefix + "z", "exact limit " + encoding.WebName);
+            }
+            File.WriteAllText(path, new string('x', TextPreview.MaxFileBytes), new UTF8Encoding(false));
+            preview = TextPreview.Read(path, CancellationToken.None);
+            Check(preview.Truncated && preview.Content.Length == TextPreview.MaxCharacters && preview.ReadOnlyReason != null, "large prefix editable");
             using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 stream.SetLength(TextPreview.MaxFileBytes + 1L);
             Expect<InvalidDataException>(delegate { TextPreview.Read(path, CancellationToken.None); });
@@ -2160,6 +2179,35 @@ namespace AppManager
                 return box.Text;
             }
         }
+        private static void MarkdownLiterals()
+        {
+            const string literal = "A<!-- keep -->B";
+            foreach (string code in new string[] { "```html\n" + literal + "\n```", "`" + literal + "`", "    " + literal })
+                Check(RenderedText(code).Contains(literal), "comment removed from code: " + code);
+            string blocks = RenderedText("```\n<!--\n```\n\nVisible paragraph\n\n```\n-->\n```");
+            Check(blocks.Contains("Visible paragraph") && blocks.Contains("<!--") && blocks.Contains("-->"), "comment crossed code blocks");
+            Check(RenderedText("> ```\n> " + literal + "\n> ```").Contains(literal), "comment removed inside quoted code");
+            Check(RenderedText(">     " + literal).Contains(literal), "comment removed inside quoted indent");
+            Check(RenderedText("a" + new string('\\', 3) + "\nb").Contains("a\\\nb"), "escaped slash before hard break");
+            Check(RenderedText("A<!-- hidden\ntext -->B").Contains("AB"), "prose comment visible");
+            string list = RenderedText("- One\n    <!-- hidden -->\n    Two\n    `<!-- shown -->`");
+            Check(!list.Contains("hidden") && list.Contains("Two") && list.Contains("<!-- shown -->"), "indented list comment treated as code");
+            foreach (string prefix in new[] { "prose\n    ", "prose\n\t", "- item\n\n    ", "> prose\n>     " })
+                Check(RenderedText(prefix + "A<!-- hidden -->B").Contains("AB"), "comment leaked on continuation: " + prefix);
+            Check(!RenderedText("prose\n    <!-- a -->\n    <!-- b -->\n    tail").Contains("<!--"), "consecutive comments leaked");
+            Check(RenderedText("prose\n\n    " + literal).Contains(literal), "code after paragraph lost comment");
+            Check(RenderedText("# title\n    " + literal).Contains(literal), "code after heading lost comment");
+            Check(RenderedText("|a|\n|-|\n|b|\n    " + literal).Contains(literal), "code after table lost comment");
+            Check(RenderedText("    example\n    - " + literal).Contains(literal), "code line treated as a list continuation");
+            Check(RenderedText(@"C:\docs\").Contains(@"C:\docs\"), "trailing slash dropped");
+            Check(!RenderedText("a\\\nb").Contains("\\"), "hard break displayed literally");
+            string wide = new StringBuilder().Insert(0, "|x", 32) + "|last|\n" + new StringBuilder().Insert(0, "|--", 33) + "|\n|row|";
+            Check(RenderedText(wide).Contains("last"), "column 33 lost");
+            string sparse = new StringBuilder().Insert(0, "|x", 16) + "|\n" + new StringBuilder().Insert(0, "|--", 16)
+                + "|\n" + new StringBuilder().Insert(0, "|\n", 2048) + "|tail|";
+            string rtf = MarkdownRtf.Render(sparse, 14000);
+            Check(rtf.Contains("tail") && rtf.Length < 100000, "sparse table expanded or lost data: " + rtf.Length);
+        }
         private static void MarkdownHostile()
         {
             Stopwatch watch = Stopwatch.StartNew();
@@ -2184,6 +2232,29 @@ namespace AppManager
             StringBuilder emphasis = new StringBuilder();
             for (int i = 0; i < 30000; i++) emphasis.Append("*a [b ");
             MarkdownRtf.Render(emphasis.ToString(), 9000);
+            string spaces = new string(' ', 5000);
+            Check(MarkdownRtf.Render("|a|\n" + spaces + "-" + spaces + "x", 9000).Contains("x"), "invalid delimiter lost text");
+            Stopwatch heading = Stopwatch.StartNew();
+            string padded = "# a" + new string(' ', 12000) + "z ###\n<!-- comment -->";
+            Check(MarkdownRtf.Render(padded, 9000).Contains("z\\par") && heading.ElapsedMilliseconds < 1000,
+                "long heading incorrect or slow: " + heading.ElapsedMilliseconds + " ms");
+            string unmatched = new string('[', MarkdownRtf.MaxInlineLength - 10) + "[x](u)";
+            string many = new StringBuilder().Insert(0, unmatched + "\n", 16).ToString();
+            Stopwatch scan = Stopwatch.StartNew();
+            string rendered = MarkdownRtf.Render(many, 9000);
+            Check(rendered.Contains(@"[{\cf2\ul x}") && scan.ElapsedMilliseconds < 1000,
+                "unmatched brackets lost inner link or slow: " + scan.ElapsedMilliseconds + " ms");
+            foreach (string repeated in new[] { "#\n", "- x\n" })
+            {
+                string source = new StringBuilder().Insert(0, repeated, 60000) + "tail {ok}";
+                string fallback = MarkdownRtf.Render(source, 9000);
+                Check(fallback.Length < source.Length * 4 && fallback.Contains(repeated.TrimEnd() + @"\par ") && fallback.Contains(@"tail \{ok\}")
+                    && !fallback.Contains(@"\cellx"), "large document did not preserve bounded raw text: " + fallback.Length);
+            }
+            Expect<InvalidOperationException>(delegate { MarkdownRtf.Render(new string('中', 420000), 9000); });
+            string continuation = new StringBuilder().Insert(0, "x\n", 100000) + "收尾";
+            foreach (string input in new string[] { "- start\n" + continuation, continuation + "\n===" })
+                Check(MarkdownRtf.Render(input, 9000).Contains("x x x"), "soft line joins lost spaces");
             Check(watch.ElapsedMilliseconds < 8000, "hostile markdown took " + watch.ElapsedMilliseconds + " ms");
             using (CancellationTokenSource cancel = new CancellationTokenSource())
             {
@@ -2206,12 +2277,20 @@ namespace AppManager
             foreach (string syntax in new string[] { "# ", "**", "~~", "`", "](", "```", "<!--", "|:--" })
                 Check(!text.Contains(syntax), "markdown syntax leaked: " + syntax);
             Check(RenderedText("plain <b>html</b> 1 < 2 * 3").Contains("plain <b>html</b> 1 < 2 * 3"), "unsupported text altered");
+            Check(RenderedText("## title#\n### hash ###  \n####### plain").Contains("title#"), "literal trailing hash lost");
+            Check(RenderedText(@"[a\]b](u(v)) [ok](url) [oops](unfinished").Contains("a]b ok [oops](unfinished"), "bracket pairing changed");
             Check(RenderedText(string.Empty) != null && RenderedText("\uD83D\uDE00 emoji").Contains("\uD83D\uDE00"), "surrogates");
             Stopwatch elapsed = Stopwatch.StartNew();
             StringBuilder large = new StringBuilder();
             while (large.Length < TextPreview.MaxCharacters)
                 large.Append("## 小节\n\n段落 **加粗** `代码` [链接](u) <https://a.b> 文本 *强调* _下划线_\n- 列表项\n\n");
             string rtf = MarkdownRtf.Render(large.ToString(), 9000);
+            Check(rtf.Contains(@"\cellx") && rtf.Contains(@"\ul "), "ordinary 256K markdown lost formatting");
+            string section = "## title\n\n**bold**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n\n";
+            string mixed = new StringBuilder().Insert(0, section, TextPreview.MaxCharacters / section.Length) + "tail";
+            string compact = MarkdownRtf.Render(mixed, 9000);
+            Check(compact.Contains(@"{\b bold}") && compact.Contains("| 1 | 2 |") && compact.Contains("tail"),
+                "dense tables lost ordinary formatting or content");
             Console.WriteLine("  256K markdown -> RTF: " + elapsed.ElapsedMilliseconds + " ms, " + rtf.Length / 1024 + " KiB");
             Check(elapsed.ElapsedMilliseconds < 3000, "markdown render too slow");
         }
@@ -2232,6 +2311,7 @@ namespace AppManager
                 text.Select(text.TextLength, 0); text.SelectedText = "\n\n**新增**";
                 Check((bool)Field(viewer, "dirty") && Shown((Control)Field(viewer, "saveButton")), "edit not tracked");
                 Call(viewer, "SetMarkdownView", true);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
                 Check(markdown.Text.Contains("新增") && !markdown.Text.Contains("**"), "preview missed live edit");
                 Call(viewer, "SetMarkdownView", false);
                 Check(text.Text.EndsWith("**新增**") && (bool)Field(viewer, "dirty"), "edit lost across view switch");
@@ -2264,6 +2344,74 @@ namespace AppManager
                     "markdown resize render did not finish");
                 Check(markdown.Text.Contains("标题"), "markdown resize lost content");
                 viewer.ClosePreview();
+            }
+        }
+        private static void DocumentInteraction()
+        {
+            using (Form form = new Form())
+            using (TextViewerControl viewer = new TextViewerControl())
+            {
+                form.Controls.Add(viewer); viewer.Size = new Size(740, 480);
+                string path = WriteText("edit & switch.md", "# Hello", Encoding.UTF8);
+                viewer.Open(new List<string> { path, path }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Call(viewer, "LayoutChrome");
+                Rectangle tab = (Rectangle)Field(viewer, "plainTabRect");
+                MouseEventArgs down = new MouseEventArgs(MouseButtons.Left, 1, tab.X + 4, tab.Y + 4, 0);
+                Call(viewer, "OnMouseDown", down);
+                Call(viewer, "OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0));
+                Check((bool)Field(viewer, "showMarkdown"), "dragging off tab still switched");
+                viewer.Width -= 100;
+                Call(viewer, "RenderMarkdown", true);
+                down = new MouseEventArgs(MouseButtons.Left, 1, down.X - 100, down.Y, 0);
+                Call(viewer, "OnMouseDown", down);
+                Call(viewer, "OnMouseUp", down);
+                RichTextBox text = (RichTextBox)Field(viewer, "textBox"), preview = (RichTextBox)Field(viewer, "markdownBox");
+                Check(Shown(text), "tab click ignored");
+                text.Select(text.TextLength, 0); text.SelectedText = "!"; text.Undo();
+                Check(text.Text == "# Hello" && !(bool)Field(viewer, "dirty") && !Shown((Control)Field(viewer, "saveButton")), "undo still dirty");
+                text.AppendText(" latest");
+                Call(viewer, "SetMarkdownView", true);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Check(preview.Text.Contains("latest") && Field(viewer, "editVersion").Equals(Field(viewer, "renderedVersion")), "stale rescale result");
+                Call(viewer, "SetMarkdownView", false);
+                text.Text = "# Hello";
+                Call(viewer, "SetMarkdownView", true);
+                viewer.ClosePreview();
+                Application.DoEvents();
+                Check(viewer.CurrentPath == null && preview.TextLength == 0, "late preview after close");
+            }
+        }
+        private static void TextEditingBoundaries()
+        {
+            using (Form form = new Form())
+            using (TextViewerControl viewer = new TextViewerControl())
+            {
+                form.Controls.Add(viewer); viewer.Size = new Size(740, 480);
+                RichTextBox text = (RichTextBox)Field(viewer, "textBox");
+                IntPtr handle = text.Handle;
+                foreach (char c in new[] { '\u2028', '\u2029', '\uFFFC', '\u3000' })
+                {
+                    string original = "{\"key\":\"a" + c + "b\"}";
+                    string path = WriteText("literal.json", original, new UTF8Encoding(false));
+                    viewer.Open(new List<string> { path }, 0);
+                    Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                    Check(text.ReadOnly == (text.Text != original), "lossy editor enabled for " + ((int)c).ToString("X4"));
+                    Check((bool)Call(viewer, "Save") && File.ReadAllText(path) == original, "clean save altered source");
+                }
+                string row = new StringBuilder().Insert(0, "|h", 13) + "|";
+                string md = WriteText("resize-threshold.md", row + "\n" + new StringBuilder().Insert(0, "|--", 13) + "|\n" + row, Encoding.UTF8);
+                int dpi = DpiHelper.ForControl(viewer);
+                viewer.Width += DpiHelper.Scale(510, dpi) - (int)Call(viewer, "MarkdownWidth");
+                viewer.Open(new List<string> { md }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                RichTextBox preview = (RichTextBox)Field(viewer, "markdownBox");
+                Check(preview.Text.Contains("|--"), "narrow table not shown in full");
+                foreach (int width in new[] { 530, 510 })
+                {
+                    viewer.Width += DpiHelper.Scale(width, dpi) - (int)Call(viewer, "MarkdownWidth");
+                    Check(PumpUntil(delegate { return preview.Text.Contains("|--") == (width < 520); }, 2500), "stale table at " + width);
+                }
             }
         }
         private static void TextSaving()
@@ -2301,6 +2449,33 @@ namespace AppManager
                 Expect<EncoderFallbackException>(delegate { TextPreview.Write(legacy, "\uD83D\uDE00", Encoding.Default); });
                 Check(File.ReadAllText(legacy, Encoding.Default) == "abc", "failed write changed file");
             }
+        }
+        private static void TextPublishSafety()
+        {
+            string path = WriteText("publish.txt", "first", new UTF8Encoding(false));
+            TextPreview preview = TextPreview.Read(path, CancellationToken.None);
+            DateTime original = File.GetLastWriteTimeUtc(path);
+            File.WriteAllText(path, "other");
+            File.SetLastWriteTimeUtc(path, original);
+            Expect<TextPreview.ChangedException>(delegate { TextPreview.WriteChecked(path, "edited", preview.Encoding, preview.Version, CancellationToken.None); });
+            Check(File.ReadAllText(path) == "other", "same-size concurrent edit overwritten");
+            preview = TextPreview.Read(path, CancellationToken.None);
+            File.Move(path, path + ".old");
+            File.WriteAllText(path, "other");
+            File.SetLastWriteTimeUtc(path, original);
+            Expect<TextPreview.ChangedException>(delegate { TextPreview.WriteChecked(path, "edited", preview.Encoding, preview.Version, CancellationToken.None); });
+            Expect<TextPreview.ChangedException>(delegate { TextPreview.WriteChecked(path, "new", preview.Encoding, null, CancellationToken.None); });
+            Check(File.ReadAllText(path) == "other", "replacement not preserved");
+            string missing = Path.Combine(root, "cancelled.txt");
+            Expect<OperationCanceledException>(delegate { TextPreview.WriteChecked(missing, "body", preview.Encoding, null, new CancellationToken(true)); });
+            Check(!File.Exists(missing) && Directory.GetFiles(root, ".am-*").Length == 0, "partial target or temp after failure");
+            TextPreview.FileVersion saved = TextPreview.WriteChecked(missing, "ok", preview.Encoding, null, CancellationToken.None);
+            Check(saved.Identity == FileImport.Identity(missing) && File.ReadAllText(missing) == "ok", "published identity mismatch");
+            // 复查结束到系统替换之间，外部程序刚好又写了一次：不能清理掉这份冲突副本。
+            string staging = WriteText("stage.txt", "next", preview.Encoding), backup = missing + ".conflict";
+            File.WriteAllText(missing, "newer");
+            Expect<IOException>(delegate { TextPreview.ReplaceChecked(staging, missing, backup, saved); });
+            Check(File.ReadAllText(backup) == "newer" && File.ReadAllText(missing) == "next", "late external write lost");
         }
         private static byte[] Concat(byte[] a, byte[] b)
         {
@@ -2348,21 +2523,110 @@ namespace AppManager
             TextPreview.Write(missing, "created", new UTF8Encoding(false));
             Check(File.ReadAllText(missing) == "created", "write to missing path failed");
         }
+        private static void PdfFirstPageTimeout()
+        {
+            using (ImageViewerControl viewer = new ImageViewerControl())
+            using (ManualResetEvent started = new ManualResetEvent(false))
+            {
+                string pdf = MakePdf(), next = MakeImage();
+                viewer.Open(new List<string> { pdf, next }, 0);
+                // 用可控的慢任务替换后台读取，不依赖网络共享或云文件。
+                PreviewLoader<Image> loader = (PreviewLoader<Image>)Field(viewer, "loader");
+                bool stale = false;
+                int cancelled = 0;
+                loader.Load(delegate(CancellationToken token)
+                {
+                    started.Set();
+                    if (token.WaitHandle.WaitOne(5000)) Interlocked.Exchange(ref cancelled, 1);
+                    return new Bitmap(1, 1);
+                }, delegate(Image result, Exception error) { stale = true; if (result != null) result.Dispose(); });
+                Check(started.WaitOne(5000), "slow PDF did not start");
+                Call(viewer, "Next");
+                Check(viewer.CurrentPath == pdf, "skipped pending first page");
+                System.Windows.Forms.Timer deadline = (System.Windows.Forms.Timer)Field(viewer, "pdfLoadTimer");
+                Check(deadline.Enabled && deadline.Interval == 15000, "missing first-page deadline");
+                deadline.Interval = 40;
+                Check(PumpUntil(delegate { return (bool)Field(viewer, "loadFailed"); }, 2000), "PDF timeout did not unlock navigation");
+                Check(!deadline.Enabled && viewer.CurrentPath == pdf && ((string)Field(viewer, "failureText")).Contains("15 秒"), "timeout auto-advanced or hid the error");
+                Check(PumpUntil(delegate { return Volatile.Read(ref cancelled) == 1; }, 1000), "timeout did not cancel the worker before navigation");
+                Call(viewer, "Next");
+                Check(PumpUntil(delegate { return Field(viewer, "image") != null; }, 3000), "next image stalled after PDF timeout");
+                Check(viewer.CurrentPath == next && !stale, "late PDF result replaced the next file");
+                viewer.Open(new List<string> { pdf }, 0);
+                viewer.ClosePreview();
+                Check(!deadline.Enabled, "closed preview retained the PDF deadline");
+            }
+        }
+
+        private static void PdfToolbarDpi()
+        {
+            using (DpiAwareForm form = new DpiAwareForm())
+            using (ImageViewerControl viewer = new ImageViewerControl())
+            {
+                form.Controls.Add(viewer);
+                foreach (int dpi in new[] { 96, 144, 192 })
+                {
+                    SetTestDpi(form, dpi, new Rectangle(10, 10, 960, 560));
+                    viewer.Size = new Size(DpiHelper.Scale(584, dpi), DpiHelper.Scale(472, dpi));
+                    Call(viewer, "LayoutChrome");
+                    foreach (int id in new[] { 0, 1, 3, 4 })
+                    {
+                        Rectangle button = (Rectangle)Field(viewer, id == 0 ? "prevRect" : id == 1 ? "zoomOutRect" : id == 3 ? "zoomInRect" : "nextRect");
+                        using (Bitmap frame = new Bitmap(button.Width, button.Height))
+                        using (Graphics g = Graphics.FromImage(frame))
+                        {
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                            Call(viewer, "DrawPillBtn", g, new Rectangle(Point.Empty, button.Size), id, false);
+                            bool arrow = id == 0 || id == 4;
+                            int min = int.MaxValue, max = -1;
+                            for (int y = 0; y < frame.Height; y++)
+                            for (int x = 0; x < frame.Width; x++)
+                            {
+                                if (frame.GetPixel(x, y).A < 128) continue;
+                                int axis = arrow ? y : x;
+                                min = Math.Min(min, axis); max = Math.Max(max, axis);
+                            }
+                            int span = DpiHelper.Scale(arrow ? 14 : 12, dpi);
+                            Check(Math.Abs(max - min + 1 - span) <= 2, "PDF icon " + id + " did not scale at " + dpi + " DPI");
+                        }
+                    }
+                }
+            }
+        }
+
         private static void ViewerNavigation()
         {
             using (ImageViewerControl viewer = new ImageViewerControl())
             {
                 viewer.Size = new Size(800, 600);
-                viewer.Open(new List<string> { MakePdf() }, 0);
+                string missing = Path.Combine(root, "missing.pdf");
+                viewer.Open(new List<string> { MakePdf(), missing }, 0);
+                Call(viewer, "Next");
+                Check(viewer.CurrentPath == MakePdf(), "next skipped loading PDF");
+                Call(viewer, "Prev");
+                Check(viewer.CurrentPath == MakePdf(), "navigated away before PDF page count was known");
                 Pump(delegate { return Field(viewer, "image") != null || (bool)Field(viewer, "loadFailed"); });
                 Check((int)Field(viewer, "pdfPages") == 2, "PDF not loaded");
-                Call(viewer, "Next"); Pump(delegate { return Field(viewer, "image") != null; });
-                Check((int)Field(viewer, "pdfPage") == 1, "next PDF page");
-                Call(viewer, "Prev"); Pump(delegate { return Field(viewer, "image") != null; });
-                Check((int)Field(viewer, "pdfPage") == 0, "previous PDF page");
+                Check(!((System.Windows.Forms.Timer)Field(viewer, "pdfLoadTimer")).Enabled, "loaded PDF retained the deadline");
                 Set(viewer, "zoomFactor", 4F);
                 Set(viewer, "pan", new PointF(10000, -10000)); Call(viewer, "ClampPan");
                 PointF pan = (PointF)Field(viewer, "pan"); Check(pan.X > 0 && pan.Y < 0, "pan constrained to one side");
+                Call(viewer, "LayoutChrome");
+                foreach (string direction in new[] { "Next", "Prev" })
+                {
+                    Call(viewer, direction); Pump(delegate { return Field(viewer, "image") != null; });
+                    Check((int)Field(viewer, "pdfPage") == (direction == "Next" ? 1 : 0), "wrong PDF page");
+                    Check((float)Field(viewer, "zoomFactor") == 4F, "PDF page turn lost zoom");
+                    RectangleF page = (RectangleF)Call(viewer, "ImageDestRect");
+                    Rectangle canvas = (Rectangle)Field(viewer, "canvasRect");
+                    Check(Math.Abs(page.Top - canvas.Top) < 1 && ((PointF)Field(viewer, "pan")).X == 0, "PDF page not aligned to top center");
+                    Set(viewer, "pan", new PointF(30, -40));
+                }
+                Call(viewer, "Prev");
+                Pump(delegate { return (bool)Field(viewer, "loadFailed"); });
+                Check((float)Field(viewer, "zoomFactor") == 1F && (PointF)Field(viewer, "pan") == PointF.Empty, "new file inherited PDF zoom or pan");
+                Call(viewer, "Next");
+                Check(viewer.CurrentPath == MakePdf(), "failed PDF trapped navigation");
                 viewer.ClosePreview();
             }
         }

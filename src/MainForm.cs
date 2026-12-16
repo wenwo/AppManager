@@ -518,6 +518,14 @@ namespace AppManager
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            // 先确认是否停止导入；真正退出时由队列收尾的 ExitApp 询问未保存的文本。
+            if (importRunning && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                exiting = false;
+                RequestImportExit();
+                return;
+            }
             // 任务栏「关闭窗口」、关机/注销等未经 ExitApp 的关闭：文本查看器有未保存修改时先询问；
             // 关机时选“取消”会阻止关机（系统会列出本程序），不再静默丢弃编辑内容。
             if (!exiting && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.WindowsShutDown)
@@ -528,13 +536,6 @@ namespace AppManager
             }
             if (importRunning)
             {
-                if (e.CloseReason == CloseReason.UserClosing)
-                {
-                    e.Cancel = true;
-                    exiting = false;
-                    RequestImportExit();
-                    return;
-                }
                 // 关机/结束任务无法等待：取消后放行，中断状态由下次启动的恢复流程处理。
                 importCancel.Cancel();
             }
@@ -553,6 +554,8 @@ namespace AppManager
                 Application.RemoveMessageFilter(this);
                 DisposeDatabaseMetadataRetryTimer();
                 try { EndDragSession(); } catch (Exception ex) { Paths.LogError(ex); }
+                // 直接 Dispose 不经过 OnFormClosed，必须在子控件销毁前撤销限时提示。
+                if (!IsDisposed) importTip.Dispose();
                 if (dragGhost != null)
                 {
                     dragGhost.Dispose();
@@ -582,7 +585,6 @@ namespace AppManager
             try { if (musicSession != null) musicSession.Dispose(); } catch (Exception ex) { Paths.LogError(ex); }
             try { if (localMusicScanCancel != null) localMusicScanCancel.Cancel(); } catch (Exception ex) { Paths.LogError(ex); }
             try { if (localMediaScanCancel != null) localMediaScanCancel.Cancel(); } catch (Exception ex) { Paths.LogError(ex); }
-            importTip.Dispose();
             if (importStatusTimer != null) importStatusTimer.Dispose();
             StopAutoScan();
             Application.RemoveMessageFilter(this);
@@ -936,6 +938,7 @@ namespace AppManager
             grid = new AppGridControl();
             dragGhost = new DragGhostController(this);
             grid.LaunchRequested += OnLaunch;
+            grid.TryOpenSelection = delegate(List<AppInfo> items) { return TryOpenSelectedDocuments(items, items[0], true); };
             grid.MenuRequested += OnContextMenu;
             grid.RenameRequested += RenameAddedEntry;
             grid.DeleteRequested += OnGridRowRemove;   // 集合内=移除（仅移出该集合）；分类/全部资源=删除
@@ -2155,6 +2158,12 @@ namespace AppManager
         /// <summary>刷新列表；keepViewers=true 时保留打开中的图片/视频查看器（自动收录的静默重扫不打断播放）。</summary>
         private void RefreshGrid(bool keepViewers)
         {
+            // 保存询问的模态消息循环仍在处理搜索计时器，等编辑会话完成后再刷新一次。
+            if (!keepViewers && textViewer != null && textViewer.ResolvingEdits)
+            {
+                searchDebounce.Start();
+                return;
+            }
             // 目录/过滤条件变化后，旧图标任务不再回写当前列表；与后台赋值同锁。
             lock (iconQueued) { iconGen++; iconQueued.Clear(); }
             cachedVisiblePool = null;   // 列表内容即将重建，资源池缓存同步失效
@@ -2734,6 +2743,77 @@ namespace AppManager
             CreateManagedEntry(folder, null);
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateFileW", ExactSpelling = true, SetLastError = true)]
+        private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenRollbackEntry(string path, uint access, uint share,
+            IntPtr security, uint creation, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+            int infoClass, ref int info, uint size);
+
+        // 先避开已登记但暂时缺失的路径，再由文件系统排他创建，防止检查后被抢占。
+        private string CreateEmptyEntry(string dir, string name, bool folder, out string identity)
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                string path = UniqueEntryDest(dir, name);
+                FileImport.EnsureNoLinks(dir);
+                if (folder)
+                {
+                    if (!CreateDirectoryW(LongPath(path), IntPtr.Zero))
+                    {
+                        int code = Marshal.GetLastWin32Error();
+                        if (code == 80 || code == 183) continue;
+                        throw new System.ComponentModel.Win32Exception(code);
+                    }
+                    identity = FileImport.Identity(path);
+                }
+                else
+                {
+                    FileStream created;
+                    try { created = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read); }
+                    catch (IOException ex)
+                    {
+                        int code = ex.HResult & 0xffff;
+                        if (code == 80 || code == 183) continue;
+                        throw;
+                    }
+                    using (created) identity = FileImport.Identity(created.SafeFileHandle);
+                }
+                return path;
+            }
+            throw new IOException("新建名称被其他程序占用，请重试。");
+        }
+
+        private static bool RollbackEmptyEntry(string path, bool folder, string identity)
+        {
+            try
+            {
+                FileImport.EnsureNoLinks(path);
+                // 校验期间不共享写入或删除，按同一句柄删除。系统会拒绝删除非空目录。
+                const uint deleteAccess = 0x10000, shareRead = 1, openExisting = 3, backupSemantics = 0x02000000, openReparse = 0x00200000;
+                using (var handle = OpenRollbackEntry(LongPath(path), deleteAccess, shareRead, IntPtr.Zero, openExisting,
+                    backupSemantics | openReparse, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    if (string.IsNullOrEmpty(identity) || FileImport.Identity(handle) != identity
+                        || (!folder && new FileInfo(path).Length != 0) || FileImport.HasAlternateDataStreams(path)) return false;
+                    int delete = 1;
+                    if (!SetFileInformationByHandle(handle, 4, ref delete, 4))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Paths.LogError(new IOException("新建条目保存失败后清理文件失败: " + path, ex));
+                return false;
+            }
+        }
+
         /// <summary>
         /// 资源页面在当前分类的资源存储目录新建文件夹/文本文档，重名自动追加 _1，并收录进当前分类。
         /// collectionKey 非空时，新建文本文档同时加入该集合，避免在集合内容页创建后不可见。
@@ -2761,29 +2841,32 @@ namespace AppManager
             }
             HashSet<string> tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string path = null;
+            string identity = null;
             string dir = null;
             while (path == null)
             {
                 string error;
                 string root = ResourceStore.ChooseRoot(roots, null, folder, currentCategory, ImportOperation.Copy,
-                    0, tried, out dir, out error);
+                    0, tried, out dir, out error, false);
                 if (root == null)
                 {
                     MessageDialog.Show(this, error ?? ResourceStore.CapacityMessage, "新建",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
+                bool ready = false;
                 try
                 {
-                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                    path = UniqueDest(dir, name);
-                    if (folder) Directory.CreateDirectory(path);
-                    else File.Create(path).Dispose();            // 0 字节空文本文档
+                    FileImport.EnsureNoLinks(dir);
+                    Directory.CreateDirectory(dir);
+                    ready = true;
+                    path = CreateEmptyEntry(dir, name, folder, out identity);
                 }
                 catch (Exception ex)
                 {
-                    if (FileImport.IsDiskFull(ex))
+                    if (!ready || FileImport.IsDiskFull(ex))
                     {
+                        Paths.LogError(new IOException("无法使用新建位置: " + dir, ex));
                         tried.Add(root);
                         dir = null;
                         path = null;
@@ -2800,20 +2883,22 @@ namespace AppManager
             e.Category = currentCategory;
             e.IsFolder = folder;
             e.IsResource = true;
-            config.AddedItems.Add(e);
-            if (!folder && !string.IsNullOrEmpty(collectionKey))
-                CollectionOps.AddMember(config, "add:" + path, collectionKey);
+            AddedEntryList entries = config.AddedItems;
+            entries.Add(e);
+            bool joined = !folder && !string.IsNullOrEmpty(collectionKey)
+                && CollectionOps.AddMember(config, "add:" + path, collectionKey);
             InvalidateAddedIndex();
             if (!config.Save("physical.files.create"))
             {
-                try
+                if (ReferenceEquals(entries, config.AddedItems))
                 {
-                    if (folder) Directory.Delete(path, true);
-                    else File.Delete(path);
+                    entries.Remove(e);
+                    if (joined) CollectionOps.RemoveMember(config, "add:" + path, collectionKey);
                 }
-                catch (Exception ex) { Paths.LogError(new IOException("新建条目保存失败后清理文件失败: " + path, ex)); }
+                bool rolledBack = RollbackEmptyEntry(path, folder, identity);
                 InvalidateAddedIndex();
-                MessageDialog.Show(this, "新建条目未能保存，已撤销本次创建。\n" + config.DatabaseError,
+                MessageDialog.Show(this, "新建条目未能保存。" + (rolledBack ? "已撤销本次创建。" : "文件或目录可能已变化，请检查：\n" + path)
+                    + "\n" + config.DatabaseError,
                     "新建", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -2852,23 +2937,55 @@ namespace AppManager
             ConfirmDeleteEntriesDisk(one);
         }
 
+        private sealed class DeleteTarget
+        {
+            public AppInfo App;
+            public string Path, Identity;
+            public bool Folder, Recycle;
+        }
+
+        // 只有明确不存在才允许仅清记录；无权限、链接或读不到身份都不能推断为缺失。
+        private static DeleteTarget ReadDeleteTarget(AppInfo app)
+        {
+            string path = app.TargetPath;
+            FileImport.EnsureNoLinks(path);
+            DeleteTarget target = new DeleteTarget { App = app, Path = path, Folder = app.IsFolder };
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return target; }
+            catch (DirectoryNotFoundException) { return target; }
+            if (((attributes & FileAttributes.Directory) != 0) != target.Folder)
+                throw new IOException("文件类型已变化，请刷新后重试。");
+            target.Identity = FileImport.Identity(path);
+            target.Recycle = Launcher.CanUseRecycleBin(path);
+            return target;
+        }
+
+        private bool MatchesDeleteTarget(DeleteTarget target)
+        {
+            if (!string.Equals(target.Path, target.App.TargetPath, StringComparison.OrdinalIgnoreCase)
+                || !CanDeleteEntryDisk(target.App)) return false;
+            DeleteTarget actual = ReadDeleteTarget(target.App);
+            return actual.Folder == target.Folder && actual.Identity == target.Identity && actual.Recycle == target.Recycle;
+        }
+
         /// <summary>右键「删除」二次确认：文件进回收站可恢复，但收录记录与归属配置会一并清理；
         /// 多选时合并为一次确认并提示数量（对齐资源管理器）。</summary>
         private bool ConfirmDeleteEntriesDisk(List<AppInfo> apps)
         {
             List<AppInfo> valid = DeletableEntries(apps);
             if (valid.Count == 0) return false;
-            int missing = 0;
-            bool permanent = false;
-            foreach (AppInfo app in valid)
+            List<DeleteTarget> targets;
+            try { targets = valid.ConvertAll(ReadDeleteTarget); }
+            catch (Exception ex)
             {
-                if (!File.Exists(app.TargetPath) && !Directory.Exists(app.TargetPath))
-                {
-                    missing++;
-                    continue;
-                }
-                if (!Launcher.CanUseRecycleBin(app.TargetPath)) { permanent = true; break; }
+                Paths.LogError(ex);
+                MessageDialog.Show(this, "无法核实删除目标，未删除任何项目。请刷新后重试。\n" + ex.Message,
+                    "删除", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
+            int missing = targets.Count(t => t.Identity == null);
+            bool permanent = targets.Any(t => t.Identity != null && !t.Recycle);
             bool allMissing = missing == valid.Count;
             string msg = valid.Count == 1
                 ? "删除「" + valid[0].DisplayName() + "」？"
@@ -2887,8 +3004,17 @@ namespace AppManager
                     : "\n文件将移入回收站，可恢复；如系统无法放入回收站，会先再次确认。";
             }
             if (!ConfirmDialog.ShowDanger(allMissing ? "删除条目" : "删除文件", msg, "删除")) return false;
+            string editing = textViewer != null && !textViewer.IsDisposed && textViewer.Visible ? textViewer.CurrentPath : null;
             if (!ConfirmTextViewerMutation(valid)) return false;
-            DeleteEntriesDisk(valid);
+            // 查看器按原路径原子保存会换身份；仅接受本次确认期间它自己写出的文件。
+            if (editing != null && string.Equals(editing, textViewer.CurrentPath, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(textViewer.LastSaveIdentity))
+            {
+                foreach (DeleteTarget target in targets)
+                    if (target.Identity != null && !target.Folder && string.Equals(target.Path, editing, StringComparison.OrdinalIgnoreCase))
+                        target.Identity = textViewer.LastSaveIdentity;
+            }
+            DeleteEntriesDisk(targets);
             return true;
         }
 
@@ -2912,66 +3038,62 @@ namespace AppManager
         /// 批量删除收录的文档/目录：仍存在的磁盘文件进回收站（可恢复），已缺失的条目仅清理收录与归属配置，最后统一刷新。
         /// 与键盘/行按钮的 DeleteAddedEntry（仅移除记录）区分：本方法删除磁盘文件本身。
         /// </summary>
-        private void DeleteEntriesDisk(List<AppInfo> apps)
+        private void DeleteEntriesDisk(List<DeleteTarget> targets)
         {
-            if (apps == null || apps.Count == 0) return;
-            int deleted = 0;
-            int purged = 0;
+            HashSet<string> purged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int failed = 0;
-            for (int i = 0; i < apps.Count; i++)
+            foreach (DeleteTarget target in targets)
             {
-                AppInfo a = apps[i];
-                if (a == null) continue;
-                bool exists = File.Exists(a.TargetPath) || Directory.Exists(a.TargetPath);
-                // 删除范围已在上一步确认；无回收站的位置按永久删除执行，绝不静默降级。
-                if (exists && !Launcher.DeletePath(a.TargetPath, Launcher.CanUseRecycleBin(a.TargetPath)))
+                if (purged.Contains(target.Path)) continue;
+                List<AddedEntry> children = null;
+                try
                 {
+                    // 目录移走后再看 Directory.Exists 已经太晚；失败时保留整棵树的收录和归属。
+                    if (target.Folder && target.Identity != null) children = config.AddedItems.EntriesUnder(target.Path);
+                    if (!MatchesDeleteTarget(target) || (target.Identity != null && !Launcher.DeletePath(target.Path, target.Recycle)))
+                    {
+                        failed++;
+                        continue;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Paths.LogError(new IOException("无法核实或删除项目：" + target.Path, ex));
                     failed++;
                     continue;
                 }
-                PurgeEntryConfig(a);
-                if (exists) deleted++;
-                else purged++;
+                CompleteTextViewerMutation(target.Path);
+                if (children != null)
+                {
+                    foreach (AddedEntry child in children)
+                    {
+                        config.AddedItems.Remove(child);
+                        if (purged.Add(child.Path)) PurgeEntryKeys(child.Path, "add:" + child.Path);
+                    }
+                    if (children.Count > 0) InvalidateAddedIndex();
+                }
+                purged.Add(target.Path);
+                PurgeEntryConfig(target.App);
             }
-            if (deleted + purged == 0)
+            if (purged.Count > 0)
             {
-                if (failed > 0)
-                    MessageDialog.Show("删除失败，文件可能正被占用或权限不足。", "删除",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                if (!config.Save("physical.files.delete"))
+                    MessageDialog.Show("删除结果未能保存，磁盘文件可能已进入回收站。\n" + config.DatabaseError,
+                        "删除", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                StartScan(false);
             }
-            if (!config.Save("physical.files.delete"))
-            {
-                MessageDialog.Show("删除结果未能保存，磁盘文件可能已进入回收站。\n" + config.DatabaseError,
-                    "删除", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            StartScan(false);
             if (failed > 0)
-                MessageDialog.Show("有 " + failed + " 个项目删除失败，可能正被占用或权限不足。", "删除",
+                MessageDialog.Show("有 " + failed + " 个项目未删除，目标或回收站状态已变化，或文件被占用、权限不足。请核实后重试。", "删除",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         /// <summary>清理条目的持久化配置：收录记录 + Key（add:路径）派生的常用/隐藏/归属，避免残留孤儿配置。</summary>
         private void PurgeEntryConfig(AppInfo app)
         {
-            if (app == null) return;
-            string p = app.TargetPath;
-            List<string> paths = new List<string>();
-            if (!string.IsNullOrEmpty(p)) paths.Add(p);
-            if (!string.IsNullOrEmpty(p) && Directory.Exists(p))
-                foreach (AddedEntry inner in config.AddedItems.EntriesUnder(p))
-                    if (!string.IsNullOrEmpty(inner.Path)
-                        && !paths.Exists(delegate(string value) { return string.Equals(value, inner.Path, StringComparison.OrdinalIgnoreCase); }))
-                        paths.Add(inner.Path);
-            bool removed = false;
-            foreach (string path in paths)
-            {
-                string key = string.Equals(path, p, StringComparison.OrdinalIgnoreCase) ? app.Key : "add:" + path;
-                foreach (AddedEntry entry in config.AddedItems.ByPath(path))
-                    if (config.AddedItems.Remove(entry)) removed = true;
-                PurgeEntryKeys(path, key);
-            }
-            if (removed) InvalidateAddedIndex();
+            if (app == null || string.IsNullOrEmpty(app.TargetPath)) return;
+            foreach (AddedEntry entry in config.AddedItems.ByPath(app.TargetPath))
+                if (config.AddedItems.Remove(entry)) InvalidateAddedIndex();
+            PurgeEntryKeys(app.TargetPath, app.Key);
         }
 
         private void PurgeEntryKeys(string p, string key)
@@ -4526,13 +4648,37 @@ namespace AppManager
                     if (IsEmbeddedViewerItem(apps[i])) { embedded = apps[i]; break; }
                 }
             }
-            if (embedded != null) OnLaunch(embedded);
+            if (embedded != null && !TryOpenSelectedDocuments(apps, embedded, false)) OnLaunch(embedded);
             for (int i = 0; i < apps.Count; i++)
             {
                 AppInfo a = apps[i];
                 if (a == null || object.ReferenceEquals(a, embedded) || IsEmbeddedViewerItem(a)) continue;
                 OnLaunch(a);
             }
+        }
+
+        // 右键「打开」另行启动外部文件；回车只浏览首项所属的文档序列。
+        private bool TryOpenSelectedDocuments(List<AppInfo> apps, AppInfo first, bool keyboard)
+        {
+            if (contentMode != SidebarControl.ContentMode.Website || !IsLocalViewerFile(first) || !first.IsFile) return false;
+            bool text = MediaRules.IsText(first.TargetPath);
+            if (!text && !MediaRules.IsPdf(first.TargetPath)) return false;
+            FlushPendingSearch();
+            List<string> selected = new List<string>();
+            int skipped = 0;
+            foreach (AppInfo item in apps)
+            {
+                bool embedded = IsEmbeddedViewerItem(item);
+                if (embedded && (text ? MediaRules.IsText(item.TargetPath) : MediaRules.IsImageDocument(item.TargetPath)))
+                    selected.Add(item.TargetPath);
+                else if (keyboard || embedded) skipped++;
+            }
+            if (text) OpenTextSequence(first, selected);
+            else OpenImageSequence(first, selected);
+            if (skipped > 0)
+                importTip.Show("另有 " + skipped + " 个项目使用其他查看器，请单独打开。",
+                    text ? (Control)textViewer : imageViewer, Dpi(16), Dpi(44), 5000);
+            return true;
         }
 
         private static bool IsLocalViewerFile(AppInfo app)
@@ -4556,7 +4702,11 @@ namespace AppManager
         private void ShowImageViewer(AppInfo app)
         {
             FlushPendingSearch();
-            List<string> imgs = MediaSequence(MediaRules.IsImageDocument, false);
+            OpenImageSequence(app, MediaSequence(MediaRules.IsImageDocument, false));
+        }
+
+        private void OpenImageSequence(AppInfo app, List<string> imgs)
+        {
             int idx = imgs.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { imgs.Insert(0, app.TargetPath); idx = 0; }
             HideOtherViewers(imageViewer);
@@ -4576,7 +4726,11 @@ namespace AppManager
         private void ShowTextViewer(AppInfo app)
         {
             FlushPendingSearch();
-            List<string> texts = MediaSequence(MediaRules.IsText, false);
+            OpenTextSequence(app, MediaSequence(MediaRules.IsText, false));
+        }
+
+        private void OpenTextSequence(AppInfo app, List<string> texts)
+        {
             int idx = texts.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { texts.Insert(0, app.TargetPath); idx = 0; }
             HideOtherViewers(textViewer);
@@ -5234,7 +5388,16 @@ namespace AppManager
         {
             if (textViewer == null || textViewer.IsDisposed || !textViewer.Visible) return true;
             if (!string.Equals(textViewer.CurrentPath, path, StringComparison.OrdinalIgnoreCase)) return true;
-            return textViewer.ConfirmLeave();
+            return textViewer.ConfirmLeave(false);
+        }
+
+        // 只有磁盘操作已成功才落实“放弃修改”，失败或回滚仍可在原文档继续保存。
+        private void CompleteTextViewerMutation(string path)
+        {
+            if (textViewer == null || textViewer.IsDisposed || !textViewer.Visible) return;
+            if (!string.Equals(textViewer.CurrentPath, path, StringComparison.OrdinalIgnoreCase)) return;
+            textViewer.MarkClean();
+            HideTextViewer();
         }
 
         private bool ConfirmTextViewerMutation(List<AppInfo> apps)
@@ -5246,7 +5409,7 @@ namespace AppManager
             {
                 AppInfo app = apps[i];
                 if (app != null && string.Equals(app.TargetPath, current, StringComparison.OrdinalIgnoreCase))
-                    return textViewer.ConfirmLeave();
+                    return textViewer.ConfirmLeave(false);
             }
             return true;
         }

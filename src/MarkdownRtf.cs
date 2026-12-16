@@ -20,15 +20,15 @@ namespace AppManager
         private static readonly int[] HeadingSizes = { 34, 29, 25, 22, 21, 20 };
 
         private static readonly Regex Fence = new Regex(@"^ {0,3}(`{3,}|~{3,})", RegexOptions.Compiled);
-        private static readonly Regex Heading = new Regex(@"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$", RegexOptions.Compiled);
+        private static readonly Regex Heading = new Regex(@"^ {0,3}(#{1,6})(?=[ \t]|$)", RegexOptions.Compiled);
         private static readonly Regex Rule = new Regex(@"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$", RegexOptions.Compiled);
         private static readonly Regex SetextH1 = new Regex(@"^ {0,3}=+[ \t]*$", RegexOptions.Compiled);
         private static readonly Regex SetextH2 = new Regex(@"^ {0,3}-+[ \t]*$", RegexOptions.Compiled);
         private static readonly Regex Quote = new Regex(@"^ {0,3}> ?", RegexOptions.Compiled);
         private static readonly Regex ListItem = new Regex(@"^([ \t]*)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$", RegexOptions.Compiled);
         private static readonly Regex TaskBox = new Regex(@"^\[([ xX])\][ \t]+", RegexOptions.Compiled);
-        private static readonly Regex TableDelimiter = new Regex(@"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$", RegexOptions.Compiled);
-        private static readonly Regex HtmlComment = new Regex(@"<!--.*?-->", RegexOptions.Compiled | RegexOptions.Singleline);
+        // 空白段不回溯，避免不合法的长分隔行反复尝试同一段空白的不同切分。
+        private static readonly Regex TableDelimiter = new Regex(@"^(?>[ \t]*)\|?(?>[ \t]*):?-+:?(?>[ \t]*)(?:\|(?>[ \t]*):?-+:?(?>[ \t]*))*\|?(?>[ \t]*)$", RegexOptions.Compiled);
         private static readonly Regex LineBreakTag = new Regex(@"\G<br\s*/?>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex AutoLink = new Regex(@"\G<((?:https?|ftp|mailto):[^\s<>]+)>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex BareUrl = new Regex(@"\Ghttps?://[^\s<>()\[\]]+[^\s<>()\[\].,;:!?'""，。；：！？）】]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -42,19 +42,29 @@ namespace AppManager
         /// <summary>同上；后台渲染时传入取消令牌，切换文件后不必等旧文件渲染完。</summary>
         public static string Render(string markdown, int widthTwips, System.Threading.CancellationToken cancellation)
         {
+            cancellation.ThrowIfCancellationRequested();
+            if (markdown != null) RequirePreviewSize(markdown.Length);
             string text = (markdown ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
-            if (text.IndexOf("<!--", StringComparison.Ordinal) >= 0) text = HtmlComment.Replace(text, string.Empty);
             Renderer renderer = new Renderer(Math.Max(widthTwips, 2400), text.Length, cancellation);
-            renderer.Blocks(new List<string>(text.Split('\n')), 0);
-            return renderer.Finish();
+            return renderer.Render(text);
         }
 
         // 嵌套与长度上限：引用 “>>>…” 或链接 “[[[…](u)](u)…” 每层都会递归，构造文件能把调用栈压到上万层，
         // StackOverflowException 无法捕获会直接结束进程。超出上限的部分按纯文本输出。
         internal const int MaxBlockDepth = 32;
         internal const int MaxInlineDepth = 32;
-        // 未闭合的 “[”“*” 会让每个起始符都扫描到行尾（O(n²)）；超长段落只转义不解析行内格式。
+        // 超长段落只转义不解析行内格式。
         internal const int MaxInlineLength = 8192;
+        // 表格、标题横线、引用和代码框都由 RichEdit 单元格绘制，共享全文预算。
+        private const int MaxCells = 8192;
+        private const int MaxRtfCharacters = 3 * 1024 * 1024;
+        private sealed class PreviewLimitException : Exception { }
+
+        // 编辑器粘贴的文本可能超过读取上限。原文也装不下时让查看器退回文本视图。
+        private static void RequirePreviewSize(int length)
+        {
+            if (length >= MaxRtfCharacters) throw new InvalidOperationException("内容过大，请使用文本视图。");
+        }
 
         private sealed class Renderer
         {
@@ -63,6 +73,9 @@ namespace AppManager
             private readonly System.Threading.CancellationToken cancellation;
             private int blockDepth;
             private int inlineDepth;
+            private int remainingTableCells = MaxCells;
+            // 先为后续正文预留空间，避免密集的小表格和代码框耗尽全文预算。
+            private bool Compact { get { return rtf.Length >= MaxRtfCharacters / 2 || remainingTableCells <= 0; } }
             // RichEdit 不绘制段落边框：引用块的竖线用单元格左边框实现，段落逐行放入同一列
             private bool inQuote;
             private int quoteLeft;
@@ -71,7 +84,7 @@ namespace AppManager
             {
                 this.width = width;
                 this.cancellation = cancellation;
-                rtf = new StringBuilder(length * 2 + 1024);
+                rtf = new StringBuilder(Math.Min(length * 2 + 1024, MaxRtfCharacters));
                 rtf.Append(@"{\rtf1\ansi\ansicpg936\deff0\uc1");
                 rtf.Append(@"{\fonttbl{\f0\fswiss\fcharset134 ").Append(Theme.FontName)
                     .Append(@";}{\f1\fmodern\fcharset0 Consolas;}}");
@@ -87,22 +100,138 @@ namespace AppManager
                 return @"\red" + r + @"\green" + g + @"\blue" + b + ";";
             }
 
-            public string Finish()
+            private void CheckBudget()
             {
+                cancellation.ThrowIfCancellationRequested();
+                if (rtf.Length >= MaxRtfCharacters || remainingTableCells < 0) throw new PreviewLimitException();
+            }
+
+            public string Render(string text)
+            {
+                int header = rtf.Length;
+                try
+                {
+                    Blocks(new List<string>(text.Split('\n')), 0);
+                    CheckBudget();
+                }
+                catch (PreviewLimitException)
+                {
+                    // 丢弃未闭合的 RTF，保留整篇原文（含标记和换行），不截断尾部。
+                    rtf.Length = header;
+                    for (int i = 0; i < text.Length; i++)
+                    {
+                        if ((i & 1023) == 0)
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            RequirePreviewSize(rtf.Length);
+                        }
+                        if (text[i] == '\n') rtf.Append(@"\par ");
+                        else Escape(text[i]);
+                    }
+                    RequirePreviewSize(rtf.Length);
+                }
+                cancellation.ThrowIfCancellationRequested();
                 rtf.Append('}');
                 return rtf.ToString();
             }
 
             // ===== 块级 =====
 
-            public void Blocks(List<string> lines, int indent)
+            // 只隐藏正文中的完整注释。代码示例里的注释（甚至孤立的起止标记）都是正文。
+            private void StripComments(List<string> lines)
             {
+                string fence = null;
+                bool paragraph = false, list = false, table = false;
+                int write = 0;
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    string line = lines[i];
+                    if (fence != null)
+                    {
+                        if (IsFenceClose(line, fence)) fence = null;
+                        lines[write++] = line;
+                        continue;
+                    }
+                    // 段落软换行及列表空行后的缩进段落都属于正文，引用去掉前缀后再判断。
+                    if (!paragraph && !list && Columns(LeadingWhitespace(line)) >= 4)
+                    {
+                        lines[write++] = line;
+                        continue;
+                    }
+                    Match opening = Fence.Match(line);
+                    if (opening.Success) fence = opening.Groups[1].Value;
+                    else if (line.Contains("<!--") && !Quote.IsMatch(line))
+                    {
+                        StringBuilder kept = new StringBuilder();
+                        int start = 0;
+                        for (int j = 0; j < line.Length; j++)
+                        {
+                            if (line[j] == '\\') { j++; continue; }
+                            if (line[j] == '`')
+                            {
+                                int run = Run(line, j, '`');
+                                int close = FindRun(line, j + run, '`', run);
+                                j = (close < 0 ? j : close) + run - 1;
+                                continue;
+                            }
+                            if (line[j] != '<' || string.CompareOrdinal(line, j, "<!--", 0, 4) != 0) continue;
+                            int last = i, end = line.IndexOf("-->", j + 4, StringComparison.Ordinal);
+                            while (end < 0 && last + 1 < lines.Count)
+                            {
+                                cancellation.ThrowIfCancellationRequested();
+                                end = lines[++last].IndexOf("-->", StringComparison.Ordinal);
+                            }
+                            if (end < 0)
+                            {
+                                lines[write++] = kept.Append(line, start, line.Length - start).ToString();
+                                while (++i < lines.Count) lines[write++] = lines[i];
+                                lines.RemoveRange(write, lines.Count - write);
+                                return;
+                            }
+                            kept.Append(line, start, j - start);
+                            i = last;
+                            line = lines[i];
+                            start = end + 3;
+                            j = start - 1;
+                        }
+                        line = kept.Append(line, start, line.Length - start).ToString();
+                        // 独占一行的注释消失后，后续的缩进续行仍属于同一段。
+                        if ((paragraph || list) && string.IsNullOrWhiteSpace(line)) continue;
+                    }
+                    if (string.IsNullOrWhiteSpace(line)) paragraph = table = false;
+                    else if ((table && line.IndexOf('|') >= 0) || IsTableStart(line, lines, i))
+                    {
+                        paragraph = list = false;
+                        table = true;
+                    }
+                    else
+                    {
+                        table = false;
+                        bool block = StartsBlock(line) || (paragraph && SetextH1.IsMatch(line));
+                        list = block ? ListItem.IsMatch(line) : list && (paragraph || Columns(LeadingWhitespace(line)) >= 2);
+                        paragraph = !block || list;
+                    }
+                    lines[write++] = line;
+                }
+                lines.RemoveRange(write, lines.Count - write);
+            }
+
+            private static bool IsTableStart(string line, List<string> lines, int i)
+            {
+                return line.IndexOf('|') >= 0 && i + 1 < lines.Count && TableDelimiter.IsMatch(lines[i + 1])
+                    && lines[i + 1].IndexOf('-') >= 0 && (lines[i + 1].IndexOf('|') >= 0 || line.Trim().StartsWith("|"));
+            }
+
+            private void Blocks(List<string> lines, int indent)
+            {
+                if (lines.Exists(delegate(string line) { return line.Contains("<!--"); })) StripComments(lines);
                 List<string> paragraph = new List<string>();
                 ListState list = new ListState();
                 int i = 0;
                 while (i < lines.Count)
                 {
-                    cancellation.ThrowIfCancellationRequested();
+                    CheckBudget();
                     string line = lines[i];
                     if (line.Trim().Length == 0)
                     {
@@ -136,7 +265,13 @@ namespace AppManager
                     {
                         Paragraph(paragraph, indent);
                         list.Reset();
-                        HeadingBlock(heading.Groups[1].Length, heading.Groups[2].Value, indent);
+                        // 从末尾一次剥掉空白和有空白前缀的闭合井号，避免标题中的长空白反复回溯。
+                        string title = line.Substring(heading.Length).TrimEnd(' ', '\t');
+                        int end = title.Length;
+                        while (end > 0 && title[end - 1] == '#') end--;
+                        if (end > 0 && end < title.Length && (title[end - 1] == ' ' || title[end - 1] == '\t'))
+                            title = title.Substring(0, end);
+                        HeadingBlock(heading.Groups[1].Length, title, indent);
                         i++;
                         continue;
                     }
@@ -169,8 +304,7 @@ namespace AppManager
                         if (outer) inQuote = false;
                         continue;
                     }
-                    if (line.IndexOf('|') >= 0 && i + 1 < lines.Count && TableDelimiter.IsMatch(lines[i + 1])
-                        && lines[i + 1].IndexOf('-') >= 0 && (lines[i + 1].IndexOf('|') >= 0 || line.Trim().StartsWith("|")))
+                    if (IsTableStart(line, lines, i))
                     {
                         Paragraph(paragraph, indent);
                         list.Reset();
@@ -190,9 +324,14 @@ namespace AppManager
                         string text = item.Groups[3].Value;
                         i++;
                         // 紧随其后的非空、非块级行是同一列表项的软换行
-                        while (i < lines.Count && lines[i].Trim().Length > 0 && !StartsBlock(lines[i]))
-                            text += Joiner(text, lines[i].Trim()) + lines[i++].Trim();
-                        ListBlock(list, column, item.Groups[2].Value, text, indent);
+                        StringBuilder joined = null;
+                        while (i < lines.Count && !string.IsNullOrWhiteSpace(lines[i]) && !StartsBlock(lines[i]))
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            if (joined == null) joined = new StringBuilder(text);
+                            AppendLine(joined, lines[i++].Trim());
+                        }
+                        ListBlock(list, column, item.Groups[2].Value, joined == null ? text : joined.ToString(), indent);
                         continue;
                     }
                     if (list.Active && list.AfterBlank && Columns(LeadingWhitespace(line)) >= 2)
@@ -241,9 +380,12 @@ namespace AppManager
                 for (int k = 0; k < lines.Count; k++)
                 {
                     string line = lines[k];
-                    bool hardBreak = line.EndsWith("  ") || (line.EndsWith("\\") && !line.EndsWith("\\\\"));
+                    int end = line.Length;
+                    while (end > 0 && line[end - 1] == '\\') end--;
+                    bool slashBreak = k + 1 < lines.Count && (line.Length - end) % 2 != 0;
+                    bool hardBreak = line.EndsWith("  ") || slashBreak;
                     string trimmed = line.Trim();
-                    if (hardBreak && trimmed.EndsWith("\\")) trimmed = trimmed.Substring(0, trimmed.Length - 1);
+                    if (slashBreak) trimmed = trimmed.Substring(0, trimmed.Length - 1);
                     Inline(trimmed);
                     if (k < lines.Count - 1)
                     {
@@ -261,6 +403,7 @@ namespace AppManager
                 int left = indent;
                 if (inQuote)
                 {
+                    remainingTableCells--;
                     rtf.Append(@"\pard\plain\trowd\trgaph0\trleft").Append(quoteLeft)
                         .Append(@"\trpaddl260\trpaddfl3\clbrdrl\brdrs\brdrw45\brdrcf").Append(ColorQuoteBar);
                     HiddenBorders(true, true, true);
@@ -298,7 +441,7 @@ namespace AppManager
                 Inline((text ?? string.Empty).Trim());
                 EndParagraph();
                 // 一、二级标题下方细分隔线（与常见 Markdown 渲染一致）
-                if (level <= 2) Line(indent, 10, 120);
+                if (level <= 2 && !Compact) Line(indent, 10, 120);
             }
 
             private void RuleBlock(int indent)
@@ -319,6 +462,7 @@ namespace AppManager
             /// <summary>RichEdit 不绘制段落边框：用只有下边框的空单元格画一条水平线。</summary>
             private void Line(int indent, int thickness, int spaceAfter)
             {
+                remainingTableCells--;
                 rtf.Append(@"\pard\plain\trowd\trgaph0\trleft").Append(indent)
                     .Append(@"\clbrdrb\brdrs\brdrw").Append(thickness).Append(@"\brdrcf").Append(ColorBorder)
                     .Append(@"\clbrdrl\brdrs\brdrw10\brdrcf").Append(ColorPaper);
@@ -330,7 +474,7 @@ namespace AppManager
 
             private void CodeBlock(List<string> code, int indent)
             {
-                if (inQuote)
+                if (inQuote || Compact)
                 {
                     StartParagraph(indent, 0, 0, 140);
                     rtf.Append(@"{\f1\fs").Append(CodeSize).Append(' ');
@@ -343,6 +487,7 @@ namespace AppManager
                     EndParagraph();
                     return;
                 }
+                remainingTableCells--;
                 rtf.Append(@"\pard\plain\trowd\trgaph160\trleft").Append(indent)
                     .Append(@"\trpaddl160\trpaddr160\trpaddt100\trpaddb100\trpaddfl3\trpaddfr3\trpaddft3\trpaddfb3")
                     .Append(@"\clcbpat").Append(ColorCodeBg)
@@ -376,11 +521,28 @@ namespace AppManager
                 int columns = aligns.Count;
                 foreach (string row in rows)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     List<string> split = SplitRow(row);
                     cells.Add(split);
                     columns = Math.Max(columns, split.Count);
+                    // 宽表、稀疏大表保留整张原文，避免截列或补齐大量空白的 RichEdit 单元格。
+                    if (Compact || columns > 32 || columns * 600 > width - indent || columns > remainingTableCells / rows.Count)
+                    {
+                        StartParagraph(indent, 0, 0, 140);
+                        Escape(rows[0]);
+                        rtf.Append(@"\line ");
+                        Escape(delimiter);
+                        for (int r = 1; r < rows.Count; r++)
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            rtf.Append(@"\line ");
+                            Escape(rows[r]);
+                        }
+                        EndParagraph();
+                        return;
+                    }
                 }
-                columns = Math.Max(1, Math.Min(columns, 32));
+                remainingTableCells -= columns * rows.Count;
                 double[] weights = new double[columns];
                 for (int c = 0; c < columns; c++) weights[c] = 4;
                 foreach (List<string> row in cells)
@@ -388,17 +550,17 @@ namespace AppManager
                         weights[c] = Math.Max(weights[c], Math.Min(48, DisplayWidth(row[c])));
                 double total = 0;
                 foreach (double w in weights) total += w;
-                int available = Math.Max(width - indent, columns * 600);
+                int extra = width - indent - columns * 600;
                 int[] edges = new int[columns];
                 int edge = indent;
                 for (int c = 0; c < columns; c++)
                 {
-                    edge = c == columns - 1 ? Math.Max(edge + 600, indent + available)
-                        : edge + Math.Max(600, (int)(available * weights[c] / total));
+                    edge = c == columns - 1 ? width : edge + 600 + (int)(extra * weights[c] / total);
                     edges[c] = edge;
                 }
                 for (int r = 0; r < cells.Count; r++)
                 {
+                    CheckBudget();
                     bool header = r == 0;
                     rtf.Append(@"\pard\plain\trowd\trgaph100\trleft").Append(indent)
                         .Append(@"\trpaddl100\trpaddr100\trpaddt60\trpaddb60\trpaddfl3\trpaddfr3\trpaddft3\trpaddfb3");
@@ -461,6 +623,7 @@ namespace AppManager
 
             private void Inline(string s)
             {
+                CheckBudget();
                 if (inlineDepth >= MaxInlineDepth || s.Length > MaxInlineLength)
                 {
                     Escape(s);
@@ -473,9 +636,11 @@ namespace AppManager
 
             private void InlineCore(string s)
             {
+                int[] pairs = null;
                 int i = 0;
                 while (i < s.Length)
                 {
+                    if ((i & 255) == 0) CheckBudget();
                     char c = s[i];
                     if (c == '\\' && i + 1 < s.Length && IsPunctuation(s[i + 1]))
                     {
@@ -496,23 +661,28 @@ namespace AppManager
                         i = close + run;
                         continue;
                     }
-                    string label, url;
-                    int end;
-                    if (c == '!' && i + 1 < s.Length && s[i + 1] == '[' && TryLink(s, i + 1, out label, out url, out end))
+                    bool image = c == '!' && i + 1 < s.Length && s[i + 1] == '[';
+                    if (c == '[' || image)
                     {
-                        rtf.Append(@"{\cf").Append(ColorMuted).Append(' ');
-                        Escape("[图片" + (label.Length > 0 ? "：" + label : string.Empty) + "]");
-                        rtf.Append('}');
-                        i = end;
-                        continue;
-                    }
-                    if (c == '[' && TryLink(s, i, out label, out url, out end))
-                    {
-                        rtf.Append(@"{\cf").Append(ColorLink).Append(@"\ul ");
-                        Inline(label);
-                        rtf.Append('}');
-                        i = end;
-                        continue;
+                        if (pairs == null) pairs = BracketPairs(s);
+                        int open = image ? i + 1 : i, close = pairs[open];
+                        if (close > open && close + 1 < s.Length && s[close + 1] == '(' && pairs[close + 1] > close + 1)
+                        {
+                            string label = s.Substring(open + 1, close - open - 1);
+                            if (image)
+                            {
+                                rtf.Append(@"{\cf").Append(ColorMuted).Append(' ');
+                                Escape("[图片" + (label.Length > 0 ? "：" + label : string.Empty) + "]");
+                            }
+                            else
+                            {
+                                rtf.Append(@"{\cf").Append(ColorLink).Append(@"\ul ");
+                                Inline(label);
+                            }
+                            rtf.Append('}');
+                            i = pairs[close + 1] + 1;
+                            continue;
+                        }
                     }
                     if (c == '<')
                     {
@@ -581,10 +751,11 @@ namespace AppManager
             }
 
             /// <summary>查找恰好 count 个连续 c 组成的分隔符（前后不能紧邻同一字符）。</summary>
-            private static int FindRun(string s, int from, char c, int count)
+            private int FindRun(string s, int from, char c, int count)
             {
                 for (int j = from; j < s.Length; j++)
                 {
+                    if ((j & 1023) == 0) cancellation.ThrowIfCancellationRequested();
                     if (s[j] == '\\' && c != '`') { j++; continue; }
                     if (s[j] != c) continue;
                     int run = Run(s, j, c);
@@ -601,36 +772,30 @@ namespace AppManager
                 return j - i;
             }
 
-            private static bool TryLink(string s, int open, out string label, out string url, out int end)
+            // 每段只配对一次，未闭合的外层括号不影响后面完整的链接。
+            private int[] BracketPairs(string s)
             {
-                label = url = null;
-                end = open;
-                int depth = 0, close = -1;
-                for (int j = open; j < s.Length; j++)
+                int[] pairs = new int[s.Length];
+                Stack<int> brackets = new Stack<int>(), parens = new Stack<int>();
+                for (int j = 0; j < s.Length; j++)
                 {
+                    if ((j & 255) == 0) cancellation.ThrowIfCancellationRequested();
                     if (s[j] == '\\') { j++; continue; }
-                    if (s[j] == '[') depth++;
-                    else if (s[j] == ']' && --depth == 0) { close = j; break; }
+                    if (s[j] == '[') brackets.Push(j);
+                    else if (s[j] == ']' && brackets.Count > 0) pairs[brackets.Pop()] = j;
+                    else if (s[j] == '(') parens.Push(j);
+                    else if (s[j] == ')' && parens.Count > 0) pairs[parens.Pop()] = j;
                 }
-                if (close < 0 || close + 1 >= s.Length || s[close + 1] != '(') return false;
-                depth = 0;
-                int paren = -1;
-                for (int j = close + 1; j < s.Length; j++)
-                {
-                    if (s[j] == '\\') { j++; continue; }
-                    if (s[j] == '(') depth++;
-                    else if (s[j] == ')' && --depth == 0) { paren = j; break; }
-                }
-                if (paren < 0) return false;
-                label = s.Substring(open + 1, close - open - 1);
-                url = s.Substring(close + 2, paren - close - 2).Trim();
-                end = paren + 1;
-                return true;
+                return pairs;
             }
 
             private void Escape(string s)
             {
-                foreach (char c in s) Escape(c);
+                for (int i = 0; i < s.Length; i++)
+                {
+                    if ((i & 1023) == 0) CheckBudget();
+                    Escape(s[i]);
+                }
             }
 
             private void Escape(char c)
@@ -682,20 +847,16 @@ namespace AppManager
                 return !IsWide(left[left.Length - 1]) && !IsWide(right[0]);
             }
 
-            private static string Joiner(string left, string right)
+            private static void AppendLine(StringBuilder text, string line)
             {
-                return NeedsSpace(left, right) ? " " : string.Empty;
+                if (text.Length > 0 && line.Length > 0 && !IsWide(text[text.Length - 1]) && !IsWide(line[0])) text.Append(' ');
+                text.Append(line);
             }
 
             private static string JoinLines(List<string> lines)
             {
                 StringBuilder sb = new StringBuilder();
-                foreach (string line in lines)
-                {
-                    string t = line.Trim();
-                    if (sb.Length > 0 && NeedsSpace(sb.ToString(), t)) sb.Append(' ');
-                    sb.Append(t);
-                }
+                foreach (string line in lines) AppendLine(sb, line.Trim());
                 return sb.ToString();
             }
 

@@ -112,7 +112,16 @@ namespace AppManager
             foreach (string resourceRoot in resourceRoots)
                 if (SamePath(resourceRoot, parent) && Directory.Exists(full)) return false;
             foreach (string store in stores)
-                if (IsUnder(store, full)) return true;
+            {
+                if (!IsUnder(store, full)) continue;
+                try { FileImport.EnsureNoLinks(full); return true; }
+                catch (Exception ex)
+                {
+                    if (ex is IOException || ex is Win32Exception || ex is UnauthorizedAccessException
+                        || ex is System.Security.SecurityException || ex is ArgumentException || ex is NotSupportedException) return false;
+                    throw;
+                }
+            }
             return false;
         }
 
@@ -269,6 +278,11 @@ namespace AppManager
                 if (File.Exists(newPath) || Directory.Exists(newPath)) return "此位置已有名为「" + name + "」的文件或文件夹";
                 if (config.AddedItems.ByPath(newPath).Count > 0) return "「" + name + "」已被资源库中的其它条目使用";
             }
+            if (!RenamesOnDisk(app, oldPath) || Directory.Exists(oldPath) != folder)
+                return "文件位置或类型已变化，无法安全重命名，请刷新后重试。";
+            string identity;
+            try { identity = FileImport.Identity(oldPath); }
+            catch (Win32Exception ex) { return "无法核实重命名目标：" + ex.Message; }
             if (!folder)
             {
                 string oldExt = Path.GetExtension(oldName), newExt = Path.GetExtension(name);
@@ -282,9 +296,20 @@ namespace AppManager
                 }
             }
 
+            bool editing = textViewer != null && textViewer.Visible && string.Equals(textViewer.CurrentPath, oldPath, StringComparison.OrdinalIgnoreCase);
             if (!ConfirmTextViewerMutation(oldPath)) return string.Empty;
-            Paths.LogRenameIntent("改名", oldPath, newPath);   // 先记意图再动磁盘：中断时最后一条「改名」即未完成的意图
-            try { RenamePath(oldPath, newPath); }
+            if (editing)
+            {
+                if (!string.Equals(textViewer.CurrentPath, oldPath, StringComparison.OrdinalIgnoreCase)) return "当前文档已变化，请刷新后重试。";
+                identity = textViewer.LastSaveIdentity ?? identity;
+            }
+            try
+            {
+                if (FileImport.Identity(oldPath) != identity || Directory.Exists(oldPath) != folder)
+                    return "文件已被替换，未重命名。请刷新后重试。";
+                Paths.LogRenameIntent("改名", oldPath, newPath);
+                RenamePath(oldPath, newPath);
+            }
             catch (Exception ex)
             {
                 if (!(ex is Win32Exception || ex is IOException || ex is UnauthorizedAccessException
@@ -303,15 +328,25 @@ namespace AppManager
             app.Key = newKey;
             app.Name = display;
             if (string.Equals(app.DisplayIcon, oldPath, StringComparison.OrdinalIgnoreCase)) app.DisplayIcon = newPath;
-            if (config.Save("physical.files.rename")) { Paths.LogRenameIntent("已保存", oldPath, newPath); return null; }
+            if (config.Save("physical.files.rename"))
+            {
+                Paths.LogRenameIntent("已保存", oldPath, newPath);
+                CompleteTextViewerMutation(oldPath);
+                return null;
+            }
 
             // 资源库保存失败（具体原因由数据库错误提示另行说明）：把文件改回原名并撤回全部记录
             Paths.LogRenameIntent("保存失败，撤销改名", newPath, oldPath);
-            try { RenamePath(newPath, oldPath); }
+            try
+            {
+                if (FileImport.Identity(newPath) != identity) throw new IOException("目标已被替换，不能撤销改名。");
+                RenamePath(newPath, oldPath);
+            }
             catch (Exception ex)
             {
                 if (!(ex is Win32Exception || ex is IOException || ex is UnauthorizedAccessException)) throw;
                 renameUnsaved = true;
+                CompleteTextViewerMutation(oldPath);
                 ShowStatusBar("已重命名为「" + name + "」，但资源库未能保存，改回原名也失败。下次保存成功前请不要退出程序。", 0, 0);
                 return null;
             }
@@ -422,6 +457,9 @@ namespace AppManager
         /// </summary>
         internal static void RenamePath(string from, string to)
         {
+            // 输入、保存确认和回滚期间，父目录都可能被替换为联接点。
+            FileImport.EnsureNoLinks(from);
+            FileImport.EnsureNoLinks(to);
             if (!MoveFileExW(LongPath(from), LongPath(to), 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }

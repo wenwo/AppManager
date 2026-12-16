@@ -13,12 +13,14 @@ namespace AppManager
     // Windows 10/11 inbox PDF renderer. Runs only in the preview loader's background worker.
     internal static class PdfPreview
     {
+        internal const int TimeoutMilliseconds = 15000;
+        internal const string TimeoutMessage = "PDF 加载超过 15 秒，请使用外部查看器打开。";
+
         public static Bitmap Render(string path, int pageIndex, int maxSide, CancellationToken cancellation, out int pageCount)
         {
             pageCount = 0;
             cancellation.ThrowIfCancellationRequested();
-            if (new FileInfo(path).Length > 128L * 1024 * 1024)
-                throw new InvalidDataException("PDF 超过 128 MB，请使用外部查看器打开。");
+            // 直接异步打开后检查流大小，避免在可取消的等待之前同步探测网络文件。
             Stopwatch budget = Stopwatch.StartNew();
             StorageFile file = Result(StorageFile.GetFileFromPathAsync(Path.GetFullPath(path)), cancellation, budget);
             using (IRandomAccessStream input = Result(file.OpenAsync(FileAccessMode.Read), cancellation, budget))
@@ -72,11 +74,11 @@ namespace AppManager
         {
             while (operation.Status == AsyncStatus.Started)
             {
-                if (cancellation.IsCancellationRequested || budget.ElapsedMilliseconds > 15000)
+                if (cancellation.IsCancellationRequested || budget.ElapsedMilliseconds >= TimeoutMilliseconds)
                 {
                     operation.Cancel();
                     cancellation.ThrowIfCancellationRequested();
-                    throw new TimeoutException("PDF 加载超过 15 秒，请使用外部查看器打开。");
+                    throw new TimeoutException(TimeoutMessage);
                 }
                 cancellation.WaitHandle.WaitOne(10);
             }

@@ -29,10 +29,15 @@ namespace AppManager.Controls
         private bool loadFailed;        // 当前图片解码失败（展示占位文案）
         private bool pdfMode;
         private int pdfPage, pdfPages;
+        private bool CanNavigate
+        {
+            get { return (paths.Count > 1 || pdfPages > 1) && (!pdfMode || pdfPages > 0 || loadFailed); }
+        }
         private string failureText = "无法加载此文件，请使用外部查看器打开";
         private readonly PreviewLoader<Image> loader;
         private readonly RoundButton externalButton;
         private readonly System.Windows.Forms.Timer zoomTimer;
+        private readonly System.Windows.Forms.Timer pdfLoadTimer;
 
         // 缩放/平移：DisplayScale = fitScale * zoomFactor，zoomFactor=1 表示「适应窗口」
         private float fitScale = 1F;
@@ -89,6 +94,16 @@ namespace AppManager.Controls
             loader = new PreviewLoader<Image>(this);
             zoomTimer = new System.Windows.Forms.Timer { Interval = 180 };
             zoomTimer.Tick += delegate { zoomTimer.Stop(); zooming = false; Invalidate(); };
+            // 首页未取得页数时禁止盲目跨文件；排队和打开也计入等待时间，超时后允许手动切换。
+            pdfLoadTimer = new System.Windows.Forms.Timer { Interval = PdfPreview.TimeoutMilliseconds };
+            pdfLoadTimer.Tick += delegate
+            {
+                pdfLoadTimer.Stop();
+                loader.Clear();
+                loadFailed = true;
+                failureText = PdfPreview.TimeoutMessage;
+                Invalidate();
+            };
             externalButton = new RoundButton { Text = "外部打开", Accent = false };
             externalButton.Click += delegate
             {
@@ -144,11 +159,13 @@ namespace AppManager.Controls
         {
             pdfPage = 0;
             pdfPages = 0;
+            zoomFactor = 1F;
             LoadPage();
         }
 
         private void LoadPage()
         {
+            pdfLoadTimer.Stop();
             loader.Clear();
             ReleaseImage();
             loadFailed = false;
@@ -156,8 +173,6 @@ namespace AppManager.Controls
             pdfMode = MediaRules.IsPdf(path);
             int page = pdfPage;
             int totalPages = 0;
-            // 换图后缩放/平移复位，回到「适应窗口」
-            zoomFactor = 1F;
             pan = PointF.Empty;
             panning = false;
             zooming = false;
@@ -168,17 +183,22 @@ namespace AppManager.Controls
             Cursor = Cursors.Default;
             RecomputeFit();
             Invalidate();
+            if (pdfMode && pdfPages == 0) pdfLoadTimer.Start();
             loader.Load(delegate(CancellationToken cancellation)
             {
                 if (MediaRules.IsPdf(path)) return PdfPreview.Render(path, page, 2400, cancellation, out totalPages);
                 return WicImageDecoder.Load(path, 3200, cancellation);
             }, delegate(Image decoded, Exception error)
             {
+                pdfLoadTimer.Stop();
                 loadFailed = decoded == null;
-                failureText = error == null ? "无法加载此文件，请使用外部查看器打开" : error.Message + "\n可使用外部查看器打开";
+                failureText = error == null ? "无法加载此文件，请使用外部查看器打开"
+                    : error is TimeoutException ? error.Message : error.Message + "\n可使用外部查看器打开";
                 image = decoded;
                 if (pdfMode) pdfPages = totalPages;
                 RecomputeFit();
+                // 同一 PDF 翻页沿用相对倍率，新页从顶部居中开始阅读；矮于画布时仍居中。
+                if (pdfMode && image != null) pan.Y = Math.Max(0, (image.Height * DisplayScale - ImageArea.Height) / 2F);
                 ClampPan();
                 Invalidate();
             });
@@ -186,10 +206,12 @@ namespace AppManager.Controls
 
         public void ClosePreview()
         {
+            pdfLoadTimer.Stop();
             loader.Clear();
             ReleaseImage();
             paths.Clear();
             pdfPage = pdfPages = 0;
+            press = hover = -1;
             panning = false;
             zooming = false;
             zoomTimer.Stop();
@@ -295,6 +317,7 @@ namespace AppManager.Controls
 
         private void Prev()
         {
+            if (!CanNavigate) return;
             if (pdfMode && pdfPages > 1 && (pdfPage > 0 || paths.Count == 1))
             {
                 pdfPage = (pdfPage - 1 + pdfPages) % pdfPages;
@@ -307,6 +330,7 @@ namespace AppManager.Controls
 
         private void Next()
         {
+            if (!CanNavigate) return;
             if (pdfMode && pdfPages > 1 && (pdfPage + 1 < pdfPages || paths.Count == 1))
             {
                 pdfPage = (pdfPage + 1) % pdfPages;
@@ -323,11 +347,11 @@ namespace AppManager.Controls
         private int HitButton(Point p)
         {
             if (backRect.Contains(p)) return 5;
-            if (prevRect.Contains(p)) return 0;
+            if (CanNavigate && prevRect.Contains(p)) return 0;
             if (zoomOutRect.Contains(p)) return 1;
             if (zoomLabelRect.Contains(p)) return 2;
             if (zoomInRect.Contains(p)) return 3;
-            if (nextRect.Contains(p)) return 4;
+            if (CanNavigate && nextRect.Contains(p)) return 4;
             return -1;
         }
 
@@ -388,20 +412,24 @@ namespace AppManager.Controls
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            int btn = press;
+            press = -1;
             Capture = false;
-            if (panning)
+            if (e.Button == MouseButtons.Left && btn >= 0)
             {
-                panning = false;
-                Cursor = Cursors.Default;
-                return;
-            }
-            if (e.Button == MouseButtons.Left && press >= 0)
-            {
-                int btn = press;
-                press = -1;
                 Invalidate();
                 if (HitButton(e.Location) == btn) RunButton(btn);
             }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (Capture || (press < 0 && !panning)) return;
+            press = -1;
+            panning = false;
+            Cursor = Cursors.Default;
+            Invalidate();
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -463,6 +491,7 @@ namespace AppManager.Controls
             {
                 ReleaseImage();
                 loader.Dispose();
+                pdfLoadTimer.Dispose();
                 zoomTimer.Dispose();
             }
             base.Dispose(disposing);
@@ -486,7 +515,7 @@ namespace AppManager.Controls
         private void LayoutChrome()
         {
             // 顶栏：仅左侧返回（文件名/序号在底部信息栏）
-            backRect = new Rectangle(ChromePad, 6, DpiHelper.Scale(76, DpiHelper.ForControl(this)), TopBarH - 12);   // 宽度随缩放：字变大后「返回」不被截断
+            backRect = new Rectangle(ChromePad, Dpi(6), Dpi(76), Dpi(30));
 
             // 底部信息栏：平铺底栏，高度与侧边栏「新建」底栏一致
             int infoTop = Height - InfoBarH;
@@ -545,19 +574,19 @@ namespace AppManager.Controls
         {
             if (infoBarRect.Width <= 0 || infoBarRect.Height <= 0) return;
             using (Pen p = new Pen(Theme.Separator, 1))
-                g.DrawLine(p, 12, infoBarRect.Y, infoBarRect.Width - 12, infoBarRect.Y);
+                g.DrawLine(p, Dpi(12), infoBarRect.Y, infoBarRect.Width - Dpi(12), infoBarRect.Y);
 
-            const int pad = 16;
+            int pad = ChromePad;
             int countW = pdfMode ? Dpi(180) : Dpi(80);
             Rectangle countR = new Rectangle(infoBarRect.Right - pad - countW, infoBarRect.Y,
                 countW, infoBarRect.Height);
             Rectangle nameR = new Rectangle(infoBarRect.X + pad, infoBarRect.Y,
-                Math.Max(0, countR.Left - 12 - (infoBarRect.X + pad)), infoBarRect.Height);
+                Math.Max(0, countR.Left - Dpi(12) - (infoBarRect.X + pad)), infoBarRect.Height);
 
             string name = paths.Count > 0 && index < paths.Count ? Path.GetFileName(paths[index]) : string.Empty;
             TextRenderer.DrawText(g, name, Theme.BodyFont, nameR, Theme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
-                | TextFormatFlags.SingleLine);
+                | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             string count = (index + 1) + " / " + paths.Count;
             if (pdfMode && pdfPages > 0) count = "第 " + (pdfPage + 1) + " / " + pdfPages + " 页 · " + count;
             TextRenderer.DrawText(g, count, Theme.CaptionFont, countR, Theme.TextSecondary,
@@ -571,12 +600,11 @@ namespace AppManager.Controls
             using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
                 Draw.FillRoundedRect(g, b, pillRect, PillH / 2);
 
-            bool single = paths.Count < 2 && pdfPages < 2;
-            DrawPillBtn(g, prevRect, 0, single);
+            DrawPillBtn(g, prevRect, 0, !CanNavigate);
             DrawPillBtn(g, zoomOutRect, 1, false);
             DrawZoomLabel(g);
             DrawPillBtn(g, zoomInRect, 3, false);
-            DrawPillBtn(g, nextRect, 4, single);
+            DrawPillBtn(g, nextRect, 4, !CanNavigate);
         }
 
         /// <summary>悬浮条图标按钮：chevron 前后切换、± 缩放；single 时前后切换弱化。</summary>
@@ -584,8 +612,11 @@ namespace AppManager.Controls
         {
             DrawPillButtonBg(g, id, r);
             Color c = dim ? Color.FromArgb(90, 255, 255, 255) : TextWhite;
-            float cx = r.X + r.Width / 2F;
-            float cy = r.Y + r.Height / 2F;
+            GraphicsState state = g.Save();
+            g.TranslateTransform(r.X + r.Width / 2F, r.Y + r.Height / 2F);
+            float scale = DpiHelper.ForControl(this) / 96F;
+            g.ScaleTransform(scale, scale);
+            const float cx = 0, cy = 0;
             using (Pen pen = new Pen(c, 1.8F))
             {
                 pen.StartCap = LineCap.Round;
@@ -609,6 +640,7 @@ namespace AppManager.Controls
                         break;
                 }
             }
+            g.Restore(state);
         }
 
         /// <summary>当前缩放比例文本，点击在「适应窗口/实际大小」间切换。</summary>
@@ -635,7 +667,7 @@ namespace AppManager.Controls
             if (press != id && hover != id) return;
             Color fill = press == id ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(34, 255, 255, 255);
             using (SolidBrush b = new SolidBrush(fill))
-                Draw.FillRoundedRect(g, b, r, 10);
+                Draw.FillRoundedRect(g, b, r, Dpi(10));
         }
     }
 }

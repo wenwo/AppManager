@@ -263,7 +263,7 @@ namespace AppManager
             return p.Volume == q.Volume && p.IndexHigh == q.IndexHigh && p.IndexLow == q.IndexLow;
         }
 
-        private static string Identity(SafeFileHandle handle)
+        internal static string Identity(SafeFileHandle handle)
         {
             FileIdInfo id;
             if (GetFileInformationByHandleEx(handle, 18, out id, 24))
@@ -880,9 +880,21 @@ namespace AppManager
                     try
                     {
                         cancel.ThrowIfCancellationRequested();
-                        if (!File.Exists(item.Source) && !Directory.Exists(item.Source)) throw new IOException("源文件不存在。");
-                        if (item.Reference) { item.Target = item.Source; item.State = Linked; SaveSoon(batch); break; }
                         EnsureNoLinks(item.Source);
+                        if (!(item.Folder ? Directory.Exists(item.Source) : File.Exists(item.Source)))
+                            throw new IOException("源文件不存在或文件类型已变化。");
+                        if (item.Reference)
+                        {
+                            if (batch.Resource && !MediaRules.FitsCategory(batch.Category, item.Source, item.Folder))
+                                throw new IOException("复用目标的文件类型不符合目标分类。");
+                            if (!string.IsNullOrEmpty(item.ExpectedHash))
+                            {
+                                EnsureNoLinks(item.Origin);
+                                if (HashFile(item.Origin, cancel) != item.ExpectedHash || HashFile(item.Source, cancel) != item.ExpectedHash)
+                                    throw new IOException("重复检查后文件内容已变化，未复用已有文件。请重新导入。");
+                            }
+                            item.Target = item.Source; item.State = Linked; SaveSoon(batch); break;
+                        }
                         if (item.Folder && Within(item.Source, item.Target)) throw new IOException("不能将文件夹导入自身内部。");
                         EnsureNoLinks(item.Target);
                         Directory.CreateDirectory(Path.GetDirectoryName(item.Target));

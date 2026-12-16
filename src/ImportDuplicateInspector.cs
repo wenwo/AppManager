@@ -252,13 +252,13 @@ namespace AppManager
                         {
                             if (!string.IsNullOrEmpty(finding.ExpectedHash)) report.ExpectedHashes[item] = finding.ExpectedHash;
                         }
-                        else Reuse(item, finding.MatchPath);
+                        else Reuse(item, finding);
                         break;
                     case ImportDuplicateKind.ExistingPathCurrent:
                     case ImportDuplicateKind.ExistingPathOther:
                     case ImportDuplicateKind.ExistingIdentity:
                     case ImportDuplicateKind.OtherCategoryContent:
-                        Reuse(item, finding.MatchPath);
+                        Reuse(item, finding);
                         break;
                 }
             }
@@ -269,9 +269,12 @@ namespace AppManager
             }
         }
 
-        private static void Reuse(ImportItem item, string target)
+        private static void Reuse(ImportItem item, ImportDuplicateFinding finding)
         {
+            string target = finding.MatchPath;
             if (item == null || string.IsNullOrEmpty(target)) return;
+            item.Origin = item.Origin ?? item.Source;
+            item.ExpectedHash = finding.ExpectedHash;
             item.Reference = true;
             item.Source = target;
             item.Target = target;
@@ -358,7 +361,7 @@ namespace AppManager
                 if (!string.IsNullOrEmpty(item.Origin)) selectedSet.Add(item.Origin);
             }
             Dictionary<long, Dictionary<string, List<Candidate>>> candidates =
-                BuildCandidateIndex(candidatePaths, selectedSet, lengths, cancel);
+                BuildCandidateIndex(candidatePaths, selectedSet, lengths, category, cancel);
             Dictionary<string, KeyValuePair<ImportItem, FileState>> batchHashes =
                 new Dictionary<string, KeyValuePair<ImportItem, FileState>>(StringComparer.Ordinal);
             Dictionary<ImportItem, List<Candidate>> matched = new Dictionary<ImportItem, List<Candidate>>();
@@ -499,16 +502,28 @@ namespace AppManager
         {
             match = null; current = false;
             List<KnownEntry> entries = known.Matching(origin, resource).Concat(known.Matching(source, resource)).Distinct()
-                .Where(entry => entry.Folder == folder && PathExists(entry.Path)).OrderBy(entry => entry.RecordId).ToList();
+                .Where(entry => entry.Folder == folder && CanReusePath(entry.Path, folder, category, resource))
+                .OrderBy(entry => entry.RecordId).ToList();
             if (entries.Count == 0) return false;
             match = entries.FirstOrDefault(entry => entry.Categories.Contains(category)) ?? entries[0];
             current = match.Categories.Contains(category);
             return true;
         }
 
-        private static bool PathExists(string path)
+        // 旧来源映射可能指向改过名、换了类型或被联接点重定向的目标。
+        internal static bool CanReusePath(string path, bool folder, string category, bool resource)
         {
-            return !string.IsNullOrEmpty(path) && (File.Exists(path) || Directory.Exists(path));
+            if (string.IsNullOrEmpty(path) || (resource && !MediaRules.FitsCategory(category, path, folder))) return false;
+            try
+            {
+                FileImport.EnsureNoLinks(path);
+                return folder ? Directory.Exists(path) : File.Exists(path);
+            }
+            catch (Exception ex)
+            {
+                if (!IsFileSystemError(ex)) throw;
+                return false;
+            }
         }
         private static KnownIndex LoadKnown(ImportDuplicateContext context, IEnumerable<string> paths, CancellationToken cancel)
         {
@@ -665,14 +680,14 @@ namespace AppManager
         }
 
         private static Dictionary<long, Dictionary<string, List<Candidate>>> BuildCandidateIndex(List<string> paths,
-            HashSet<string> selected, HashSet<long> lengths, CancellationToken cancel)
+            HashSet<string> selected, HashSet<long> lengths, string category, CancellationToken cancel)
         {
             Dictionary<long, Dictionary<string, List<Candidate>>> result =
                 new Dictionary<long, Dictionary<string, List<Candidate>>>();
             foreach (string path in paths)
             {
                 cancel.ThrowIfCancellationRequested();
-                if (selected.Contains(path)) continue;
+                if (selected.Contains(path) || !MediaRules.FitsCategory(category, path, false)) continue;
                 try
                 {
                     FileInfo info = new FileInfo(path);
@@ -754,8 +769,7 @@ namespace AppManager
                 { reason = "云端占位文件未检查，避免触发下载；默认正常导入。"; return false; }
                 if (IsNetworkPath(path))
                 { reason = "网络路径未检查；默认正常导入。"; return false; }
-                if (FileImport.IsNameSurrogateReparsePoint(path, attributes))
-                { reason = "链接或联接点未检查；默认正常导入。"; return false; }
+                FileImport.EnsureNoLinks(path);
                 if (info.Length <= 0)
                 { reason = "空文件未参与内容判重；默认正常导入。"; return false; }
                 if (FileImport.HasAlternateDataStreams(path))

@@ -108,6 +108,9 @@ namespace AppManager
                 Run("legacy stores: startup prompt leaves files on decline and moves them on accept", LegacyStoreStartupPrompt);
                 Run("resource page creates entries in the resource store", ResourceCreateEntries);
                 Run("resource page creation falls back to the next enabled storage location", ResourceCreateFallsBackToNextStore);
+                Run("managed documents: creation avoids stale records and rolls back only new empty entries", ManagedDocumentCreate);
+                Run("managed documents: delete keeps replacements and rejects changed recycle policy", ManagedDocumentDeleteChanges);
+                Run("managed documents: removing a folder clears its child records only on success", ManagedDocumentDeleteFolder);
                 Run("software page files migrate to typed resource categories; executables and resource relations stay", SoftwareFilesMigrate);
                 Run("scanner keeps programs, protocols and packaged apps; drops folder and document targets", SoftwareScanTargets);
                 Run("software page refuses external drops, file imports, new files and the all-files view", SoftwarePageRefusesFiles);
@@ -190,11 +193,18 @@ namespace AppManager
                 Run("viewer context menu targets the viewed item despite grid multi-selection", ViewerResourceSingleTarget);
                 Run("viewer delete/rename protects unsaved text before path changes", ViewerMutationProtectsDirtyText);
                 Run("viewer dirty text completes delete/rename after save or explicit discard", ViewerDirtyMutationSuccess);
+                Run("viewer failed rename leaves edits saveable and failed save requires explicit discard", ViewerFailedEdit);
+                Run("viewer rename rejects a replacement during save confirmation", ViewerRenameReplacement);
+                Run("viewer multi-open limits document navigation to the selection", ViewerDocumentSelection);
+                Run("viewer cancelling import exit keeps the document saveable", ViewerCancelledImportExit);
                 Run("viewer delete cancel/failure and escape keep the viewer open", ViewerActionOutcomeKeepsViewer);
                 Run("viewer external deletion closes and removes the stale record", ViewerMissingResource);
                 Run("viewer closes without purging a valid resource outside the current list", ViewerResourceOutsideCurrentList);
                 Run("missing resources can be deleted from the context menu", MissingResourceDelete);
                 Run("viewer lazy submenu actions are wrapped before execution", ViewerLazySubmenuAction);
+                Run("viewer defers search refresh during mixed-newline save confirmation", ViewerSaveDuringSearch);
+                Run("viewer save interaction rechecks external changes after newline confirmation", ViewerSaveExternalChange);
+                Run("viewer save interaction follows Save As on subsequent Ctrl+S", ViewerSaveAsAgain);
                 Run("confirm dialog follows escape/enter and round buttons respond to space", DialogKeyboard);
                 Run("scan cache drops XML-invalid control characters", ScanCacheInvalidXml);
                 Run("add-software picker tells installed apps from system tools", SoftwarePickerRules);
@@ -1719,6 +1729,7 @@ namespace AppManager
             // 显示后不经 Close 直接释放：OnFormClosed 不会执行，过滤器必须在释放时注销，
             // 否则之后任何消息循环都会访问已释放窗体的 Handle 并抛 ObjectDisposedException。
             NotifyIcon tray;
+            bool tipDisposed = false;
             using (MainForm form = new MainForm(new AppConfig()))
             {
                 typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
@@ -1730,7 +1741,11 @@ namespace AppManager
                 Application.DoEvents();
                 tray = (NotifyIcon)typeof(MainForm).GetField("tray", Private).GetValue(form);
                 Check(tray != null && tray.Visible, "fixture did not create the tray icon");
+                Controls.ThemedToolTip tip = (Controls.ThemedToolTip)ReadField(form, "importTip");
+                tip.Disposed += delegate { tipDisposed = true; };
+                tip.Show("文档提示", (Control)ReadField(form, "viewToggle"), 0, 0, 300);
             }
+            Check(tipDisposed, "timed viewer hint survived dispose without Close");
             // 托盘图标同样只在 OnFormClosed 里移除：释放时不撤掉，进程退出后通知区会残留无主图标
             Check(!tray.Visible, "tray icon survived dispose without Close");
             // 泄漏只在过滤器处理鼠标移动等消息时暴露：主动投递一条 WM_MOUSEMOVE，不依赖测试期间真实鼠标是否在动
@@ -2400,6 +2415,111 @@ namespace AppManager
             List<AddedEntry> created = config.AddedItems.Where(e => string.Equals(Path.GetDirectoryName(e.Path), dir, StringComparison.OrdinalIgnoreCase)).ToList();
             Check(created.Count == 2 && created.All(e => e.IsResource), "resource page created entries outside the resource store");
             Check(created.Any(e => !e.IsFolder) && created.Any(e => e.IsFolder), "resource page did not create both file and folder");
+        }
+
+        private static void ManagedDocumentCreate()
+        {
+            AppConfig config = RenameConfig("managed-create");
+            string dir = Path.Combine(config.ResourceStorePath, "文档");
+            AppInfo stale = AddEntry(config, "文档", Path.Combine(dir, "新建文本文档.txt"), false, true, "旧记录");
+            File.Delete(stale.TargetPath);
+            string occupied = Path.Combine(dir, "新建文本文档_1.txt");
+            File.WriteAllText(occupied, "keep");
+            using (MainForm form = ResourceForm(config, "文档", stale))
+            {
+                Invoke(form, "CreateManagedEntry", false);
+                Check(!File.Exists(stale.TargetPath) && File.ReadAllText(occupied) == "keep"
+                    && File.Exists(Path.Combine(dir, "新建文本文档_2.txt")), "new file inherited an old path or replaced another file");
+                int count = config.AddedItems.Count;
+                config.LoadFailed = true;
+                foreach (bool folder in new[] { false, true })
+                    Check(AnswerMessageDialog("新建", 2, delegate { Invoke(form, "CreateManagedEntry", folder); }), "missing creation warning");
+                Check(config.AddedItems.Count == count && !Directory.Exists(Path.Combine(dir, "新建文件夹"))
+                    && !File.Exists(Path.Combine(dir, "新建文本文档_3.txt")), "failed creation left a file or pending record");
+                config.LoadFailed = false;
+                AppConfig other = AppConfig.Load();
+                other.ShowHidden = !other.ShowHidden;
+                Check(other.Save(), "could not arrange a conflicting save");
+                string child = Path.Combine(dir, "新建文件夹", "other.txt");
+                config.SaveFailed += delegate { File.WriteAllText(child, "keep"); };
+                Check(AnswerMessageDialog("新建", 2, delegate { Invoke(form, "CreateManagedEntry", true); }), "missing rollback warning");
+                Check(File.Exists(child) && File.ReadAllText(child) == "keep", "rollback erased a file added during the save");
+
+                MethodInfo rollback = typeof(MainForm).GetMethod("RollbackEmptyEntry", StaticPrivate);
+                string file = Path.Combine(dir, "changed.txt");
+                File.WriteAllText(file, string.Empty);
+                string id = FileImport.Identity(file);
+                File.WriteAllText(file, "edited");
+                Check(!(bool)rollback.Invoke(null, new object[] { file, false, id }) && File.ReadAllText(file) == "edited",
+                    "rollback erased user edits");
+                File.Move(file, file + ".old");
+                File.WriteAllText(file, string.Empty);
+                Check(!(bool)rollback.Invoke(null, new object[] { file, false, id }) && File.Exists(file), "rollback removed an empty replacement");
+            }
+        }
+
+        private static void ManagedDocumentDeleteChanges()
+        {
+            AppConfig config = RenameConfig("managed-delete-change");
+            string dir = Path.Combine(config.ResourceStorePath, "文档");
+            AppInfo missing = AddEntry(config, "文档", Path.Combine(dir, "missing.txt"), false, true, "missing");
+            AppInfo replaced = AddEntry(config, "文档", Path.Combine(dir, "replaced.txt"), false, true, "replaced");
+            AppInfo folder = AddEntry(config, "文档", Path.Combine(dir, "changed.txt"), false, true, "changed");
+            File.Delete(missing.TargetPath);
+            using (MainForm form = ResourceForm(config, "文档", missing, replaced, folder))
+            using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 10 })
+            {
+                bool changed = false, warned = false;
+                timer.Tick += delegate
+                {
+                    Form dialog = FindModalForm();
+                    if (dialog == null) return;
+                    if (!changed)
+                    {
+                        changed = true;
+                        File.WriteAllText(missing.TargetPath, "restored");
+                        File.Move(replaced.TargetPath, replaced.TargetPath + ".old");
+                        File.WriteAllText(replaced.TargetPath, "different");
+                        File.Move(folder.TargetPath, folder.TargetPath + ".old");
+                        Directory.CreateDirectory(folder.TargetPath);
+                        ClickMessageDialog(dialog, 1);
+                    }
+                    else { warned = true; DismissModal(dialog); }
+                };
+                timer.Start();
+                Invoke(form, "ConfirmDeleteEntriesDisk", new List<AppInfo> { missing, replaced, folder });
+                timer.Stop();
+                Check(changed && warned && File.Exists(missing.TargetPath) && File.ReadAllText(missing.TargetPath) == "restored"
+                    && File.Exists(replaced.TargetPath) && File.ReadAllText(replaced.TargetPath) == "different"
+                    && Directory.Exists(folder.TargetPath) && config.AddedItems.Count == 3, "confirmation allowed a different object to be deleted");
+                object snapshot = typeof(MainForm).GetMethod("ReadDeleteTarget", StaticPrivate).Invoke(null, new object[] { replaced });
+                Check((bool)Invoke(form, "MatchesDeleteTarget", snapshot), "unchanged delete target was rejected");
+                FieldInfo recycle = snapshot.GetType().GetField("Recycle");
+                recycle.SetValue(snapshot, !(bool)recycle.GetValue(snapshot));
+                Check(!(bool)Invoke(form, "MatchesDeleteTarget", snapshot), "changed recycle policy accepted");
+            }
+        }
+
+        private static void ManagedDocumentDeleteFolder()
+        {
+            AppConfig config = RenameConfig("managed-delete-folder");
+            string dir = Path.Combine(config.ResourceStorePath, "文档", "album");
+            AppInfo folder = AddEntry(config, "文档", dir, true, true, "album");
+            AppInfo child = AddEntry(config, "文档", Path.Combine(dir, "nested", "item.txt"), false, true, "item");
+            AppInfo sibling = AddEntry(config, "文档", Path.Combine(dir + "2", "item.txt"), false, true, "sibling");
+            config.Hidden.Add(child.Key);
+            config.ItemCategories[child.Key] = new List<string> { "文件" };
+            using (MainForm form = ResourceForm(config, "文档", folder, child, sibling))
+            {
+                Action remove = delegate { Invoke(form, "ConfirmDeleteEntryDisk", folder); };
+                ClickConfirmation(remove, false);
+                Check(config.AddedItems.ByPath(child.TargetPath).Count == 1 && File.Exists(child.TargetPath), "cancel removed child");
+                ClickConfirmation(remove, true);
+                AppConfig saved = AppConfig.Load();
+                Check(!Directory.Exists(dir) && saved.AddedItems.ByPath(dir).Count == 0 && saved.AddedItems.EntriesUnder(dir).Count == 0
+                    && !saved.Hidden.Contains(child.Key) && !saved.ItemCategories.ContainsKey(child.Key), "folder deletion left a child record");
+                Check(saved.AddedItems.ByPath(sibling.TargetPath).Count == 1 && File.Exists(sibling.TargetPath), "sibling folder was affected");
+            }
         }
 
         private static void ResourceCreateFallsBackToNextStore()
@@ -6093,6 +6213,169 @@ namespace AppManager
             }
         }
 
+        private static void ViewerRenameReplacement()
+        {
+            AppConfig config = RenameConfig("viewer-rename-replaced");
+            string dir = Path.Combine(config.ResourceStorePath, "文档");
+            string path = Path.Combine(dir, "original.txt");
+            AppInfo app = AddEntry(config, "文档", path, false, true, "original");
+            using (MainForm form = ResourceForm(config, "文档", app))
+            using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
+            {
+                ShowMain(form);
+                Controls.TextViewerControl viewer = OpenTextViewer(form, app, app);
+                MakeTextDirty(viewer);
+                timer.Tick += delegate
+                {
+                    Form prompt = FindMessageDialog("文本");
+                    if (prompt == null) return;
+                    timer.Stop();
+                    File.Move(path, path + ".old");
+                    File.WriteAllText(path, "replacement");
+                    ClickMessageDialog(prompt, 7);
+                };
+                timer.Start();
+                string result = TryRename(form, app, false, "new.txt");
+                Check(!string.IsNullOrEmpty(result) && File.ReadAllText(path) == "replacement" && !File.Exists(Path.Combine(dir, "new.txt"))
+                    && app.TargetPath == path && (bool)ReadField(viewer, "dirty"), "renamed a replacement after the prompt");
+                CleanupTextViewer(form);
+            }
+        }
+
+        private static void ViewerFailedEdit()
+        {
+            AppConfig config = RenameConfig("viewer-locked-edit");
+            AppInfo app = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "文档", "locked.txt"), false, true, "locked");
+            using (MainForm form = ResourceForm(config, "文档", app))
+            {
+                ShowMain(form);
+                Controls.TextViewerControl viewer = OpenTextViewer(form, app, app);
+                MakeTextDirty(viewer);
+                string result = null;
+                using (FileStream locked = File.Open(app.TargetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    Check(AnswerMessageDialog("文本", 7, delegate
+                    {
+                        result = (string)Invoke(form, "TryRenameOnDisk", app, app.TargetPath, false, "blocked.txt");
+                    }), "rename did not ask about edits");
+                Check(!string.IsNullOrEmpty(result) && (bool)ReadField(viewer, "dirty"), "failed rename discarded pending edits");
+                Check((bool)viewer.GetType().GetMethod("Save", Private).Invoke(viewer, null)
+                    && File.ReadAllText(app.TargetPath).Contains("viewer regression edit"), "retry did not write edits");
+
+                MakeTextDirty(viewer);
+                File.WriteAllText(app.TargetPath, "external change");
+                File.SetLastWriteTimeUtc(app.TargetPath, DateTime.UtcNow.AddMinutes(-10));
+                bool asked = false, refused = false, protectedEdits = false;
+                using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
+                {
+                    timer.Tick += delegate
+                    {
+                        Form prompt = FindMessageDialog(null);
+                        if (prompt == null) return;
+                        if (prompt.Text == "文本") asked = ClickMessageDialog(prompt, 6);
+                        else if (prompt.Text == "保存") refused = ClickMessageDialog(prompt, 7);
+                        else if (prompt.Text == "修改没有保存")
+                        {
+                            typeof(Control).GetMethod("OnKeyDown", Private).Invoke(prompt, new object[] { new KeyEventArgs(Keys.Escape) });
+                            if (prompt.DialogResult != DialogResult.None) return;
+                            prompt.Close();
+                            protectedEdits = prompt.Visible && (bool)ReadField(viewer, "dirty");
+                            if (prompt.Visible) typeof(Control).GetMethod("OnClick", Private).Invoke(
+                                FindControlByText(prompt, "放弃修改"), new object[] { EventArgs.Empty });
+                        }
+                        else DismissModal(prompt);
+                    };
+                    timer.Start();
+                    viewer.ClosePreview();
+                }
+                Check(asked && refused && protectedEdits && File.ReadAllText(app.TargetPath) == "external change", "implicit discard or overwrite");
+            }
+        }
+
+        private static void ViewerDocumentSelection()
+        {
+            AppConfig config = RenameConfig("viewer-selected-docs");
+            config.AutoScan = false;
+            string folder = Path.Combine(config.ResourceStorePath, "文档");
+            AppInfo a = AddEntry(config, "文档", Path.Combine(folder, "one.md"), false, true, "one");
+            AppInfo b = AddEntry(config, "文档", Path.Combine(folder, "two.txt"), false, true, "two");
+            AppInfo c = AddEntry(config, "文档", Path.Combine(folder, "three.txt"), false, true, "three");
+            AppInfo pdf = AddEntry(config, "文档", Path.Combine(folder, "four.pdf"), false, true, "four");
+            AppInfo otherPdf = AddEntry(config, "文档", Path.Combine(folder, "five.pdf"), false, true, "five");
+            AppInfo office = AddEntry(config, "文档", Path.Combine(folder, "six.docx"), false, true, "six");
+            using (MainForm form = ResourceForm(config, "文档", a, b, c, pdf, otherPdf, office))
+            {
+                ShowMain(form);
+                typeof(MainForm).GetField("importRunning", Private).SetValue(form, false);
+                SelectForTest(form, a, b, c, pdf, otherPdf, office);
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                MethodInfo toggle = grid.GetType().GetMethod("ToggleSelected", Private);
+                Action<int[]> select = delegate(int[] indices)
+                {
+                    grid.ClearSelection();
+                    foreach (int index in indices) toggle.Invoke(grid, new object[] { index });
+                };
+                Action enter = delegate
+                {
+                    Message key = Message.Create(grid.Handle, 0x0100, (IntPtr)Keys.Return, IntPtr.Zero);
+                    Check(grid.PreProcessMessage(ref key), "grid did not handle Enter");
+                };
+                select(new[] { 0, 2, 3 });
+                enter();
+                Controls.TextViewerControl viewer = (Controls.TextViewerControl)ReadField(form, "textViewer");
+                Check(viewer.CurrentPath == a.TargetPath && ((List<string>)ReadField(viewer, "paths")).SequenceEqual(new[] { a.TargetPath, c.TargetPath }), "Enter included unselected text");
+                Invoke(form, "HideTextViewer");
+                Invoke(form, "OpenItems", grid.SelectedApps, c);
+                Check(viewer.CurrentPath == c.TargetPath && ((List<string>)ReadField(viewer, "paths")).SequenceEqual(new[] { a.TargetPath, c.TargetPath }), "unselected text in sequence");
+                string notice = (string)ReadField(ReadField(form, "importTip"), "shownText");
+                Check(notice != null && notice.Contains("1 个") && !((Control)ReadField(form, "statusBar")).Visible,
+                    "missing selection hint or viewer footer covered: " + notice);
+                Invoke(form, "HideTextViewer");
+                select(new[] { 3, 0, 5 });
+                enter();
+                Controls.ImageViewerControl image = (Controls.ImageViewerControl)ReadField(form, "imageViewer");
+                Check(image.CurrentPath == pdf.TargetPath && ((List<string>)ReadField(image, "paths")).Count == 1, "PDF selection failed");
+                notice = (string)ReadField(ReadField(form, "importTip"), "shownText");
+                Check(notice != null && notice.Contains("2 个"), "Enter did not skip the text and external document");
+                Invoke(form, "HideImageViewer");
+                select(new[] { 0 });
+                enter();
+                Check(((List<string>)ReadField(viewer, "paths")).Count == 3, "single Enter lost full text navigation");
+                CleanupTextViewer(form);
+            }
+        }
+
+        private static void ViewerCancelledImportExit()
+        {
+            AppConfig config = RenameConfig("viewer-cancel-import-exit");
+            config.AutoScan = config.CloseToTray = false;
+            AppInfo app = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "edit.txt"), false, true, "edit");
+            using (MainForm form = ResourceForm(config, "文档", app))
+            {
+                ShowMain(form);
+                Controls.TextViewerControl viewer = OpenTextViewer(form, app, app);
+                MakeTextDirty(viewer);
+                typeof(MainForm).GetField("importRunning", Private).SetValue(form, true);
+                List<string> prompts = new List<string>();
+                using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
+                {
+                    timer.Tick += delegate
+                    {
+                        Form prompt = FindMessageDialog(null);
+                        if (prompt == null) return;
+                        prompts.Add(prompt.Text);
+                        if (!ClickMessageDialog(prompt, 7)) DismissModal(prompt);
+                    };
+                    timer.Start();
+                    form.Close();
+                }
+                Check(prompts.SequenceEqual(new[] { "导入文件" }) && viewer.Visible && (bool)ReadField(viewer, "dirty"),
+                    "cancelled import exit affected pending edits: " + string.Join(",", prompts));
+                viewer.GetType().GetMethod("ProcessCmdKey", Private).Invoke(viewer, new object[] { new Message(), Keys.Control | Keys.S });
+                Check(File.ReadAllText(app.TargetPath).Contains("viewer regression edit"), "Ctrl+S failed after cancelled exit");
+                CleanupTextViewer(form);
+            }
+        }
+
         private static void ViewerActionOutcomeKeepsViewer()
         {
             AppConfig config = RenameConfig("viewer-action-outcome");
@@ -6129,6 +6412,168 @@ namespace AppManager
                     "escape executed a viewer menu action or closed the viewer");
                 CleanupTextViewer(form);
             }
+        }
+
+        private static void ViewerSaveDuringSearch()
+        {
+            AppConfig config = RenameConfig("viewer-save-search");
+            AppInfo app = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "文档", "mixed.txt"), false, true, "mixed");
+            File.WriteAllText(app.TargetPath, "one\r\ntwo\nthree");
+            using (MainForm form = ResourceForm(config, "文档", app))
+            using (Form host = new Form { ShowInTaskbar = false, Opacity = 0, StartPosition = FormStartPosition.Manual,
+                Location = new Point(-3000, -3000), ClientSize = new Size(760, 480) })
+            using (System.Windows.Forms.Timer answer = new System.Windows.Forms.Timer { Interval = 20 })
+            {
+                // 只展示离屏编辑器，不触发主窗体的扫描、托盘和导入恢复。
+                Check(form.Handle != IntPtr.Zero, "missing handle for deferred refresh");
+                Control editor = (Control)ReadField(form, "textViewer");
+                editor.Dock = DockStyle.Fill;
+                host.Controls.Add(editor);
+                host.Show();
+                Controls.TextViewerControl viewer = OpenTextViewer(form, app, app);
+                MakeTextDirty(viewer);
+                int generation = (int)ReadField(form, "iconGen");
+                bool ticked = false, nested = false, confirmed = false, timedOut = false;
+                System.Windows.Forms.Timer debounce = (System.Windows.Forms.Timer)ReadField(form, "searchDebounce");
+                debounce.Tick += delegate { ticked |= FindMessageDialog("保存") != null; };
+                Stopwatch elapsed = Stopwatch.StartNew();
+                answer.Tick += delegate
+                {
+                    // 旧版在保存框内再次询问是否保存，先答“否”以放行外层回调。
+                    Form leave = FindMessageDialog("文本");
+                    if (leave != null) { nested = true; ClickMessageDialog(leave, 7); return; }
+                    Form save = FindMessageDialog("保存");
+                    if (elapsed.ElapsedMilliseconds > 5000)
+                    {
+                        timedOut = true;
+                        Form prompt = FindMessageDialog(null);
+                        if (prompt != null) DismissModal(prompt);
+                    }
+                    else if (save != null && ticked) confirmed = ClickMessageDialog(save, 6);
+                };
+                ((Control)ReadField(form, "search")).Text = "no-match-for-mixed";
+                answer.Start();
+                try { typeof(Control).GetMethod("OnClick", Private).Invoke(ReadField(viewer, "saveButton"), new object[] { EventArgs.Empty }); }
+                catch (TargetInvocationException ex)
+                {
+                    throw new Exception("save failed: ticked=" + ticked + ", nested=" + nested + ", confirmed=" + confirmed
+                        + ", document cleared=" + (ReadField(viewer, "current") == null), ex.InnerException);
+                }
+                PumpUntil(delegate { return viewer.CurrentPath == null && !debounce.Enabled; }, 5000);
+                Application.DoEvents();
+                Check(ticked && confirmed && !nested && !timedOut, "search reentered the save prompt or did not run during confirmation");
+                Check(File.ReadAllText(app.TargetPath) == "one\r\ntwo\r\nthree\r\nviewer regression edit", "confirmed save lost edits");
+                Check(viewer.CurrentPath == null && !debounce.Enabled && ((List<AppInfo>)ReadField(form, "shownApps")).Count == 0
+                    && (int)ReadField(form, "iconGen") == generation + 1, "deferred search did not refresh exactly once");
+            }
+        }
+
+        private static void WithEditedDocument(string scope, string content, Action<Controls.TextViewerControl, string> test)
+        {
+            AppConfig config = RenameConfig(scope);
+            AppInfo app = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "文档", "A.txt"), false, true, "A");
+            File.WriteAllText(app.TargetPath, content);
+            using (MainForm form = ResourceForm(config, "文档", app))
+            using (Form host = new Form { ShowInTaskbar = false, Opacity = 0, StartPosition = FormStartPosition.Manual,
+                Location = new Point(-3000, -3000), ClientSize = new Size(760, 480) })
+            {
+                Control editor = (Control)ReadField(form, "textViewer");
+                editor.Dock = DockStyle.Fill;
+                host.Controls.Add(editor);
+                host.Show();
+                Controls.TextViewerControl viewer = OpenTextViewer(form, app, app);
+                MakeTextDirty(viewer);
+                test(viewer, app.TargetPath);
+            }
+        }
+
+        private static void SaveWithShortcut(Controls.TextViewerControl viewer)
+        {
+            Control box = (Control)ReadField(viewer, "textBox");
+            Message key = Message.Create(box.Handle, 0x100, (IntPtr)Keys.S, IntPtr.Zero);
+            Check((bool)box.GetType().GetMethod("ProcessCmdKey", Private).Invoke(box, new object[] { key, Keys.Control | Keys.S }),
+                "editor did not handle Ctrl+S");
+        }
+
+        private static void ViewerSaveExternalChange()
+        {
+            WithEditedDocument("viewer-external-change", "one\r\ntwo\nthree", delegate(Controls.TextViewerControl viewer, string path)
+            {
+                bool mixed = false, refused = false;
+                Stopwatch elapsed = Stopwatch.StartNew();
+                using (System.Windows.Forms.Timer answer = new System.Windows.Forms.Timer { Interval = 20 })
+                {
+                    answer.Tick += delegate
+                    {
+                        Form prompt = FindMessageDialog(null);
+                        if (prompt == null) return;
+                        string message = (string)ReadField(prompt, "message");
+                        if (elapsed.ElapsedMilliseconds > 5000) { DismissModal(prompt); return; }
+                        if (!mixed && message.Contains("换行"))
+                        {
+                            // 初始时间戳检查已经过了，用户还在考虑是否统一换行。
+                            File.WriteAllText(path, "external update");
+                            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-10));
+                            mixed = ClickMessageDialog(prompt, 6);
+                        }
+                        else if (mixed && message.Contains("覆盖")) refused = ClickMessageDialog(prompt, 7);
+                        else DismissModal(prompt);
+                    };
+                    answer.Start();
+                    SaveWithShortcut(viewer);
+                }
+                bool preserved = File.ReadAllText(path) == "external update", dirty = (bool)ReadField(viewer, "dirty");
+                Check(mixed && refused && preserved && dirty && ((RichTextBox)ReadField(viewer, "textBox")).Text.EndsWith("viewer regression edit"),
+                    "save during external change: mixed=" + mixed + ", refused=" + refused + ", preserved=" + preserved + ", dirty=" + dirty);
+            });
+        }
+
+        private static void ViewerSaveAsAgain()
+        {
+            WithEditedDocument("viewer-save-as", "original", delegate(Controls.TextViewerControl viewer, string path)
+            {
+                string moved = Path.ChangeExtension(path, ".moved"), target = Path.Combine(Path.GetDirectoryName(path), "B.txt");
+                File.Move(path, moved);
+                bool submitted = false, second = false, unexpected = false;
+                Stopwatch elapsed = Stopwatch.StartNew();
+                using (System.Windows.Forms.Timer answer = new System.Windows.Forms.Timer { Interval = 20 })
+                {
+                    answer.Tick += delegate
+                    {
+                        Form prompt = FindMessageDialog(null);
+                        if (prompt != null) { unexpected = true; DismissModal(prompt); return; }
+                        PathPickerDialog picker = Application.OpenForms.OfType<PathPickerDialog>().FirstOrDefault(p => p.Visible && p.Modal);
+                        if (picker == null) return;
+                        if (second || elapsed.ElapsedMilliseconds > 5000) { unexpected = true; picker.Close(); return; }
+                        if (submitted) return;
+                        submitted = true;
+                        ((TextBox)ReadField(picker, "pathBox")).Text = target;
+                        picker.Confirm();
+                    };
+                    answer.Start();
+                    SaveWithShortcut(viewer);
+                    const string first = "original\r\nviewer regression edit";
+                    Check(submitted && File.Exists(target) && File.ReadAllText(target) == first && !(bool)ReadField(viewer, "dirty"),
+                        "first save to B did not complete");
+                    bool followed = viewer.CurrentPath == target;
+                    second = true;
+                    MakeTextDirty(viewer);
+                    SaveWithShortcut(viewer);
+                    bool updated = File.ReadAllText(target) == first + "\r\nviewer regression edit";
+                    Check(followed && viewer.CurrentPath == target && !unexpected && updated && !(bool)ReadField(viewer, "dirty")
+                        && !File.Exists(path) && File.ReadAllText(moved) == "original",
+                        "second Ctrl+S: followed B=" + followed + ", unexpected prompt=" + unexpected + ", updated B=" + updated);
+                    string requested = null;
+                    viewer.ResourceContextRequested += delegate(string item, Point at) { requested = item; };
+                    MethodInfo context = viewer.GetType().GetMethod("RequestResourceContext", Private);
+                    context.Invoke(viewer, new object[] { Point.Empty });
+                    Check(requested == null, "new copy inherited the original resource menu");
+                    viewer.ClosePreview();
+                    viewer.Open(new List<string> { moved }, 0);
+                    context.Invoke(viewer, new object[] { Point.Empty });
+                    Check(requested == moved, "Save As disabled the resource menu on subsequent opens");
+                }
+            });
         }
 
         private static void ViewerMissingResource()
@@ -7381,6 +7826,9 @@ namespace AppManager
                     }
                     Form modal = FindModalForm();
                     IntPtr other = FindOwnDialog(null);
+                    // 选择保存后，后台写盘的进度窗会自行关闭，不能把它当成额外询问并触发取消。
+                    if (answered && title == "文本" && command == 6 && modal is LocalScanProgressDialog
+                        && modal.Text == "保存文档" && other == IntPtr.Zero && elapsed.ElapsedMilliseconds < 8000) return;
                     if (!answered)
                     {
                         if (modal != null && elapsed.ElapsedMilliseconds > 300) DismissModal(modal);
@@ -7414,7 +7862,7 @@ namespace AppManager
             PressModalKey(Keys.Enter, delegate { enterResult = ConfirmDialog.Show("回归", "按 Enter"); });
             Check(!escapeResult, "escape did not cancel the confirmation dialog");
             Check(enterResult, "enter did not accept the confirmation dialog");
-            // 文本保存失败时的对话框：右侧按钮写明“放弃修改”，Esc 与点它等价。
+            // 通用确认框即使自定义了右侧按钮的文字，Esc 仍等同点击右侧按钮。
             bool retryResult = true; string[] labels = null;
             using (System.Windows.Forms.Timer probe = new System.Windows.Forms.Timer { Interval = 10 })
             {
@@ -7432,7 +7880,7 @@ namespace AppManager
             }
             Check(labels != null && labels[0] == "重试" && labels[1] == "放弃修改", "custom confirmation labels not shown: "
                 + (labels == null ? "(none)" : string.Join("|", labels)));
-            Check(!retryResult, "escape on the save-failure dialog did not choose discard");
+            Check(!retryResult, "escape did not cancel the custom confirmation");
 
             bool clicked = false;
             using (Controls.RoundButton button = new Controls.RoundButton { Text = "确定" })

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
@@ -15,10 +16,40 @@ namespace AppManager
         public bool Truncated;
         /// <summary>读取时识别出的编码（含 BOM 信息），保存时按原编码写回。</summary>
         public Encoding Encoding;
-        /// <summary>读取前的修改时间，保存前用于发现外部修改。</summary>
-        public DateTime LastWriteUtc;
-        /// <summary>Markdown 预览：后台线程预先生成的 RTF，界面线程装入后即释放。</summary>
-        public string RenderedRtf;
+        internal FileVersion Version;
+
+        // 时间戳相同也可能换了文件或内容。版本取自读取正文的同一个句柄。
+        internal sealed class FileVersion
+        {
+            internal readonly string Identity;
+            internal readonly uint Links;
+            private readonly long modified;
+            private readonly string hash;
+
+            internal FileVersion(FileStream stream, byte[] raw)
+            {
+                ByHandleInfo info;
+                if (!GetFileInformationByHandle(stream.SafeFileHandle, out info)) throw new IOException("无法核对文件版本。");
+                Identity = FileImport.Identity(stream.SafeFileHandle);
+                Links = info.Links;
+                modified = ((long)info.Write.dwHighDateTime << 32) | (uint)info.Write.dwLowDateTime;
+                using (SHA256 sha = SHA256.Create())
+                    hash = Convert.ToBase64String(raw == null ? sha.ComputeHash(stream) : sha.ComputeHash(raw));
+            }
+
+            internal bool Matches(FileVersion other)
+            {
+                return other != null && Identity == other.Identity && modified == other.modified && hash == other.hash;
+            }
+
+            internal bool SameContent(FileVersion other) { return other != null && hash == other.hash; }
+        }
+
+        internal sealed class ChangedException : IOException
+        {
+            internal readonly FileVersion Actual;
+            internal ChangedException(FileVersion actual) : base("文件已在外部发生变化，请重新确认。") { Actual = actual; }
+        }
         /// <summary>非空表示只能查看不能编辑（截断显示、编码无法无损写回），内容为提示原因。</summary>
         public string ReadOnlyReason;
         /// <summary>文件混用了 CRLF/LF/CR：保存会统一成一种换行，需要用户确认。</summary>
@@ -27,26 +58,29 @@ namespace AppManager
         public static TextPreview Read(string path, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
-            DateTime lastWrite = File.GetLastWriteTimeUtc(path);
-            bool readOnly;
-            try { readOnly = (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0; }
-            catch { readOnly = false; }
+            bool readOnly = (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
             byte[] raw;
+            bool prefixOnly;
+            FileVersion version;
             using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                if (stream.Length > MaxFileBytes)
+                long length = stream.Length;
+                if (length > MaxFileBytes)
                     throw new InvalidDataException("文本超过 16 MB，请使用外部查看器打开。");
-                // 整体读入（上限 16 MB）：解码后要和原始字节做往返校验，判断能否无损写回。
-                raw = new byte[stream.Length];
+                // UTF-32 每字符最多四字节，另留 BOM 和一个探测字符。未读到文件末尾时绝不允许写回。
+                const int maxPreviewBytes = 4 + (MaxCharacters + 1) * 4;
+                raw = new byte[Math.Min(length, maxPreviewBytes)];
                 int read = 0;
                 while (read < raw.Length)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    int n = stream.Read(raw, read, raw.Length - read);
+                    int n = stream.Read(raw, read, Math.Min(65536, raw.Length - read));
                     if (n == 0) break;
                     read += n;
                 }
+                prefixOnly = read < length || read < stream.Length;
                 if (read != raw.Length) Array.Resize(ref raw, read);
+                version = prefixOnly ? null : new FileVersion(stream, raw);
             }
             // Detect UTF-8/16/32 BOMs; BOM-less legacy text falls back to the Windows code page.
             bool hasBom = (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
@@ -64,7 +98,8 @@ namespace AppManager
                 using (MemoryStream stream = new MemoryStream(raw, false))
                     preview = Read(stream, Encoding.Default, cancellation);
             }
-            preview.LastWriteUtc = lastWrite;
+            preview.Version = version;
+            preview.Truncated |= prefixOnly;
             if (preview.Truncated)
                 preview.ReadOnlyReason = "仅预览前 256K 字符，完整内容请外部打开";
             else if (!RoundTrips(raw, preview.Content, preview.Encoding))
@@ -133,7 +168,7 @@ namespace AppManager
             }
             cancellation.ThrowIfCancellationRequested();
             bool truncated = text.Length > MaxCharacters;
-            if (truncated) text.Length = MaxCharacters;
+            if (truncated) text.Length = char.IsHighSurrogate(text[MaxCharacters - 1]) ? MaxCharacters - 1 : MaxCharacters;
             return new TextPreview { Content = text.ToString(), Truncated = truncated, Encoding = detected };
         }
 
@@ -143,50 +178,90 @@ namespace AppManager
         /// </summary>
         public static void Write(string path, string content, Encoding encoding)
         {
+            WriteChecked(path, content, encoding, Inspect(path), CancellationToken.None);
+        }
+
+        private static FileVersion Inspect(string path)
+        {
+            try
+            {
+                using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (file.Length > MaxFileBytes) throw new IOException("目标文件过大，无法安全替换，请另存为新文件。");
+                    return new FileVersion(file, null);
+                }
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        internal static FileVersion WriteChecked(string path, string content, Encoding encoding, FileVersion expected, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
             Encoding strict = (Encoding)encoding.Clone();
             strict.EncoderFallback = EncoderFallback.ExceptionFallback;
             byte[] preamble = encoding.GetPreamble();
             byte[] body = strict.GetBytes(content ?? string.Empty);
+            string parent = Path.GetDirectoryName(Path.GetFullPath(path));
+            FileImport.EnsureNoLinks(parent);
+            if (expected != null && !File.Exists(path) && Inspect(path) == null) throw new ChangedException(null);
             // 符号链接解析到最终目标再写，保住链接本身；硬链接（多个名字）就地重写：
             // 原子替换会让其它名字继续指向旧内容，静默分叉成两份。
-            string target = ResolveFinalPath(path) ?? path;
-            if (File.Exists(target) && LinkCount(target) > 1) { WriteInPlace(target, preamble, body); return; }
+            string target = path;
+            if (File.Exists(path) && FileImport.IsNameSurrogateReparsePoint(path, File.GetAttributes(path)))
+                target = FileImport.FinalPath(path);
+            FileImport.EnsureNoLinks(target);
             // 固定短名：原名接近文件名长度上限时，附加原文件名会让临时文件必然创建失败。
             string temp = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target)),
-                ".am-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+                ".am-" + Guid.NewGuid().ToString("N") + ".tmp");
             string backup = temp + ".bak";
+            bool owned = false;
             try
             {
                 using (FileStream stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
+                    owned = true;
                     stream.Write(preamble, 0, preamble.Length);
                     stream.Write(body, 0, body.Length);
                     stream.Flush(true);
+                    if (stream.Length != (long)preamble.Length + body.Length) throw new IOException("临时文件写入不完整。");
                 }
-                // 指定备份名：ReplaceFile 中途失败（1176/1177）时原件会留在备份名下，而不是凭空消失。
-                if (File.Exists(target)) File.Replace(temp, target, backup, true);
-                else File.Move(temp, target);   // 原文件已被删除或另存为新位置：直接落位
+                cancel.ThrowIfCancellationRequested();
+                FileVersion prepared = Inspect(temp);
+                FileImport.EnsureNoLinks(target);
+                FileVersion actual = Inspect(target);
+                if (expected == null ? actual != null : !expected.Matches(actual)) throw new ChangedException(actual);
+                cancel.ThrowIfCancellationRequested();
+                if (actual == null) File.Move(temp, target);
+                else if (actual.Links > 1) return WriteInPlace(target, actual, temp, prepared, backup, cancel);
+                else ReplaceChecked(temp, target, backup, expected);
+                owned = false;
+                return prepared;
             }
+            finally { if (owned) TryDelete(temp); }
+        }
+
+        // 只在替换阶段恢复原件。替换前最后一次检查之后仍可能发生写入，核对备份后才能清理。
+        internal static void ReplaceChecked(string temp, string target, string backup, FileVersion expected)
+        {
+            try { File.Replace(temp, target, backup, true); }
             catch
             {
-                RestoreAfterFailedReplace(target, temp, backup);
+                if (File.Exists(backup) && !File.Exists(target)) File.Move(backup, target);
                 throw;
             }
-            finally
+            try
             {
-                // 只有原路径上确实有文件时才清理；否则临时文件/备份可能是唯一的副本。
-                if (File.Exists(target))
-                {
-                    TryDelete(temp);
-                    TryDelete(backup);
-                }
+                if (!expected.Matches(Inspect(backup))) throw new IOException("原件发生并发修改。");
             }
+            catch (Exception ex)
+            {
+                throw new IOException("本次编辑已写入，但被替换的文件有变化或无法核实。请先核对保留的副本：" + backup, ex);
+            }
+            TryDelete(backup);
         }
 
         // ===== 链接感知 =====
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleInfo info);
@@ -199,102 +274,48 @@ namespace AppManager
             public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
 
-        /// <summary>符号链接解析到最终目标路径；非链接或解析失败返回 null（按原路径保存，保持旧行为）。</summary>
-        private static string ResolveFinalPath(string path)
+        // 硬链接必须使用同一个独占句柄完成版本核对、备份、写入和回滚。
+        private static FileVersion WriteInPlace(string path, FileVersion expected, string temp, FileVersion prepared, string backup, CancellationToken cancel)
         {
+            bool cleanup = false;
             try
             {
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return null;
-                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                using (FileStream input = File.OpenRead(temp))
                 {
-                    StringBuilder text = new StringBuilder(1024);
-                    uint length = GetFinalPathNameByHandle(stream.SafeFileHandle, text, (uint)text.Capacity, 0);
-                    if (length >= text.Capacity)
+                    FileVersion actual = new FileVersion(file, null);
+                    if (!expected.Matches(actual)) throw new ChangedException(actual);
+                    using (FileStream original = new FileStream(backup, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                     {
-                        text.Capacity = (int)length + 1;
-                        length = GetFinalPathNameByHandle(stream.SafeFileHandle, text, (uint)text.Capacity, 0);
+                        cleanup = true;
+                        file.Position = 0;
+                        file.CopyTo(original);
+                        original.Flush(true);
+                        cancel.ThrowIfCancellationRequested();
+                        try { ReplaceContent(file, input); }
+                        catch
+                        {
+                            cleanup = false;
+                            try { ReplaceContent(file, original); cleanup = true; }
+                            catch (Exception ex) { throw new IOException("恢复失败，请从备份找回原件：" + backup, ex); }
+                            throw;
+                        }
                     }
-                    if (length == 0 || length >= text.Capacity) return null;
-                    string final = text.ToString(0, (int)length);
-                    if (final.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) return @"\\" + final.Substring(8);
-                    if (final.StartsWith(@"\\?\", StringComparison.Ordinal)) return final.Substring(4);
-                    return final;
                 }
+                FileVersion saved = Inspect(path);
+                if (saved == null || saved.Identity != expected.Identity || !prepared.SameContent(saved))
+                    throw new IOException("写入后文件又发生变化，请核对原文件并重试。");
+                return saved;
             }
-            catch { return null; }
+            finally { if (cleanup) TryDelete(backup); }
         }
 
-        /// <summary>文件的硬链接数（名字数）；查询失败按 1 处理，保持原子替换的旧行为。</summary>
-        private static uint LinkCount(string path)
+        private static void ReplaceContent(FileStream file, FileStream source)
         {
-            try
-            {
-                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    ByHandleInfo info;
-                    return GetFileInformationByHandle(stream.SafeFileHandle, out info) ? info.Links : 1;
-                }
-            }
-            catch { return 1; }
-        }
-
-        /// <summary>就地重写：保持硬链接关系（其它名字同步看到新内容）；先在同目录留备份，失败时逐字节恢复原件。</summary>
-        private static void WriteInPlace(string path, byte[] preamble, byte[] body)
-        {
-            string backup = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)),
-                ".am-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bak");
-            File.Copy(path, backup, false);
-            try
-            {
-                using (FileStream stream = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.None))
-                {
-                    stream.Write(preamble, 0, preamble.Length);
-                    stream.Write(body, 0, body.Length);
-                    stream.Flush(true);
-                }
-                TryDelete(backup);
-            }
-            catch
-            {
-                // 就地恢复原件；恢复失败时保留备份供手动找回
-                if (RestoreInPlace(path, backup)) TryDelete(backup);
-                throw;
-            }
-        }
-
-        /// <summary>就地重写失败后从备份逐字节恢复原件（不能用 File.Replace，那会断开硬链接）。</summary>
-        private static bool RestoreInPlace(string path, string backup)
-        {
-            try
-            {
-                using (FileStream from = new FileStream(backup, FileMode.Open, FileAccess.Read, FileShare.None))
-                using (FileStream to = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.None))
-                {
-                    from.CopyTo(to);
-                    to.Flush(true);
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Paths.LogError(new IOException("文本保存失败后恢复原文件失败，备份保留在：" + backup, ex));
-                return false;
-            }
-        }
-
-        /// <summary>替换失败且原路径已空：先放回原件，没有原件时放回新内容，保证文件不会消失。</summary>
-        private static void RestoreAfterFailedReplace(string path, string temp, string backup)
-        {
-            try
-            {
-                if (File.Exists(path)) return;
-                if (File.Exists(backup)) File.Move(backup, path);
-                else if (File.Exists(temp)) File.Move(temp, path);
-            }
-            catch (Exception ex)
-            {
-                Paths.LogError(new IOException("文本保存失败后放回原文件失败，请手动检查：" + path + "（" + backup + " / " + temp + "）", ex));
-            }
+            file.Position = source.Position = 0;
+            source.CopyTo(file);
+            file.SetLength(source.Length);
+            file.Flush(true);
         }
 
         private static void TryDelete(string file)

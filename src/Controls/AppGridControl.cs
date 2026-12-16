@@ -130,6 +130,8 @@ namespace AppManager.Controls
         }
 
         public event Action<AppInfo> LaunchRequested;
+        /// <summary>多选回车时由上层尝试按选区浏览，未处理时仍只启动首项。</summary>
+        internal Func<List<AppInfo>, bool> TryOpenSelection;
         public event Action<AppInfo, Point> MenuRequested;
         /// <summary>列表行右侧操作按钮：改名。</summary>
         public event Action<AppInfo> RenameRequested;
@@ -1743,6 +1745,7 @@ namespace AppManager.Controls
                 else if (keyData == Keys.Return)
                 {
                     List<AppInfo> sel = SelectedApps;
+                    if (sel.Count > 1 && TryOpenSelection != null && TryOpenSelection(sel)) return true;
                     if (sel.Count > 0)
                     {
                         Action<AppInfo> h = LaunchRequested;

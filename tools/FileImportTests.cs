@@ -967,6 +967,56 @@ namespace AppManager
                     Check(batch.Items[0].State == FileImport.Failed && File.Exists(Path.Combine(real, "x.txt")), "junction accepted");
                     Directory.Delete(junction);
                 });
+                Test("managed references and rename reject a junction ancestor", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "outside.txt");
+                    batch.Resource = true; batch.Category = "文档";
+                    string outside = batch.Items[0].Source, store = Path.GetDirectoryName(batch.Items[0].Target);
+                    string junction = Path.Combine(store, "文档", "alias"), path = Path.Combine(junction, "outside.txt");
+                    Directory.CreateDirectory(Path.GetDirectoryName(junction));
+                    using (System.Diagnostics.Process mk = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                        "/c mklink /J \"" + junction + "\" \"" + Path.GetDirectoryName(outside) + "\"") { CreateNoWindow = true, UseShellExecute = false }))
+                        Check(mk.WaitForExit(10000) && mk.ExitCode == 0, "junction setup");
+                    try
+                    {
+                        batch.Items[0].Source = path; batch.Items[0].Reference = true;
+                        Run(batch);
+                        Check(batch.Items[0].State == FileImport.Failed && File.Exists(outside), "linked through a junction");
+                        ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = new[] {
+                            new AddedEntry { Path = path, OriginPath = outside, Category = "文档", IsResource = true } } };
+                        ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(new[] { outside }, "文档", true, context, CancellationToken.None);
+                        Check(!report.NeedsPrompt, "duplicate check followed a junction");
+                        using (MainForm form = new MainForm(new AppConfig { ResourceStorePath = store, ManageRootPath = store }))
+                        {
+                            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                            System.Reflection.MethodInfo managed = typeof(MainForm).GetMethod("IsManagedPath", flags);
+                            Check(!(bool)managed.Invoke(form, new object[] { path }), "external path considered managed");
+                            Check((bool)managed.Invoke(form, new object[] { Path.Combine(store, "文档", "missing.txt") }), "missing managed path rejected");
+                            ImportBatch prepared = (ImportBatch)typeof(MainForm).GetMethod("PrepareImportBatchMultiStore", flags).Invoke(form,
+                                new object[] { new[] { path }, ImportOperation.Copy, "文档", null, true, (uint)0, store, store,
+                                    new Func<List<string>, Dictionary<string, string>>(RegisteredExisting), new Func<string, bool>(delegate { return false; }),
+                                    new List<string> { store } });
+                            Check(prepared.Items.Single().State == FileImport.Failed, "junction accepted during preparation");
+                        }
+                        bool rejected = false;
+                        try { MainForm.RenamePath(path, Path.Combine(junction, "renamed.txt")); }
+                        catch (IOException) { rejected = true; }
+                        Check(rejected && File.ReadAllText(outside) == "content-outside.txt", "rename escaped the store");
+                    }
+                    finally { Directory.Delete(junction); }
+                });
+                Test("reference validates the actual type at execution", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Move, "wrong.jpg", "changed.txt", "ok.PDF");
+                    batch.Resource = true; batch.Category = "文档";
+                    foreach (ImportItem item in batch.Items) item.Reference = true;
+                    string changed = batch.Items[1].Source;
+                    File.Delete(changed); Directory.CreateDirectory(changed);
+                    Run(batch);
+                    Check(batch.Items[0].State == FileImport.Failed && File.Exists(batch.Items[0].Source), "wrong extension linked");
+                    Check(batch.Items[1].State == FileImport.Failed && Directory.Exists(changed), "directory linked as file");
+                    Check(batch.Items[2].State == FileImport.Linked && File.Exists(batch.Items[2].Source), "valid PDF rejected");
+                });
                 Test("journal pruning keeps newest and pending records", delegate
                 {
                     string dir = Path.Combine(root, "prune"); Directory.CreateDirectory(dir);
@@ -1088,16 +1138,80 @@ namespace AppManager
                     Check(nested.BatchPathOverlap == 1 && nested.SameCategoryContent == 0,
                         "nested selection was inspected as a separate content item");
                 });
+                Test("document duplicate filters incompatible origin, content and hard link before reuse", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "incoming.txt");
+                    batch.Resource = true; batch.Category = "文档";
+                    string source = batch.Items[0].Source, dir = Path.GetDirectoryName(source);
+                    string wrong = Path.Combine(dir, "wrong.jpg"), alias = Path.Combine(dir, "alias.bin"), valid = Path.Combine(dir, "compatible.MD");
+                    File.Copy(source, wrong);
+                    Check(CreateHardLink(alias, source, IntPtr.Zero), "hard link setup");
+                    List<AddedEntry> entries = new List<AddedEntry> {
+                        new AddedEntry { Path = wrong, OriginPath = source, Category = "照片", IsResource = true },
+                        new AddedEntry { Path = alias, Category = "文件", IsResource = true } };
+                    ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = entries };
+                    Check(ImportDuplicateInspector.InspectAndApply(batch, new[] { source }, "文档", true, context, CancellationToken.None), "inspection cancelled");
+                    Check(!batch.DuplicateReport.NeedsPrompt && !batch.Items[0].Reference && batch.Items[0].Source == source
+                        && !string.IsNullOrEmpty(batch.Items[0].ExpectedHash), "invalid duplicate replaced original");
+                    Run(batch);
+                    Check(batch.Items[0].State == FileImport.Copied && File.Exists(source) && File.Exists(batch.Items[0].Target), "independent import failed");
+                    File.Copy(source, valid);
+                    entries.Add(new AddedEntry { Path = valid, Category = "文件", IsResource = true });
+                    ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(new[] { source }, "文档", true, context, CancellationToken.None);
+                    Check(report.OtherCategoryContent == 1 && report.Findings.Single().MatchPath == valid, "compatible alternate was not reused");
+                });
+                Test("a legacy binary record is reusable only in unrestricted categories", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "incoming.jpg", "existing.bin");
+                    string source = batch.Items[0].Source, target = batch.Items[1].Source;
+                    File.WriteAllText(target, File.ReadAllText(source));
+                    ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = new[] {
+                        new AddedEntry { Path = target, Category = "照片", IsResource = true } } };
+                    Check(!ImportDuplicateInspector.InspectPaths(new[] { source }, "照片", true, context, CancellationToken.None).NeedsPrompt,
+                        "invalid legacy photo reused in typed category");
+                    Check(ImportDuplicateInspector.InspectPaths(new[] { source }, "文件", true, context, CancellationToken.None).OtherCategoryContent == 1,
+                        "legacy binary record lost unrestricted reuse");
+                    batch.Resource = true; batch.Category = "文档";
+                    batch.Items[0].State = FileImport.Linked; batch.Items[0].Reference = true; batch.Items[0].Target = target;
+                    AppConfig config = new AppConfig();
+                    using (MainForm form = new MainForm(config))
+                    {
+                        System.Reflection.MethodInfo commit = typeof(MainForm).GetMethod("CommitImport",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        Check(!(bool)commit.Invoke(form, new object[] { batch }) && config.AddedItems.Count == 0, "invalid target committed");
+                    }
+                });
+                Test("stale registered target does not replace a document during preparation", delegate
+                {
+                    ImportBatch fixture = Batch(ImportOperation.Copy, "source.txt", "wrong.jpg");
+                    string source = fixture.Items[0].Source, registered = fixture.Items[1].Source;
+                    string store = Path.GetDirectoryName(fixture.Items[0].Target);
+                    Func<List<string>, Dictionary<string, string>> lookup = delegate { return new Dictionary<string, string> { { source, registered } }; };
+                    using (MainForm form = new MainForm(new AppConfig { ResourceStorePath = store, ManageRootPath = store }))
+                    {
+                        System.Reflection.MethodInfo prepare = typeof(MainForm).GetMethod("PrepareImportBatchMultiStore",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        foreach (string candidate in new[] { registered, Path.Combine(store, "folder") })
+                        {
+                            registered = candidate;
+                            if (!File.Exists(registered)) Directory.CreateDirectory(registered);
+                            ImportBatch prepared = (ImportBatch)prepare.Invoke(form, new object[] { new[] { source }, ImportOperation.Copy,
+                                "文档", null, true, (uint)0, store, store, lookup, new Func<string, bool>(delegate { return false; }), new List<string> { store } });
+                            ImportItem item = prepared.Items.Single();
+                            Check(item.State == FileImport.Waiting && !item.Reference && item.Source == source && !item.Folder, "stale mapping used: " + candidate);
+                        }
+                    }
+                });
                 Test("same-category content reuses target and can be kept explicitly", delegate
                 {
                     string dir = Path.Combine(root, "dup-reuse-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "existing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string target = Path.Combine(dir, "existing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     File.WriteAllBytes(target, new byte[] { 7, 8, 9, 10 });
                     File.Copy(target, source);
                     List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { RecordId = 1, Path = target, Category = "照片", IsResource = true } };
                     ImportBatch reuse = new ImportBatch { Category = "照片", Resource = true, Operation = ImportOperation.Move };
-                    reuse.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.bin") });
+                    reuse.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.jpg") });
                     ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = entries };
                     ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(new[] { source }, "照片", true, context, CancellationToken.None);
                     Check(report.SameCategoryContent == 1 && report.Findings[0].CanKeep, "same-category content not found");
@@ -1114,17 +1228,34 @@ namespace AppManager
                     finding.Keep = true;
                     ImportDuplicateDecision keep = ImportDuplicateDecision.FromReport(report);
                     ImportBatch kept = new ImportBatch { Category = "照片", Resource = true, Operation = ImportOperation.Move };
-                    kept.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.bin") });
+                    kept.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.jpg") });
                     Check(ImportDuplicateInspector.InspectAndApply(kept, new[] { source }, "照片", true,
                         new ImportDuplicateContext { MemoryEntries = entries, Decision = keep }, CancellationToken.None), "keep inspection cancelled");
                     Check(!kept.Items[0].Reference && !string.IsNullOrEmpty(kept.Items[0].ExpectedHash), "explicit keep was ignored");
                     Check(File.Exists(source), "explicit keep deleted the source");
                 });
+                Test("document reuse rejects source or destination changes after confirmation", delegate
+                {
+                    foreach (bool changeSource in new[] { false, true })
+                    {
+                        ImportBatch batch = Batch(ImportOperation.Move, "selected.txt");
+                        batch.Resource = true; batch.Category = "文档";
+                        string source = batch.Items[0].Source, target = Path.Combine(Path.GetDirectoryName(source), "known.txt");
+                        File.Copy(source, target);
+                        ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = new[] {
+                            new AddedEntry { Path = target, Category = "文件", IsResource = true } } };
+                        Check(ImportDuplicateInspector.InspectAndApply(batch, new[] { source }, "文档", true, context, CancellationToken.None)
+                            && batch.Items[0].Reference, "reuse was not selected");
+                        File.WriteAllText(changeSource ? source : target, "changed");
+                        Run(batch);
+                        Check(batch.Items[0].State == FileImport.Failed && File.Exists(source) && File.Exists(target), "stale content reused");
+                    }
+                });
                 Test("cross-category content reuses target without keep option", delegate
                 {
                     string dir = Path.Combine(root, "dup-cross-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "video.bin"), source = Path.Combine(dir, "photo.bin");
+                    string target = Path.Combine(dir, "video.jpg"), source = Path.Combine(dir, "photo.png");
                     File.WriteAllBytes(target, new byte[] { 11, 12, 13 });
                     File.Copy(target, source);
                     List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { Path = target, Category = "视频", IsResource = true } };
@@ -1132,7 +1263,7 @@ namespace AppManager
                         new ImportDuplicateContext { MemoryEntries = entries }, CancellationToken.None);
                     Check(report.OtherCategoryContent == 1 && !report.Findings[0].CanKeep, "cross-category reuse/keep mismatch");
                     ImportBatch batch = new ImportBatch { Category = "照片", Resource = true };
-                    batch.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "photo.bin") });
+                    batch.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "photo.png") });
                     Check(ImportDuplicateInspector.InspectAndApply(batch, new[] { source }, "照片", true,
                         new ImportDuplicateContext { MemoryEntries = entries }, CancellationToken.None), "cross-category inspection cancelled");
                     Check(batch.Items[0].Reference && batch.Items[0].Source == target, "cross-category target not reused");
@@ -1142,7 +1273,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-mode-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "software.bin"), source = Path.Combine(dir, "resource.bin");
+                    string target = Path.Combine(dir, "software.jpg"), source = Path.Combine(dir, "resource.jpg");
                     File.WriteAllBytes(target, new byte[] { 21, 22, 23, 24 });
                     File.Copy(target, source);
                     List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { Path = target, Category = "照片", IsResource = false } };
@@ -1174,7 +1305,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-ads-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "existing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string target = Path.Combine(dir, "existing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     File.WriteAllBytes(target, new byte[] { 31, 32, 33 });
                     File.Copy(target, source);
                     WriteStream(source + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3");
@@ -1206,7 +1337,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-missing-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string missing = Path.Combine(dir, "missing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string missing = Path.Combine(dir, "missing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     File.WriteAllBytes(missing, new byte[] { 61, 62, 63 });
                     File.Copy(missing, source);
                     File.Delete(missing);
@@ -1219,7 +1350,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-priority-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string path = Path.Combine(dir, "shared.bin");
+                    string path = Path.Combine(dir, "shared.jpg");
                     File.WriteAllBytes(path, new byte[] { 71, 72, 73 });
                     List<AddedEntry> entries = new List<AddedEntry>
                     {
@@ -1234,13 +1365,13 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-prompt-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "existing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string target = Path.Combine(dir, "existing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     File.WriteAllBytes(target, new byte[] { 81, 82, 83 });
                     File.Copy(target, source);
                     List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { Path = target, Category = "照片", IsResource = true } };
                     int prompts = 0;
                     ImportBatch unreviewed = new ImportBatch { Category = "照片", Resource = true };
-                    unreviewed.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.bin") });
+                    unreviewed.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.jpg") });
                     Check(ImportDuplicateInspector.InspectAndApply(unreviewed, new[] { source }, "照片", true,
                         new ImportDuplicateContext { MemoryEntries = entries, Confirm = delegate { prompts++; return new string[0]; } },
                         CancellationToken.None), "unreviewed inspection cancelled");
@@ -1250,7 +1381,7 @@ namespace AppManager
                         new ImportDuplicateContext { MemoryEntries = entries }, CancellationToken.None);
                     ImportDuplicateDecision decision = ImportDuplicateDecision.FromReport(precheck);
                     ImportBatch reviewed = new ImportBatch { Category = "照片", Resource = true };
-                    reviewed.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.bin") });
+                    reviewed.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.jpg") });
                     Check(ImportDuplicateInspector.InspectAndApply(reviewed, new[] { source }, "照片", true,
                         new ImportDuplicateContext { MemoryEntries = entries, Decision = decision, Confirm = delegate { prompts++; return new string[0]; } },
                         CancellationToken.None), "reviewed inspection cancelled");
@@ -1260,7 +1391,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-unchecked-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "existing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string target = Path.Combine(dir, "existing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     File.WriteAllBytes(target, new byte[] { 61, 62, 63 });
                     File.WriteAllBytes(source, new byte[0]);
                     List<AddedEntry> entries = new List<AddedEntry> { new AddedEntry { Path = target, Category = "照片", IsResource = true } };
@@ -1272,7 +1403,7 @@ namespace AppManager
                     File.WriteAllBytes(source, new byte[] { 61, 62, 63 });
                     int prompts = 0;
                     ImportBatch batch = new ImportBatch { Category = "照片", Resource = true };
-                    batch.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.bin") });
+                    batch.Items.Add(new ImportItem { Source = source, Origin = source, Target = Path.Combine(dir, "dest", "incoming.jpg") });
                     Check(ImportDuplicateInspector.InspectAndApply(batch, new[] { source }, "照片", true,
                         new ImportDuplicateContext { MemoryEntries = entries, Decision = decision,
                             Confirm = delegate { prompts++; return new string[0]; } }, CancellationToken.None), "inspection cancelled");
@@ -1283,7 +1414,7 @@ namespace AppManager
                 {
                     string dir = Path.Combine(root, "dup-quick-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(dir);
-                    string target = Path.Combine(dir, "existing.bin"), source = Path.Combine(dir, "incoming.bin");
+                    string target = Path.Combine(dir, "existing.jpg"), source = Path.Combine(dir, "incoming.jpg");
                     int size = 200 * 1024;
                     byte[] first = new byte[size], second = new byte[size];
                     first[100000] = 1; second[100000] = 2;

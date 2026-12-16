@@ -26,8 +26,7 @@ namespace AppManager.Controls
         private readonly RoundButton saveButton;
         private readonly Font textFont;
         private readonly System.Windows.Forms.Timer renderTimer;
-        private int renderGeneration;
-        private CancellationTokenSource renderCancellation;
+        private readonly PreviewLoader<string> renderer;
         private readonly List<string> paths = new List<string>();
         private int index;
         private Rectangle backRect;
@@ -36,6 +35,8 @@ namespace AppManager.Controls
         private Rectangle infoBarRect;
         private Rectangle markdownTabRect;
         private Rectangle plainTabRect;
+        private enum Button { None, Back, Previous, Next, Markdown, Plain }
+        private Button hovered, pressed;
         private bool loadFailed;
         private bool loading;
         private string failureText = "无法读取此文本";
@@ -52,6 +53,10 @@ namespace AppManager.Controls
         private int editVersion;
         private int renderedVersion = -1;
         private int renderedWidth;
+        private int renderedTwips;
+        private readonly HashSet<int> detachedCopies = new HashSet<int>();
+        internal bool ResolvingEdits { get; private set; }
+        internal string LastSaveIdentity { get; private set; }
 
         /// <summary>当前浏览的文件；无内容时为 null。</summary>
         public string CurrentPath
@@ -90,11 +95,12 @@ namespace AppManager.Controls
             TabStop = true;
             Visible = false;
             loader = new PreviewLoader<TextPreview>(this);
+            renderer = new PreviewLoader<string>(this);
             externalButton = new RoundButton { Text = "外部打开", Accent = false };
             externalButton.Click += delegate
             {
-                if (paths.Count == 0 || !ConfirmLeave("打开外部程序前，是否保存对「{0}」的修改？", false)) return;
-                if (!Launcher.OpenWith(paths[index]))
+                if (!ConfirmLeave("打开外部程序前，是否保存对「{0}」的修改？", false) || CurrentPath == null) return;
+                if (!Launcher.OpenWith(CurrentPath))
                     MessageDialog.Show(this, "无法启动 Windows 打开方式选择器。", "外部打开", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             };
             Controls.Add(externalButton);
@@ -132,13 +138,15 @@ namespace AppManager.Controls
 
             // 窗口拖拽缩放时合并重排：表格/代码块列宽随可用宽度重新渲染
             renderTimer = new System.Windows.Forms.Timer { Interval = 200 };
-            renderTimer.Tick += delegate { renderTimer.Stop(); QueueMarkdownResizeRender(); };
+            renderTimer.Tick += delegate { renderTimer.Stop(); RenderMarkdown(true); };
         }
 
         public void Open(List<string> textPaths, int startIndex)
         {
+            if (ResolvingEdits) return;
             ResolvePendingEdits();
             paths.Clear();
+            detachedCopies.Clear();
             if (textPaths != null) paths.AddRange(textPaths);
             if (paths.Count == 0) { ClosePreview(); RequestClose(); return; }
             index = Math.Min(Math.Max(startIndex, 0), paths.Count - 1);
@@ -156,7 +164,7 @@ namespace AppManager.Controls
         private void RequestResourceContext(Point screen)
         {
             string path = CurrentPath;
-            if (path == null) return;
+            if (path == null || detachedCopies.Contains(index)) return;
             Action<string, Point> handler = ResourceContextRequested;
             if (handler != null) handler(path, screen);
         }
@@ -165,8 +173,10 @@ namespace AppManager.Controls
         {
             loader.Clear();
             renderTimer.Stop();
-            CancelResizeRender();
+            renderer.Clear();
+            ResetButtons();
             loadFailed = false;
+            LastSaveIdentity = null;
             loading = true;
             truncated = false;
             readOnlyReason = null;
@@ -182,18 +192,9 @@ namespace AppManager.Controls
             string path = paths[index];
             markdownFile = MediaRules.IsMarkdown(path);
             LayoutTextBox();
-            // Markdown 预览在后台线程一并生成 RTF，界面线程只负责装入
-            bool render = MarkdownVisible;
-            int width = MarkdownWidth(), twips = MarkdownTwips(width);
             loader.Load(delegate(System.Threading.CancellationToken cancellation)
             {
-                TextPreview preview = TextPreview.Read(path, cancellation);
-                if (render)
-                {
-                    cancellation.ThrowIfCancellationRequested();
-                    preview.RenderedRtf = MarkdownRtf.Render(preview.Content, twips, cancellation);
-                }
-                return preview;
+                return TextPreview.Read(path, cancellation);
             }, delegate(TextPreview preview, Exception error)
             {
                 loading = false;
@@ -209,13 +210,6 @@ namespace AppManager.Controls
                     readOnlyReason = preview.ReadOnlyReason;
                     newline = DetectNewline(preview.Content);
                     savedText = NormalizeNewlines(preview.Content);
-                    if (preview.RenderedRtf != null && MarkdownVisible)
-                    {
-                        markdownBox.Rtf = preview.RenderedRtf;
-                        renderedVersion = editVersion;
-                        renderedWidth = width;
-                    }
-                    preview.RenderedRtf = null;
                     ShowCurrentView();
                 }
                 Invalidate();
@@ -225,10 +219,12 @@ namespace AppManager.Controls
 
         public void ClosePreview()
         {
+            if (ResolvingEdits) return;
             ResolvePendingEdits();
             loader.Clear();
             renderTimer.Stop();
-            CancelResizeRender();
+            renderer.Clear();
+            ResetButtons();
             SetEditorText(string.Empty);
             editorLoaded = false;
             textBox.Visible = false;
@@ -236,7 +232,10 @@ namespace AppManager.Controls
             markdownBox.Visible = false;
             loading = false;
             current = null;
+            savedText = null;
+            LastSaveIdentity = null;
             paths.Clear();
+            detachedCopies.Clear();
             Visible = false;
         }
 
@@ -245,6 +244,9 @@ namespace AppManager.Controls
         private void SetMarkdownView(bool markdown)
         {
             if (!markdownFile || showMarkdown == markdown || current == null) return;
+            renderTimer.Stop();
+            renderer.Clear();
+            loading = false;
             showMarkdown = markdown;
             ShowCurrentView();
             Invalidate();
@@ -258,13 +260,17 @@ namespace AppManager.Controls
             else if (!editorLoaded)
             {
                 SetEditorText(savedText);
+                // RichEdit 会把行分隔符、对象占位符等转成其他字符，字节往返检查无法发现这种变化。
+                if (readOnlyReason == null && NormalizeNewlines(textBox.Text) != savedText)
+                    readOnlyReason = "只读 · 编辑器无法保留部分字符，请外部编辑";
                 // 截断内容保存会丢失后半部分；编码无法无损写回的内容保存会改坏原字节：都只读
                 textBox.ReadOnly = truncated || readOnlyReason != null;
                 editorLoaded = true;
             }
             textBox.Visible = !MarkdownVisible;
-            markdownBox.Visible = MarkdownVisible;
-            if (MarkdownVisible) markdownBox.Focus();
+            markdownBox.Visible = MarkdownVisible && !loading;
+            if (loading) Focus();
+            else if (MarkdownVisible) markdownBox.Focus();
             else textBox.Focus();
         }
 
@@ -273,80 +279,63 @@ namespace AppManager.Controls
         {
             if (!MarkdownVisible || current == null) return;
             int width = MarkdownWidth();
-            if (renderedVersion == editVersion && Math.Abs(width - renderedWidth) < Dpi(24)) return;
-            int firstChar = keepScroll && markdownBox.TextLength > 0 ? markdownBox.GetCharIndexFromPosition(new Point(1, 1)) : 0;
-            markdownBox.Rtf = MarkdownRtf.Render(EditorText(), MarkdownTwips(width));
-            renderedVersion = editVersion;
-            renderedWidth = width;
-            markdownBox.Select(0, 0);
-            if (firstChar > 0)
+            int twips = MarkdownTwips(width);
+            if (renderedVersion == editVersion && width == renderedWidth && twips == renderedTwips)
             {
-                int line = markdownBox.GetLineFromCharIndex(Math.Min(firstChar, markdownBox.TextLength));
-                SendMessage(markdownBox.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)line);
+                renderer.Clear();   // 已恢复原宽度，尚未回写的中间布局也应作废
+                return;
             }
+            int version = editVersion;
+            string text = EditorText();
+            loading = renderedVersion != version;
+            // 首次打开、编辑后切换和窗口重排共用同一条可取消队列，只发布最新版本。
+            renderer.Load(delegate(CancellationToken token) { return MarkdownRtf.Render(text, twips, token); },
+                delegate(string rtf, Exception error)
+                {
+                    if (!MarkdownVisible || current == null || version != editVersion) return;
+                    if (twips != MarkdownTwips(MarkdownWidth())) { RenderMarkdown(keepScroll); return; }
+                    bool opening = loading;
+                    loading = false;
+                    int firstChar = keepScroll && !opening && markdownBox.TextLength > 0
+                        ? markdownBox.GetCharIndexFromPosition(new Point(1, 1)) : 0;
+                    if (error == null)
+                    {
+                        try { markdownBox.Rtf = rtf; }
+                        catch (ArgumentException ex) { error = ex; }
+                    }
+                    if (error != null)
+                    {
+                        Paths.LogError(error);
+                        renderedVersion = -1;
+                        SetMarkdownView(false);
+                        MessageDialog.Show(this, "无法生成 Markdown 预览，已切换到文本。可再次点击 Markdown 重试。",
+                            "文档预览", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    renderedVersion = version;
+                    renderedWidth = width;
+                    renderedTwips = twips;
+                    markdownBox.Visible = true;
+                    if (opening && ContainsFocus) markdownBox.Focus();
+                    markdownBox.Select(0, 0);
+                    if (firstChar > 0)
+                    {
+                        int line = markdownBox.GetLineFromCharIndex(Math.Min(firstChar, markdownBox.TextLength));
+                        SendMessage(markdownBox.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)line);
+                    }
+                    Invalidate();
+                });
         }
 
         private int MarkdownWidth()
         {
-            return Math.Max(Dpi(160), markdownBox.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - Dpi(8));
+            // 固定预留一次滚动条宽度，避免预览装入后滚动条显隐引起反复重排。
+            return Math.Max(Dpi(160), markdownBox.Width - SystemInformation.VerticalScrollBarWidth - Dpi(8));
         }
 
         private int MarkdownTwips(int width)
         {
             return width * 1440 / Math.Max(96, DpiHelper.ForControl(this));
-        }
-
-        /// <summary>窗口尺寸变化后在后台重新渲染 Markdown；旧任务立即取消，UI 线程只负责装入结果。</summary>
-        private void QueueMarkdownResizeRender()
-        {
-            if (!MarkdownVisible || current == null) return;
-            CancelResizeRender();
-            CancellationTokenSource source = new CancellationTokenSource();
-            renderCancellation = source;
-            int generation = ++renderGeneration;
-            int width = MarkdownWidth();
-            int twips = MarkdownTwips(width);
-            string text = EditorText();
-            int version = editVersion;
-            CancellationToken token = source.Token;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                string rtf;
-                try { rtf = MarkdownRtf.Render(text, twips, token); }
-                catch (OperationCanceledException) { return; }
-                catch (Exception ex) { Paths.LogError(ex); return; }
-                try
-                {
-                    BeginInvoke((Action)delegate
-                    {
-                        if (IsDisposed || Disposing || generation != renderGeneration || token.IsCancellationRequested) return;
-                        if (!MarkdownVisible || current == null) return;
-                        int firstChar = markdownBox.TextLength > 0
-                            ? markdownBox.GetCharIndexFromPosition(new Point(1, 1)) : 0;
-                        markdownBox.Rtf = rtf;
-                        renderedVersion = version;
-                        renderedWidth = width;
-                        markdownBox.Select(0, 0);
-                        if (firstChar > 0)
-                        {
-                            int line = markdownBox.GetLineFromCharIndex(Math.Min(firstChar, markdownBox.TextLength));
-                            SendMessage(markdownBox.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)line);
-                        }
-                    });
-                }
-                catch { }
-            });
-        }
-
-        private void CancelResizeRender()
-        {
-            if (renderCancellation != null)
-            {
-                renderCancellation.Cancel();
-                renderCancellation.Dispose();
-                renderCancellation = null;
-            }
-            renderGeneration++;
         }
 
         // ===== 编辑与保存 =====
@@ -367,21 +356,20 @@ namespace AppManager.Controls
         /// <summary>编辑器当前内容，换行统一为 LF；文本框尚未填充时即为已保存内容。</summary>
         private string EditorText()
         {
-            return editorLoaded ? NormalizeNewlines(textBox.Text) : savedText;
+            return editorLoaded && !textBox.ReadOnly ? NormalizeNewlines(textBox.Text) : savedText;
         }
 
         private void OnTextEdited()
         {
-            if (syncing || !editorLoaded) return;
+            if (syncing || !editorLoaded || current == null || textBox.ReadOnly) return;
             editVersion++;
-            // 句柄重建等也会触发 TextChanged：仅内容确实不同才标记为已修改
-            if (!dirty && current != null && EditorText() != savedText)
-            {
-                dirty = true;
-                saveButton.Visible = true;
-                LayoutTextBox();
-                Invalidate();
-            }
+            // 撤销到保存点时恢复干净状态；长度不同时无需取出全文逐字比较。
+            bool changed = textBox.TextLength != savedText.Length || EditorText() != savedText;
+            if (dirty == changed) return;
+            dirty = changed;
+            saveButton.Visible = dirty;
+            LayoutTextBox();
+            Invalidate();
         }
 
         private bool HasUnsavedChanges()
@@ -392,67 +380,129 @@ namespace AppManager.Controls
         /// <summary>Ctrl+S / 保存按钮：按读取时的编码与换行写回原文件。</summary>
         private bool Save()
         {
+            if (ResolvingEdits) return false;
+            ResolvingEdits = true;
+            try { return SaveCurrent(); }
+            finally { ResolvingEdits = false; }
+        }
+
+        private bool SaveCurrent()
+        {
+            LastSaveIdentity = null;
             if (!HasUnsavedChanges())
             {
                 MarkClean();
                 return true;
             }
-            string path = paths[index];
+            TextPreview document = current;
+            int version = editVersion;
+            string path = CurrentPath;
             string text = EditorText();
             try
             {
-                if (File.Exists(path) && File.GetLastWriteTimeUtc(path) != current.LastWriteUtc
-                    && MessageDialog.Show(this, "「" + Path.GetFileName(path) + "」已在外部被修改，保存将覆盖这些修改。是否继续？",
-                        "保存", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
-                    return false;
-                if (current.MixedNewlines && MessageDialog.Show(this, "「" + Path.GetFileName(path) + "」混用了多种换行符，保存后会统一为 "
+                if (document.MixedNewlines && MessageDialog.Show(this, "「" + Path.GetFileName(path) + "」混用了多种换行符，保存后会统一为 "
                         + (newline == "\r\n" ? "CRLF" : newline == "\n" ? "LF" : "CR") + "。是否继续？",
                         "保存", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                     return false;
-                Encoding encoding = current.Encoding ?? new UTF8Encoding(false);
-                string content = text.Replace("\n", newline);
+                Encoding encoding = document.Encoding;
+                TextPreview.FileVersion expected = document.Version;
                 string target = path;
-                if (!File.Exists(path))
+                while (!IsDisposed && current == document && editVersion == version && CurrentPath == path)
                 {
-                    // 原文件已被外部删除/移走：写回必然失败，提供另存为
-                    // 不限扩展名：文本查看器能打开多种文本格式，另存时按用户写的文件名保存
-                    target = PathPickerDialog.Pick(new PathPickerOptions
+                    TextPreview.FileVersion saved;
+                    try { saved = WriteDocument(target, text, newline, encoding, expected); }
+                    catch (TextPreview.ChangedException changed)
                     {
-                        Title = "另存为",
-                        Hint = "原文件已被删除或移走，选一个位置另存；可以在下面改文件名。",
-                        Mode = PathPickerMode.SaveFile,
-                        ConfirmText = "保存",
-                        InitialFolder = Path.GetDirectoryName(path),
-                        FileName = Path.GetFileName(path)
-                    });
-                    if (target == null) return false;
+                        expected = changed.Actual;
+                        if (expected == null)
+                        {
+                            target = PathPickerDialog.Pick(new PathPickerOptions
+                            {
+                                Title = "另存为", Mode = PathPickerMode.SaveFile, ConfirmText = "保存",
+                                Hint = "原文件已被删除或移走，选一个位置另存。之后的编辑将写入新文件。",
+                                InitialFolder = Path.GetDirectoryName(target), FileName = Path.GetFileName(target)
+                            });
+                            if (target == null) return false;
+                        }
+                        else if (MessageDialog.Show(this, "「" + Path.GetFileName(target) + "」已存在或已在外部被修改，是否覆盖此版本？",
+                            "保存", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return false;
+                        continue;
+                    }
+                    catch (EncoderFallbackException)
+                    {
+                        if (encoding.CodePage == Encoding.UTF8.CodePage) throw;
+                        if (MessageDialog.Show(this, "部分字符无法用原编码（" + encoding.EncodingName + "）保存，是否改用 UTF-8 保存？",
+                                "保存", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+                        encoding = new UTF8Encoding(false);
+                        continue;
+                    }
+                    if (saved == null || IsDisposed || current != document || CurrentPath != path) return false;
+                    document.Encoding = encoding;
+                    document.Version = saved;
+                    document.MixedNewlines = false;
+                    savedText = text;
+                    if (target != path)
+                    {
+                        // 另存副本不会自动加入资源库，拒绝把旧条目的右键菜单用于新目标。
+                        paths[index] = target;
+                        detachedCopies.Add(index);
+                        bool isMarkdown = MediaRules.IsMarkdown(target);
+                        if (isMarkdown != markdownFile)
+                        {
+                            renderTimer.Stop();
+                            renderer.Clear();
+                            loading = false;
+                            markdownFile = isMarkdown;
+                            ShowCurrentView();
+                        }
+                    }
+                    else LastSaveIdentity = saved.Identity;
+                    if (version != editVersion) return false;
+                    MarkClean();
+                    return true;
                 }
-                try { TextPreview.Write(target, content, encoding); }
-                catch (EncoderFallbackException)
-                {
-                    if (MessageDialog.Show(this, "部分字符无法用原编码（" + encoding.EncodingName + "）保存，是否改用 UTF-8 保存？",
-                            "保存", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                        return false;
-                    encoding = new UTF8Encoding(false);
-                    TextPreview.Write(target, content, encoding);
-                }
-                current.Encoding = encoding;
-                current.MixedNewlines = false;
-                if (target == path) current.LastWriteUtc = File.GetLastWriteTimeUtc(path);
-                savedText = text;
-                MarkClean();
-                return true;
+                return false;
             }
+            catch (OperationCanceledException) { return false; }
             catch (Exception ex)
             {
                 if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException
-                    || ex is NotSupportedException || ex is System.Security.SecurityException)) throw;
+                    || ex is NotSupportedException || ex is System.Security.SecurityException || ex is System.ComponentModel.Win32Exception)) throw;
                 MessageDialog.Show(this, "保存失败：" + ex.Message, "保存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
         }
 
-        private void MarkClean()
+        // 保留关闭/改名前必须得到保存结果的调用约定。磁盘工作由后台执行，慢盘时显示可取消的等待窗口。
+        private TextPreview.FileVersion WriteDocument(string target, string text, string lineEnd, Encoding encoding, TextPreview.FileVersion expected)
+        {
+            TextPreview.FileVersion result = null;
+            Exception failure = null;
+            using (CancellationTokenSource cancel = new CancellationTokenSource())
+            using (LocalScanProgressDialog wait = new LocalScanProgressDialog("保存文档", "正在保存…", Path.GetFileName(target), cancel))
+            using (System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = 250 })
+            {
+                wait.Opacity = 0;
+                wait.CancelingText = "正在等待本次写入安全结束…";
+                delay.Tick += delegate { delay.Stop(); wait.Opacity = 1; };
+                CancellationToken token = cancel.Token;
+                wait.Shown += delegate
+                {
+                    delay.Start();
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try { result = TextPreview.WriteChecked(target, text.Replace("\n", lineEnd), encoding, expected, token); }
+                        catch (Exception ex) { failure = ex; }
+                        finally { wait.Finish(); }
+                    });
+                };
+                wait.ShowDialog(FindForm());
+                if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                return result;
+            }
+        }
+
+        internal void MarkClean()
         {
             dirty = false;
             saveButton.Visible = false;
@@ -461,9 +511,9 @@ namespace AppManager.Controls
         }
 
         /// <summary>离开当前文件前处理未保存的修改；返回 false 表示用户选择取消。</summary>
-        public bool ConfirmLeave()
+        public bool ConfirmLeave(bool discardOnNo = true)
         {
-            return ConfirmLeave("是否保存对「{0}」的修改？", true);
+            return ConfirmLeave("是否保存对「{0}」的修改？", discardOnNo);
         }
 
         /// <summary>
@@ -472,13 +522,20 @@ namespace AppManager.Controls
         /// </summary>
         private bool ConfirmLeave(string format, bool discardOnNo)
         {
+            if (ResolvingEdits) return false;
+            LastSaveIdentity = null;
             if (!HasUnsavedChanges()) return true;
-            DialogResult result = MessageDialog.Show(this, string.Format(format, Path.GetFileName(paths[index])), "文本",
-                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (result == DialogResult.Yes) return Save();
-            if (result != DialogResult.No) return false;
-            if (discardOnNo) MarkClean();
-            return true;
+            ResolvingEdits = true;
+            try
+            {
+                DialogResult result = MessageDialog.Show(this, string.Format(format, Path.GetFileName(CurrentPath)), "文本",
+                    MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (result == DialogResult.Yes) return SaveCurrent();
+                if (result != DialogResult.No) return false;
+                if (discardOnNo) MarkClean();
+                return true;
+            }
+            finally { ResolvingEdits = false; }
         }
 
         /// <summary>
@@ -488,17 +545,24 @@ namespace AppManager.Controls
         private void ResolvePendingEdits()
         {
             if (!HasUnsavedChanges()) return;
-            if (MessageDialog.Show(this, "是否保存对「" + Path.GetFileName(paths[index]) + "」的修改？", "文本",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            ResolvingEdits = true;
+            try
             {
-                // 这里无法取消离开，“取消”实为丢弃修改：按钮直接写明“放弃修改”，避免误点。
-                while (!Save())
+                if (MessageDialog.Show(this, "是否保存对「" + Path.GetFileName(CurrentPath) + "」的修改？", "文本",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                // 强制离开无法取消，Esc 或关闭弹窗不能代替用户明确放弃修改。
+                while (!IsDisposed && !SaveCurrent())
                 {
-                    if (!ConfirmDialog.Show("修改没有保存", "点「重试」再次保存；点「放弃修改」将丢弃这些修改。", "重试", "放弃修改"))
-                        break;
+                    using (MessageForm prompt = new MessageForm("修改没有保存", "请重试保存，或放弃本次修改。",
+                        new[] { "重试", "放弃修改" }, new[] { DialogResult.Retry, DialogResult.No },
+                        0, DialogResult.None, MessageBoxIcon.Warning, 1))
+                    {
+                        ConfirmDialog.ShowModal(prompt, FindForm());
+                        if (prompt.Result != DialogResult.Retry) break;
+                    }
                 }
             }
-            dirty = false;
+            finally { ResolvingEdits = false; dirty = false; }
         }
 
         private static string NormalizeNewlines(string text)
@@ -561,7 +625,7 @@ namespace AppManager.Controls
 
         private void LayoutChrome()
         {
-            backRect = new Rectangle(ChromePad, 6, Dpi(76), TopBarH - 12);
+            backRect = new Rectangle(ChromePad, Dpi(6), Dpi(76), Dpi(30));
             int infoTop = Height - InfoBarH;
             infoBarRect = new Rectangle(0, infoTop, Width, InfoBarH);
             int pillW = PillBtnW * 2;
@@ -593,7 +657,7 @@ namespace AppManager.Controls
 
         private void DrawTopBar(Graphics g)
         {
-            Draw.DrawBackButton(g, backRect, false, false, DpiHelper.ForControl(this));
+            Draw.DrawBackButton(g, backRect, hovered == Button.Back, pressed == Button.Back, DpiHelper.ForControl(this));
             DrawViewSwitch(g);
         }
 
@@ -623,8 +687,8 @@ namespace AppManager.Controls
             Draw.DrawShadow(g, pill, PillH / 2, 0.8f);
             using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
                 Draw.FillRoundedRect(g, b, pill, PillH / 2);
-            DrawButtonBackground(g, prevRect, false);
-            DrawButtonBackground(g, nextRect, false);
+            DrawButtonBackground(g, prevRect, Button.Previous);
+            DrawButtonBackground(g, nextRect, Button.Next);
             DrawChevron(g, prevRect, true);
             DrawChevron(g, nextRect, false);
         }
@@ -650,11 +714,12 @@ namespace AppManager.Controls
             }
         }
 
-        private static void DrawButtonBackground(Graphics g, Rectangle r, bool active)
+        private void DrawButtonBackground(Graphics g, Rectangle r, Button button)
         {
-            if (!active) return;
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(20, 0, 0, 0)))
-                Draw.FillRoundedRect(g, b, r, 8);
+            if (hovered != button && pressed != button) return;
+            r.Inflate(-Dpi(3), -Dpi(3));
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(pressed == button ? 60 : 34, Color.White)))
+                Draw.FillRoundedRect(g, b, r, r.Height / 2);
         }
 
         private void DrawInfoBar(Graphics g)
@@ -667,37 +732,101 @@ namespace AppManager.Controls
             Rectangle nameR = new Rectangle(infoBarRect.X + pad, infoBarRect.Y,
                 Math.Max(0, countR.Left - Dpi(12) - (infoBarRect.X + pad)), infoBarRect.Height);
             string name = paths.Count > 0 && index < paths.Count ? Path.GetFileName(paths[index]) : string.Empty;
-            if (dirty) name += " · 已修改（Ctrl+S 保存）";
-            if (readOnlyReason != null) name += " · " + readOnlyReason;
-            else if (truncated) name += " · 仅预览前 256K 字符，完整内容请外部打开";
+            string status = dirty ? "已修改 · Ctrl+S 保存" : readOnlyReason;
+            if (!string.IsNullOrEmpty(status))
+            {
+                int gap = Dpi(10), inset = Dpi(9);
+                int width = Math.Min(Math.Max(0, nameR.Width - Dpi(80)),
+                    TextRenderer.MeasureText(g, status, Theme.CaptionFont).Width + 2 * inset);
+                Rectangle badge = new Rectangle(nameR.Right - width, nameR.Y + (nameR.Height - Dpi(24)) / 2, width, Dpi(24));
+                nameR.Width = Math.Max(0, nameR.Width - width - gap);
+                if (width > 2 * inset)
+                {
+                    using (SolidBrush fill = new SolidBrush(dirty ? Theme.SelectionBg : Theme.WarningBg))
+                        Draw.FillRoundedRect(g, fill, badge, Dpi(Theme.RadiusControl));
+                    badge.Inflate(-inset, 0);
+                    TextRenderer.DrawText(g, status, Theme.CaptionFont, badge, dirty ? Theme.AccentText : Color.FromArgb(169, 84, 0),
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                }
+            }
             TextRenderer.DrawText(g, name, Theme.BodyFont, nameR, Theme.TextPrimary,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, (index + 1) + " / " + paths.Count, Theme.CaptionFont, countR, Theme.TextSecondary,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
 
         // ===== 交互 =====
 
+        private Button HitButton(Point point)
+        {
+            if (backRect.Contains(point)) return Button.Back;
+            if (paths.Count > 1 && prevRect.Contains(point)) return Button.Previous;
+            if (paths.Count > 1 && nextRect.Contains(point)) return Button.Next;
+            if (markdownTabRect.Contains(point)) return Button.Markdown;
+            if (plainTabRect.Contains(point)) return Button.Plain;
+            return Button.None;
+        }
+
+        private void ResetButtons()
+        {
+            pressed = hovered = Button.None;
+            Capture = false;
+            Cursor = Cursors.Default;
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Right)
             {
+                ResetButtons();
                 RequestResourceContext(PointToScreen(e.Location));
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
-            if (backRect.Contains(e.Location)) { if (ConfirmLeave()) RequestClose(); return; }
-            if (prevRect.Contains(e.Location)) { Step(-1); return; }
-            if (nextRect.Contains(e.Location)) { Step(1); return; }
-            if (markdownTabRect.Contains(e.Location)) { SetMarkdownView(true); return; }
-            if (plainTabRect.Contains(e.Location)) { SetMarkdownView(false); return; }
+            pressed = HitButton(e.Location);
+            if (pressed != Button.None) { Capture = true; Invalidate(); }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left || pressed == Button.None) return;
+            Button button = pressed;
+            pressed = Button.None;
+            Capture = false;
+            Invalidate();
+            if (HitButton(e.Location) != button) return;
+            switch (button)
+            {
+                case Button.Back: if (ConfirmLeave()) RequestClose(); break;
+                case Button.Previous: Step(-1); break;
+                case Button.Next: Step(1); break;
+                case Button.Markdown: SetMarkdownView(true); break;
+                case Button.Plain: SetMarkdownView(false); break;
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && pressed != Button.None) { pressed = Button.None; Invalidate(); }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            Cursor = markdownTabRect.Contains(e.Location) || plainTabRect.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+            Button hit = HitButton(e.Location);
+            if (hovered == hit) return;
+            hovered = hit;
+            Cursor = hit == Button.None ? Cursors.Default : Cursors.Hand;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hovered != Button.None) { hovered = Button.None; Cursor = Cursors.Default; Invalidate(); }
         }
 
         private void Step(int delta)
@@ -731,11 +860,11 @@ namespace AppManager.Controls
             if (disposing)
             {
                 loader.Dispose();
+                renderer.Dispose();
                 renderTimer.Dispose();
                 if (textBox != null) textBox.Dispose();
                 if (markdownBox != null) markdownBox.Dispose();
                 textFont.Dispose();
-                CancelResizeRender();
             }
             base.Dispose(disposing);
         }

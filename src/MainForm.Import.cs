@@ -689,12 +689,12 @@ namespace AppManager
                 {
                     string source = Path.GetFullPath(path), origin = source;
                     if (!seen.Add(source)) continue;
+                    if (resource) FileImport.EnsureNoLinks(origin);
+                    bool folder = Directory.Exists(origin);
                     string registered;
-                    bool known = knownPaths.TryGetValue(source, out registered);
+                    bool known = knownPaths.TryGetValue(origin, out registered)
+                        && ImportDuplicateInspector.CanReusePath(registered, folder, category, resource);
                     if (known) source = registered;
-                    if (known && !File.Exists(source) && !Directory.Exists(source))
-                    { known = false; source = origin; }
-                    bool folder = Directory.Exists(source);
                     string dir = folder ? folderDir : fileDir;
                     bool reference = (!resource && !folder && IsSoftwareFile(source)) || known
                         || (resource ? ResourceStore.IsUnderAny(knownRoots, source) : FileImport.Within(dir, source));
@@ -837,6 +837,11 @@ namespace AppManager
             List<string> categories = new List<string>();
             List<string> exclusions = new List<string>();
             List<ImportItem> committed = batch.Items.Where(i => i.State == FileImport.Copied || i.State == FileImport.Linked).ToList();
+            if (batch.Resource && committed.Any(i => !MediaRules.FitsCategory(batch.Category, i.Target, i.Folder)))
+            {
+                batch.Error = "入库目标的文件类型不符合目标分类。";
+                return false;
+            }
             Dictionary<string, List<AddedEntry>> knownTargets = AddedIndexLookups(committed.Select(i => i.Target));
             foreach (ImportItem item in committed)
             {
