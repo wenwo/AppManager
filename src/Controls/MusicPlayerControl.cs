@@ -94,13 +94,23 @@ namespace AppManager.Controls
         /// <summary>文件改名或移动后更新播放列表里的路径；不打断正在播放的曲目。</summary>
         public void RebasePath(string oldPath, string newPath)
         {
-            if (session == null) return;
-            session.RebasePath(oldPath, newPath);
-            // 非当前曲目改名不会触发 TrackChanged，必须主动刷新快照和匹配结果。
+            if (session != null) session.RebasePath(oldPath, newPath);
+        }
+
+        // 主列表和迷你播放器都能换入新歌单。只在换入时清空筛选，切歌、改名保留搜索词。
+        private void Session_PlaylistOpened()
+        {
+            queueFilter = "";
+            queueSearchForceVisible = false;
+            if (!string.IsNullOrEmpty(queueSearch.Text)) queueSearch.Text = "";
+            queueFirst = 0;
+            hover = pressed = -1;
+        }
+
+        private void Session_PlaylistPathsChanged()
+        {
             paths = session.PathsSnapshot();
-            index = session.Index;
             RebuildVisibleIndices(false);
-            Invalidate();
         }
 
         internal void AttachSession(MusicPlaybackSession value)
@@ -128,6 +138,8 @@ namespace AppManager.Controls
             if (session == null) return;
             session.StateChanged += Session_StateChanged;
             session.TrackChanged += Session_TrackChanged;
+            session.PlaylistOpened += Session_PlaylistOpened;
+            session.PlaylistPathsChanged += Session_PlaylistPathsChanged;
             session.PlaybackStarting += Session_PlaybackStarting;
         }
 
@@ -136,6 +148,8 @@ namespace AppManager.Controls
             if (session == null) return;
             session.StateChanged -= Session_StateChanged;
             session.TrackChanged -= Session_TrackChanged;
+            session.PlaylistOpened -= Session_PlaylistOpened;
+            session.PlaylistPathsChanged -= Session_PlaylistPathsChanged;
             session.PlaybackStarting -= Session_PlaybackStarting;
             if (ownsSession) session.Dispose();
             session = null;
@@ -205,20 +219,9 @@ namespace AppManager.Controls
             List<string> songs = audioPaths ?? new List<string>();
             if (songs.Count == 0) { RequestClose(); return; }
             queueVisible = false;
-            queueFilter = "";
-            queueSearchForceVisible = false;
-            if (!string.IsNullOrEmpty(queueSearch.Text)) queueSearch.Text = "";
-            EndQueueScrollDrag();
-            queueScrollHot = false;
-            visibleIndices.Clear();
-            queueFirst = 0;
-            hover = pressed = -1;
             Visible = true;
             Focus();
             EnsureSession().Open(songs, startIndex, startPosition, startPaused);
-            paths = session.PathsSnapshot();
-            index = session.Index;
-            RebuildVisibleIndices(true);
             int currentRow = visibleIndices.IndexOf(index);
             if (currentRow >= 0) queueFirst = Math.Max(0, currentRow - 4);
             ClampQueueFirst();
@@ -304,27 +307,45 @@ namespace AppManager.Controls
         {
             int width = Math.Max(320, ClientSize.Width);
             int height = Math.Max(300, ClientSize.Height);
-            backRect = new Rectangle(16, 8, Math.Max(86, DpiHelper.Scale(76, DpiHelper.ForControl(this))), 34);   // 宽度随缩放：字变大后「返回」不被截断
+            int dpi = DpiHelper.ForControl(this);
+            backRect = new Rectangle(16, 8, Math.Max(86, DpiHelper.Scale(76, dpi)), 34);
             playerCard = new Rectangle(16, height - 118, width - 32, 102);
             mainCard = new Rectangle(16, 48, width - 32, Math.Max(150, playerCard.Top - 60));
-            int leftWidth = Math.Max(230, (int)(mainCard.Width * 0.40));
+            int leftWidth = Math.Min(mainCard.Width - 180, Math.Max(230, (int)(mainCard.Width * 0.40)));
             contentRect = new Rectangle(mainCard.X + leftWidth, mainCard.Y + 56,
                 Math.Max(160, mainCard.Width - leftWidth - 20), Math.Max(80, mainCard.Height - 72));
-            lyricTabRect = new Rectangle(contentRect.Right - 166, mainCard.Y + 14, 76, 30);
-            queueTabRect = new Rectangle(contentRect.Right - 86, mainCard.Y + 14, 86, 30);
-            int coverSize = Math.Max(96, Math.Min(300, Math.Min(leftWidth - 64, mainCard.Height - 112)));
+            int lyricWidth = Math.Min(contentRect.Width / 3, DpiHelper.Scale(68, dpi));
+            int queueWidth = Math.Min(contentRect.Width - lyricWidth - 4, DpiHelper.Scale(112, dpi));
+            int tabHeight = Math.Min(42, DpiHelper.Scale(30, dpi));
+            queueTabRect = new Rectangle(contentRect.Right - queueWidth, mainCard.Y + (56 - tabHeight) / 2, queueWidth, tabHeight);
+            lyricTabRect = new Rectangle(queueTabRect.X - lyricWidth - 4, queueTabRect.Y, lyricWidth, tabHeight);
+            int coverSize = Math.Max(64, Math.Min(300, Math.Min(leftWidth - Math.Min(64, leftWidth / 3), mainCard.Height - 112)));
             coverRect = new Rectangle(mainCard.X + (leftWidth - coverSize) / 2, mainCard.Y + 24, coverSize, coverSize);
-            seekRect = new Rectangle(playerCard.X + 82, playerCard.Y + 10, playerCard.Width - 164, 18);
-            int center = playerCard.X + (int)(playerCard.Width * 0.46);
-            playRect = new Rectangle(center - 23, playerCard.Y + 44, 46, 46);
-            previousRect = new Rectangle(center - 91, playerCard.Y + 49, 40, 36);
-            nextRect = new Rectangle(center + 51, playerCard.Y + 49, 40, 36);
-            songRect = new Rectangle(playerCard.X + 22, playerCard.Y + 49, (int)(playerCard.Width * 0.26), 36);
-            volumeRect = new Rectangle(playerCard.Right - 102, playerCard.Y + 59, 74, 16);
-            muteRect = new Rectangle(playerCard.Right - 140, playerCard.Y + 49, 32, 36);
-            int modeWidth = playerCard.Width < 620 ? 42 : 104;
-            modeRect = new Rectangle(muteRect.Left - modeWidth - 10, playerCard.Y + 49, modeWidth, 36);
+            int timeInset = Math.Min(playerCard.Width / 3, 24 + DpiHelper.Scale(duration >= 60000 ? 64 : 58, dpi));
+            seekRect = new Rectangle(playerCard.X + timeInset, playerCard.Y + 10, playerCard.Width - 2 * timeInset, 18);
+            LayoutTransport(dpi);
             LayoutQueueSearch();
+        }
+
+        private void LayoutTransport(int dpi)
+        {
+            bool compact = playerCard.Width < 500;
+            int volumeWidth = compact ? 40 : 74;
+            volumeRect = new Rectangle(playerCard.Right - volumeWidth - (compact ? 8 : 28), playerCard.Y + 59, volumeWidth, 16);
+            muteRect = new Rectangle(volumeRect.Left - 38, playerCard.Y + 49, 32, 36);
+            int halfSpan = compact ? 68 : 91;
+            int center = playerCard.X + (int)(playerCard.Width * 0.46);
+            int modeRight = muteRect.Left - (compact ? 4 : 10);
+            int modeWidth = 32 + DpiHelper.Scale(64, dpi);
+            if (modeRight - modeWidth < center + halfSpan + 8) modeWidth = 42;
+            modeRect = new Rectangle(modeRight - modeWidth, playerCard.Y + 49, modeWidth, 36);
+            center = Math.Min(center, modeRect.Left - 8 - halfSpan);
+            playRect = new Rectangle(center - 23, playerCard.Y + 44, 46, 46);
+            previousRect = new Rectangle(center - halfSpan, playerCard.Y + 49, 40, 36);
+            nextRect = new Rectangle(center + halfSpan - 40, playerCard.Y + 49, 40, 36);
+            int songLeft = playerCard.X + (compact ? 8 : 22);
+            int songWidth = Math.Min((int)(playerCard.Width * 0.26), previousRect.Left - songLeft - 8);
+            songRect = songWidth < 32 ? Rectangle.Empty : new Rectangle(songLeft, playerCard.Y + 49, songWidth, 36);
         }
 
         private void LayoutQueueSearch()
@@ -361,7 +382,7 @@ namespace AppManager.Controls
             {
                 string count = HasQueueFilter
                     ? "匹配 " + visibleIndices.Count + " / " + paths.Count
-                    : (Math.Max(0, index) + 1) + " / " + paths.Count;
+                    : (paths.Count == 0 ? 0 : index + 1) + " / " + paths.Count;
                 TextRenderer.DrawText(g, count, Theme.CaptionFont,
                     new Rectangle(Width - 146, 8, 130, 34), Theme.TextSecondary,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
@@ -377,9 +398,9 @@ namespace AppManager.Controls
             string title = track == null ? (session == null ? "" : session.CurrentTitle) : track.Title;
             string artist = track == null ? "未知艺术家" : track.Artist + "  ·  " + track.Album;
             TextRenderer.DrawText(g, title, Theme.FontOf(13F, FontStyle.Bold), new Rectangle(left, top, right - left, 28),
-                Theme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+                Theme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             TextRenderer.DrawText(g, artist, Theme.CaptionFont, new Rectangle(left, top + 28, right - left, 22),
-                Theme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+                Theme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (failure != "") TextRenderer.DrawText(g, failure, Theme.CaptionFont,
                 new Rectangle(left, top + 50, right - left, 24), Theme.DeleteRed, TextFormatFlags.HorizontalCenter);
         }
@@ -471,16 +492,17 @@ namespace AppManager.Controls
                 queueTabRect.Right - lyricTabRect.X, lyricTabRect.Height);
             using (Brush brush = new SolidBrush(Theme.SearchBg))
                 Draw.FillRoundedRect(g, brush, strip, 8);
-            DrawTab(g, lyricTabRect, "歌词", !queueVisible);
-            DrawTab(g, queueTabRect, "播放列表 " + paths.Count, queueVisible);
+            DrawTab(g, lyricTabRect, "歌词", !queueVisible, 6);
+            DrawTab(g, queueTabRect, "播放列表 " + paths.Count, queueVisible, 7);
         }
 
-        private static void DrawTab(Graphics g, Rectangle rect, string text, bool selected)
+        private void DrawTab(Graphics g, Rectangle rect, string text, bool selected, int action)
         {
-            if (selected) using (Brush brush = new SolidBrush(Color.White))
+            if (selected || hover == action || pressed == action)
+                using (Brush brush = new SolidBrush(pressed == action ? Theme.SelectionBg : selected ? Theme.Card : Theme.RowHover))
                 Draw.FillRoundedRect(g, brush, Rectangle.Inflate(rect, -2, -2), 6);
-            TextRenderer.DrawText(g, text, Theme.CaptionFont, rect, selected ? Theme.AccentText : Theme.TextSecondary,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, text, Theme.CaptionFont, rect, selected || hover == action ? Theme.AccentText : Theme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
 
         private void DrawLyrics(Graphics g)
@@ -495,7 +517,7 @@ namespace AppManager.Controls
                     ? track.Lyrics : "暂无歌词\n\n将同名 .lrc 文件放在音乐旁\n即可显示同步歌词";
                 TextRenderer.DrawText(g, message, Theme.FontOf(10.5F), clip, Theme.TextTertiary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
-                    | TextFormatFlags.PreserveGraphicsClipping);
+                    | TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix);
                 g.Restore(state);
                 return;
             }
@@ -513,7 +535,7 @@ namespace AppManager.Controls
                 TextRenderer.DrawText(g, text, i == active ? Theme.FontOf(12F, FontStyle.Bold) : Theme.FontOf(10F), row,
                     i == active ? Theme.AccentText : Theme.TextTertiary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
-                    | TextFormatFlags.PreserveGraphicsClipping);
+                    | TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix);
             }
             g.Restore(state);
         }
@@ -522,7 +544,7 @@ namespace AppManager.Controls
         {
             DrawTabs(g);
             int rowHeight = QueueRowHeight;
-            int visible = Math.Max(1, contentRect.Height / rowHeight);
+            int visible = QueueVisibleRows;
             ClampQueueFirst();
             GraphicsState state = g.Save();
             g.SetClip(contentRect);
@@ -534,21 +556,22 @@ namespace AppManager.Controls
             }
             else
             {
+                int numberWidth = DpiHelper.Scale(Math.Max(30, paths.Count.ToString().Length * 8 + 4), DpiHelper.ForControl(this));
                 for (int row = 0; row < visible && queueFirst + row < visibleIndices.Count; row++)
                 {
                     int item = visibleIndices[queueFirst + row];
                     Rectangle rect = new Rectangle(contentRect.X + 4, contentRect.Y + row * rowHeight, contentRect.Width - 8, rowHeight - 4);
                     if (item == index) using (Brush brush = new SolidBrush(Theme.SelectionBg)) Draw.FillRoundedRect(g, brush, rect, 8);
                     else if (hover == 100 + item) using (Brush brush = new SolidBrush(Theme.CardHover)) Draw.FillRoundedRect(g, brush, rect, 8);
-                    Rectangle numberRect = new Rectangle(rect.X + 4, rect.Y, 30, rect.Height);
+                    Rectangle numberRect = new Rectangle(rect.X + 4, rect.Y, numberWidth, rect.Height);
                     if (item == index && playing) DrawEqualizer(g, numberRect);
                     else TextRenderer.DrawText(g, (item + 1).ToString("00"), Theme.CaptionFont, numberRect,
-                        item == index ? Theme.AccentText : Theme.TextTertiary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        item == index ? Theme.AccentText : Theme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                     string name = item == index && track != null ? track.Title : Path.GetFileNameWithoutExtension(paths[item]);
                     TextRenderer.DrawText(g, name, item == index ? Theme.ButtonFont : Theme.BodyFont,
-                        new Rectangle(rect.X + 38, rect.Y, rect.Width - 44, rect.Height),
+                        new Rectangle(numberRect.Right + 4, rect.Y, rect.Width - numberWidth - 14, rect.Height),
                         item == index ? Theme.AccentText : Theme.TextPrimary,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 }
             }
             g.Restore(state);
@@ -569,21 +592,24 @@ namespace AppManager.Controls
         {
             string elapsed = FormatTime(position);
             string total = FormatTime(duration);
-            TextRenderer.DrawText(g, elapsed, Theme.CaptionFont, new Rectangle(playerCard.X + 18, playerCard.Y + 6, 58, 24),
-                Theme.TextSecondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
-            TextRenderer.DrawText(g, total, Theme.CaptionFont, new Rectangle(playerCard.Right - 76, playerCard.Y + 6, 58, 24),
-                Theme.TextSecondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+            int timeWidth = seekRect.Left - playerCard.Left - 24;
+            TextFormatFlags timeFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            TextRenderer.DrawText(g, elapsed, Theme.CaptionFont, new Rectangle(playerCard.X + 14, playerCard.Y + 1, timeWidth, 36),
+                Theme.TextSecondary, timeFlags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, total, Theme.CaptionFont, new Rectangle(seekRect.Right + 10, playerCard.Y + 1, timeWidth, 36),
+                Theme.TextSecondary, timeFlags | TextFormatFlags.Left);
             DrawSlider(g, seekRect, duration > 0 ? position / duration : 0, Theme.Accent);
             DrawCurrentSong(g);
             DrawButtonBackground(g, modeRect, 0, 8);
             int modeIconX = modeRect.Width < 60 ? modeRect.X + (modeRect.Width - 20) / 2 : modeRect.X + 5;
             DrawMode(g, new Rectangle(modeIconX, modeRect.Y + 8, 20, 20));
             if (modeRect.Width >= 60)
-                TextRenderer.DrawText(g, ModeText(), Theme.CaptionFont, new Rectangle(modeRect.X + 27, modeRect.Y, 74, modeRect.Height),
+                TextRenderer.DrawText(g, ModeText(), Theme.CaptionFont, new Rectangle(modeRect.X + 27, modeRect.Y, modeRect.Width - 29, modeRect.Height),
                     Theme.TextSecondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             DrawButtonBackground(g, previousRect, 1, 8);
             DrawPreviousNext(g, previousRect, false);
-            using (Brush brush = new SolidBrush(hover == 2 ? Theme.AccentHover : Theme.Accent)) g.FillEllipse(brush, playRect);
+            using (Brush brush = new SolidBrush(pressed == 2 ? Theme.AccentPressed : hover == 2 ? Theme.AccentHover : Theme.Accent))
+                g.FillEllipse(brush, playRect);
             if (playing)
             {
                 using (Brush brush = new SolidBrush(Color.White))
@@ -604,22 +630,21 @@ namespace AppManager.Controls
 
         private void DrawCurrentSong(Graphics g)
         {
+            if (songRect.IsEmpty) return;
             string title = track == null ? (session == null ? "" : session.CurrentTitle) : track.Title;
             Font font = Theme.BodyFont;
-            Size measured = TextRenderer.MeasureText(g, title, font, new Size(int.MaxValue, songRect.Height),
-                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix
+                | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping;
+            Size measured = TextRenderer.MeasureText(g, title, font, new Size(int.MaxValue, songRect.Height), flags);
             if (measured.Width <= songRect.Width)
             {
-                TextRenderer.DrawText(g, title, font, songRect, Theme.TextPrimary,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, title, font, songRect, Theme.TextPrimary, flags);
                 return;
             }
             float cycle = measured.Width + 42F;
             float offset = titleScroll % cycle;
             GraphicsState state = g.Save();
             g.SetClip(songRect);
-            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter
-                | TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsClipping;
             for (int copy = 0; copy < 2; copy++)
             {
                 int x = songRect.X + (int)(copy * cycle - offset);
@@ -665,7 +690,7 @@ namespace AppManager.Controls
             {
                 Point[] triangle = { new Point(center - direction * 6, y - 7), new Point(center - direction * 6, y + 7), new Point(center + direction * 4, y) };
                 g.FillPolygon(brush, triangle);
-                g.FillRectangle(brush, next ? center - 8 : center + 6, y - 7, 2, 14);
+                g.FillRectangle(brush, next ? center + 6 : center - 8, y - 7, 2, 14);
             }
         }
 
@@ -673,7 +698,13 @@ namespace AppManager.Controls
         {
             using (Pen pen = new Pen(Theme.IconColor, 1.7F) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
-                if (mode == PlaybackMode.Shuffle)
+                if (mode == PlaybackMode.Sequential)
+                {
+                    for (int i = 0; i < 3; i++) g.DrawLine(pen, rect.X + 2, rect.Y + 5 + i * 5, rect.X + 10, rect.Y + 5 + i * 5);
+                    using (Brush brush = new SolidBrush(Theme.IconColor))
+                        g.FillPolygon(brush, new[] { new Point(rect.X + 13, rect.Y + 6), new Point(rect.X + 19, rect.Y + 10), new Point(rect.X + 13, rect.Y + 14) });
+                }
+                else if (mode == PlaybackMode.Shuffle)
                 {
                     g.DrawLines(pen, new Point[] { new Point(rect.X + 2, rect.Y + 5), new Point(rect.X + 6, rect.Y + 5),
                         new Point(rect.X + 14, rect.Y + 15), new Point(rect.Right - 4, rect.Y + 15) });
@@ -683,6 +714,7 @@ namespace AppManager.Controls
                 else
                 {
                     g.DrawArc(pen, rect.X + 2, rect.Y + 2, 16, 14, 35, 270);
+                    g.DrawLines(pen, new[] { new Point(rect.X + 15, rect.Y + 1), new Point(rect.X + 16, rect.Y + 5), new Point(rect.X + 12, rect.Y + 6) });
                     if (mode == PlaybackMode.RepeatOne)
                     {
                         using (Brush brush = new SolidBrush(Theme.AccentText))
@@ -757,7 +789,7 @@ namespace AppManager.Controls
             {
                 int row = (point.Y - contentRect.Y) / QueueRowHeight;
                 int position = queueFirst + row;
-                if (row >= 0 && position >= 0 && position < visibleIndices.Count)
+                if (row < QueueVisibleRows && position >= 0 && position < visibleIndices.Count)
                     return 100 + visibleIndices[position];
             }
             return -1;
@@ -774,7 +806,7 @@ namespace AppManager.Controls
             if (overScroll != queueScrollHot) { queueScrollHot = overScroll; Invalidate(); }
             int visualHover = overScroll ? -1 : current;
             if (visualHover != hover) { hover = visualHover; Invalidate(); }
-            Cursor = Cursors.Default;
+            Cursor = visualHover >= 0 ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -839,20 +871,23 @@ namespace AppManager.Controls
             base.OnMouseCaptureChanged(e);
             if (!Capture)
             {
+                if (seeking && session != null) position = session.Position;
+                pressed = -1;
                 seeking = volumeDrag = false;
                 if (queueScrollDragging)
                 {
                     queueScrollDragging = false;
                     queueScrollGrabDy = 0;
                     queueScrollHot = false;
-                    Invalidate();
                 }
+                Invalidate();
             }
         }
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
+            if (e.Button != MouseButtons.Left) return;
             int action = HitTest(e.Location);
             if (action < 100) return;
             Session.PlayAt(action - 100);
@@ -974,8 +1009,7 @@ namespace AppManager.Controls
             string filter = (queueFilter ?? "").Trim();
             for (int i = 0; i < paths.Count; i++)
             {
-                string name = Path.GetFileNameWithoutExtension(paths[i] ?? "");
-                if (filter.Length == 0 || name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (filter.Length == 0 || Path.GetFileNameWithoutExtension(paths[i] ?? "").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
                     visibleIndices.Add(i);
             }
             if (resetScroll)
@@ -1102,6 +1136,7 @@ namespace AppManager.Controls
             if (disposing)
             {
                 DetachSession();
+                ClearTrack();
             }
             base.Dispose(disposing);
         }

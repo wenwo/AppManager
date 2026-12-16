@@ -18,6 +18,7 @@ namespace AppManager
         /// <summary>最多记住的曲目数；超出时以当前曲目为中心截取，避免状态文件过大拖慢退出和启动。</summary>
         internal const int MaxTracks = 20000;
         private const int FormatVersion = 1;
+        private static readonly char[] InvalidPathChars = Path.GetInvalidPathChars();
 
         public List<string> Tracks = new List<string>();
         public int Index = -1;
@@ -188,7 +189,7 @@ namespace AppManager
         /// <summary>只接受完整路径的音频文件：状态文件可能被改动，不能把网址、设备路径或其它类型交给播放内核。</summary>
         private static bool IsValidTrackPath(string path)
         {
-            if (string.IsNullOrEmpty(path) || path.IndexOf('\0') >= 0) return false;
+            if (string.IsNullOrEmpty(path) || path.IndexOfAny(InvalidPathChars) >= 0) return false;
             // 设备命名空间（\\.\）和备用数据流（盘符之后再出现冒号）都不是普通音乐文件
             if (path.StartsWith(@"\\.\", StringComparison.Ordinal)) return false;
             string body = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path.Substring(4) : path;

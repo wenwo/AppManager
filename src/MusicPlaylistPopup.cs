@@ -29,6 +29,7 @@ namespace AppManager
         private readonly Label countLabel = new Label();
         private readonly SearchField search = new SearchField();
         private readonly SongList list = new SongList();
+        private readonly MusicPlaybackSession session;
 
         private List<KeyValuePair<string, string>> collections = new List<KeyValuePair<string, string>>();
         private bool anchored;
@@ -53,7 +54,9 @@ namespace AppManager
         /// <summary>第 row 行对应完整歌单里的下标；越界返回 -1。</summary>
         internal int SongIndexAtRow(int row) { return list.SongIndexAtRow(row); }
 
-        internal MusicPlaylistPopup()
+        internal MusicPlaylistPopup() : this(null) { }
+
+        internal MusicPlaylistPopup(MusicPlaybackSession session)
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -84,6 +87,14 @@ namespace AppManager
             Controls.Add(countLabel);
             Controls.Add(search);
             LayoutChildren();
+            this.session = session;
+            if (session != null) session.TrackChanged += UpdateCurrentSong;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && session != null) session.TrackChanged -= UpdateCurrentSong;
+            base.Dispose(disposing);
         }
 
         /// <summary>可切换的集合（键 → 显示名）；菜单据此列出并勾选当前集合。</summary>
@@ -130,11 +141,28 @@ namespace AppManager
             ShowStatus(key, name, "读取失败：" + message);
         }
 
-        /// <summary>换入歌单；currentIndex 是完整歌单里正在播放的那首（-1 表示不在本集合）。</summary>
+        internal void SetSongs(List<string> songs)
+        {
+            SetSongs(songs, CurrentSongIndex(songs));
+        }
+
         internal void SetSongs(List<string> songs, int currentIndex)
         {
             list.SetSongs(songs, currentIndex, search.Text);
             UpdateCount();
+        }
+
+        private int CurrentSongIndex(List<string> songs)
+        {
+            string path = session == null ? null : session.CurrentPath;
+            if (songs == null || string.IsNullOrEmpty(path)) return -1;
+            return songs.FindIndex(delegate(string song) { return string.Equals(song, path, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        private void UpdateCurrentSong()
+        {
+            // 自动切歌只更新高亮，保留用户正在浏览的筛选和滚动位置。
+            list.SetCurrent(CurrentSongIndex(Songs));
         }
 
         /// <summary>按曲名（不含扩展名）不区分大小写包含关键词筛选，返回完整歌单中的下标并保持原顺序。</summary>
@@ -217,9 +245,8 @@ namespace AppManager
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        private void ShowCollectionMenu()
+        private List<MenuWindow.MenuItem> BuildCollectionMenu(int maxRows)
         {
-            if (menuOpen || collections.Count == 0) return;
             List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             foreach (KeyValuePair<string, string> collection in collections)
             {
@@ -235,9 +262,35 @@ namespace AppManager
                 };
                 items.Add(item);
             }
-            MenuWindow menu = new MenuWindow(items, 200);
+            // 菜单超过工作区时保留首项“全部音乐”，其余按原顺序分组，复用现有级联菜单。
+            int groupSize = maxRows;
+            while (items.Count > maxRows)
+            {
+                var groups = new List<MenuWindow.MenuItem> { items[0] };
+                for (int i = 1; i < items.Count; i += maxRows)
+                {
+                    var children = items.GetRange(i, Math.Min(maxRows, items.Count - i));
+                    int first = (groups.Count - 1) * groupSize + 1;
+                    int last = Math.Min(first + groupSize - 1, collections.Count - 1);
+                    groups.Add(new MenuWindow.MenuItem {
+                        Text = first + "–" + last + "  " + collections[first].Value,
+                        Checked = children.Exists(delegate(MenuWindow.MenuItem item) { return item.Checked; }),
+                        SubItems = children
+                    });
+                }
+                items = groups;
+                groupSize *= maxRows;
+            }
+            return items;
+        }
+
+        private void ShowCollectionMenu()
+        {
+            if (menuOpen || collections.Count == 0) return;
             Point anchor = collectionButton.PointToScreen(new Point(0, collectionButton.Height + Dpi(4)));
             Rectangle work = Screen.GetWorkingArea(anchor);
+            int maxRows = Math.Max(2, (work.Height - Dpi(8)) / Dpi(32));
+            MenuWindow menu = new MenuWindow(BuildCollectionMenu(maxRows), 200);
             menu.Location = new Point(Math.Max(work.Left, Math.Min(anchor.X, work.Right - menu.Width)),
                 Math.Max(work.Top, Math.Min(anchor.Y, work.Bottom - menu.Height)));
             menuOpen = true;
@@ -304,6 +357,13 @@ namespace AppManager
                 current = currentIndex;
                 statusText = songs.Count == 0 ? "集合中暂无音乐" : string.Empty;
                 SetFilter(keyword);
+            }
+
+            internal void SetCurrent(int index)
+            {
+                if (current == index) return;
+                current = index;
+                Invalidate();
             }
 
             internal void SetFilter(string keyword)

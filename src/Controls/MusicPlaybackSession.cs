@@ -36,6 +36,8 @@ namespace AppManager.Controls
 
         public event Action StateChanged;
         public event Action TrackChanged;
+        internal event Action PlaylistOpened;
+        internal event Action PlaylistPathsChanged;
         public event Action PlaybackStarting;
 
         public MusicPlaybackSession()
@@ -84,13 +86,10 @@ namespace AppManager.Controls
 
         public void Open(List<string> audioPaths, int startIndex, double startPosition, bool startPaused)
         {
+            if (PlaylistOpened != null) PlaylistOpened();
             if (audioPaths == null || audioPaths.Count == 0)
             {
                 Stop();
-                paths.Clear();
-                index = -1;
-                RaiseTrackChanged();
-                RaiseStateChanged();
                 return;
             }
             paths.Clear();
@@ -129,7 +128,8 @@ namespace AppManager.Controls
             if (engine != null) engine.SetLoopFile(mode == PlaybackMode.RepeatOne);
             // 已收到当前曲 EOF、等 mpv 触发下一首 START_FILE 时，播放列表不能被重排，
             // 否则会把正在切换的项当成旧预排项，导致下标错位或一次跳过两首。
-            if (engine != null && paths.Count > 0 && !ended && !waitingAutoStart)
+            // 首个 START_FILE 还没到时不能预排，否则会把本次手动加载误认成下一首。
+            if (engine != null && loaded && !ended && !waitingAutoStart)
             {
                 ClearQueued();
                 QueueNext();
@@ -187,16 +187,17 @@ namespace AppManager.Controls
             if (engine == null || paths.Count == 0) return;
             if (failure != "") { RestartCurrent(); return; }
             if (ended) { RestartCurrent(); return; }
-            if (!loaded) return;
+            if (!loaded && !loading) return;
             playing = !playing;
             pendingPause = !playing;
             engine.SetPause(!playing);
             if (playing)
             {
                 playbackRequestGeneration++;
-                RaisePlaybackStarting();
+                // START_FILE 还未到达时由它通知开播，连续暂停/继续只通知一次。
+                if (!awaitingManualStart) RaisePlaybackStarting();
             }
-            pollTimer.Interval = playing ? PlayingPollMs : PausedPollMs;
+            pollTimer.Interval = playing || loading ? PlayingPollMs : PausedPollMs;
             pollTimer.Start();
             RaiseStateChanged();
         }
@@ -294,7 +295,7 @@ namespace AppManager.Controls
             loading = true;
             ended = false;
             failure = "";
-            playing = true;
+            playing = !startPaused;
             pendingSeek = startPosition > 0 ? startPosition : -1;
             pendingPause = startPaused;
             RaiseTrackChanged();
@@ -323,7 +324,12 @@ namespace AppManager.Controls
         {
             if (engine == null) return;
             engine.DrainEvents(events);
-            for (int i = 0; i < events.Count && engine != null; i++) HandleEvent(events[i]);
+            for (int i = 0; i < events.Count && engine != null; i++)
+            {
+                HandleEvent(events[i]);
+                // 失败或播完后内核处于空闲，pause=false 不代表仍在播放。
+                if (!pollTimer.Enabled) return;
+            }
             if (engine == null) return;
 
             if (loading && !loaded && !waitingAutoStart && DateTime.UtcNow > loadDeadline)
@@ -392,12 +398,12 @@ namespace AppManager.Controls
                 ended = false;
                 failure = "";
                 duration = position = 0;
-                playing = true;
+                playing = !pendingPause;
                 if (pendingPause && engine != null) engine.SetPause(true);
                 loadDeadline = DateTime.UtcNow.AddSeconds(12);
                 pollTimer.Interval = PlayingPollMs;
                 pollTimer.Start();
-                RaisePlaybackStarting();
+                if (playing) RaisePlaybackStarting();
                 RaiseStateChanged();
             }
             else if (item.Kind == AudioEngineEventKind.FileLoaded)
@@ -554,7 +560,7 @@ namespace AppManager.Controls
         {
             failure = message;
             playing = false;
-            loading = false;
+            loaded = loading = false;
             ended = false;
             queuedIndex = -1;
             queuedAppended = false;
@@ -567,24 +573,26 @@ namespace AppManager.Controls
         /// <summary>文件改名或移动后同步当前列表；已预排进 mpv 的下一首重新排队。</summary>
         public void RebasePath(string oldPath, string newPath)
         {
-            bool currentChanged = false;
+            bool changed = false, currentChanged = false, queuedChanged = false;
             for (int i = 0; i < paths.Count; i++)
             {
                 string updated = EntryPaths.Rebase(paths[i], oldPath, newPath);
-                if (!string.Equals(updated, paths[i], StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(updated, paths[i], StringComparison.Ordinal))
                 {
                     paths[i] = updated;
+                    changed = true;
                     if (i == index) currentChanged = true;
+                    if (i == queuedIndex) queuedChanged = true;
                 }
             }
-            if (queuedAppended && engine != null && !waitingAutoStart)
+            if (!changed) return;
+            if (queuedChanged && queuedAppended && engine != null && !waitingAutoStart)
             {
                 engine.RemovePlaylistIndex(1);
-                queuedAppended = false;
-                queuedIndex = -1;
-                QueueNext();
+                engine.AppendFile(paths[queuedIndex]);
             }
             if (currentChanged) RaiseTrackChanged();
+            else if (PlaylistPathsChanged != null) PlaylistPathsChanged();
         }
 
         public void Stop()

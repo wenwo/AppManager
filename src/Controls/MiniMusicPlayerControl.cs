@@ -26,7 +26,7 @@ namespace AppManager.Controls
         private double position, duration;
         private int volume = 60;
         private bool muted, seeking, volumeDrag;
-        private int hover = -1;
+        private int hover = -1, pressed = -1;
         private Rectangle collectionRect, previousRect, playRect, nextRect, titleRect;
         private Rectangle seekRect, elapsedRect, durationRect, muteRect, volumeRect;
 
@@ -123,6 +123,7 @@ namespace AppManager.Controls
 
         private void Session_TrackChanged()
         {
+            if (seeking) Capture = false;
             SyncFromSession(true);
             Invalidate();
         }
@@ -175,7 +176,7 @@ namespace AppManager.Controls
             seekRect = elapsedRect = durationRect = muteRect = volumeRect = Rectangle.Empty;
             if (Width < Dpi(520))
             {
-                Capture = seeking = volumeDrag = false;
+                if (seeking || volumeDrag) Capture = false;
                 return;
             }
             titleRect.Width = Math.Min(Dpi(180), (int)(titleRect.Width * 0.32));
@@ -207,7 +208,8 @@ namespace AppManager.Controls
             DrawHover(g, previousRect, 1);
             DrawHover(g, nextRect, 3);
             DrawPreviousNext(g, previousRect, false);
-            using (Brush brush = new SolidBrush(Theme.Accent)) g.FillEllipse(brush, playRect);
+            using (Brush brush = new SolidBrush(pressed == 2 ? Theme.AccentPressed : hover == 2 ? Theme.AccentHover : Theme.Accent))
+                g.FillEllipse(brush, playRect);
             if (playing) using (Brush brush = new SolidBrush(Color.White))
             {
                 g.FillRectangle(brush, playRect.X + Dpi(9), playRect.Y + Dpi(7), Dpi(3), Dpi(12));
@@ -218,7 +220,8 @@ namespace AppManager.Controls
                     new Point(playRect.X + Dpi(19), playRect.Y + Dpi(13)) });
             DrawPreviousNext(g, nextRect, true);
             if (titleRect.Width > 0) TextRenderer.DrawText(g, title, Theme.CaptionFont, titleRect,
-                Theme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                Theme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
+                    | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             Draw.DrawIcon(g, UiIconKind.List, new Rectangle(collectionRect.X + Dpi(5), (Height - Dpi(20)) / 2, Dpi(20), Dpi(20)), Theme.IconColor, DpiHelper.ForControl(this));
             if (!seekRect.IsEmpty)
             {
@@ -271,8 +274,9 @@ namespace AppManager.Controls
 
         private void DrawHover(Graphics g, Rectangle rect, int id)
         {
-            if (hover != id) return;
-            using (Brush brush = new SolidBrush(Theme.RowHover)) Draw.FillRoundedRect(g, brush, rect, Dpi(Theme.RadiusControl));
+            if (hover != id && pressed != id) return;
+            using (Brush brush = new SolidBrush(Color.FromArgb(pressed == id ? 32 : 18, Color.Black)))
+                Draw.FillRoundedRect(g, brush, rect, Dpi(Theme.RadiusControl));
         }
 
         private void DrawPreviousNext(Graphics g, Rectangle rect, bool next)
@@ -283,7 +287,7 @@ namespace AppManager.Controls
             {
                 g.FillPolygon(brush, new Point[] { new Point(center - direction * Dpi(4), y - Dpi(5)),
                     new Point(center - direction * Dpi(4), y + Dpi(5)), new Point(center + direction * Dpi(3), y) });
-                g.FillRectangle(brush, next ? center - Dpi(6) : center + Dpi(4), y - Dpi(5), Dpi(2), Dpi(10));
+                g.FillRectangle(brush, next ? center + Dpi(4) : center - Dpi(6), y - Dpi(5), Dpi(2), Dpi(10));
             }
         }
 
@@ -345,12 +349,14 @@ namespace AppManager.Controls
         {
             base.OnMouseUp(e);
             if (e.Button != MouseButtons.Left) return;
+            int action = pressed;
+            pressed = -1;
             bool dragged = seeking || volumeDrag;
             if (seeking) { UpdateSeek(e.X); seeking = false; CommitSeek(); }
             if (volumeDrag) UpdateVolume(e.X);
             Capture = volumeDrag = false;
-            if (dragged) { Invalidate(); return; }
-            int action = HitTest(e.Location);
+            Invalidate();
+            if (dragged || action < 0 || action != HitTest(e.Location)) return;
             if (action == 0) RequestCollection();
             else if (action == 1) PlayPrevious();
             else if (action == 2) TogglePlay();
@@ -365,15 +371,20 @@ namespace AppManager.Controls
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            int action = HitTest(e.Location);
-            if (action == 4 && duration > 0) { seeking = true; Capture = true; UpdateSeek(e.X); }
-            else if (action == 6) { volumeDrag = true; Capture = true; UpdateVolume(e.X); }
+            pressed = HitTest(e.Location);
+            if (pressed == 4 && duration > 0) { seeking = true; Capture = true; UpdateSeek(e.X); }
+            else if (pressed == 6) { volumeDrag = true; Capture = true; UpdateVolume(e.X); }
+            Invalidate();
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
-            if (!Capture) seeking = volumeDrag = false;
+            if (Capture) return;
+            if (seeking && session != null) position = session.Position;
+            seeking = volumeDrag = false;
+            pressed = -1;
+            Invalidate();
         }
 
         private void UpdateSeek(int x)

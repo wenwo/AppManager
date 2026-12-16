@@ -1014,7 +1014,11 @@ namespace AppManager
             Controls.Add(archiveViewer);
 
             musicSession = new MusicPlaybackSession();
-            musicSession.PlaybackStarting += delegate { HideVideoPlayer(); };
+            musicSession.PlaybackStarting += delegate
+            {
+                // 打开视频之前发起的音乐播放（含自动切歌）不能在迟到时关掉新视频。
+                if (musicSession.PlaybackRequestGeneration != videoMusicRequestGeneration) HideVideoPlayer();
+            };
 
             // 视频播放器：默认隐藏，双击视频时替换列表区域（尺寸/位置与 grid 一致）
             videoPlayer = new VideoPlayerControl();
@@ -4710,7 +4714,7 @@ namespace AppManager
         /// </summary>
         private void ShowMiniMusicCollections(Point screen)
         {
-            MusicPlaylistPopup popup = new MusicPlaylistPopup();
+            MusicPlaylistPopup popup = new MusicPlaylistPopup(musicSession);
             popup.SetCollections(BuildMiniMusicLists());
             popup.AnchorTo(screen);
             popup.CollectionChosen += delegate(string key) { LoadPlaylistPopup(popup, key); };
@@ -4738,24 +4742,12 @@ namespace AppManager
             QueryMiniMusicSongsCore(new List<string> { key }, delegate(string done, List<string> songs)
             {
                 if (popup.IsDisposed || generation != playlistGeneration) return;
-                popup.SetSongs(songs, CurrentMiniMusicSongIndex(songs));
+                popup.SetSongs(songs);
             }, delegate(string message)
             {
                 if (popup.IsDisposed || generation != playlistGeneration) return;
                 popup.ShowFailed(key, name, message);
             });
-        }
-
-        /// <summary>正在播放的那首在 songs 里的下标；不在这个列表里返回 -1。</summary>
-        private int CurrentMiniMusicSongIndex(List<string> songs)
-        {
-            List<string> playing = miniMusic.SongPaths;
-            int index = miniMusic.CurrentIndex;
-            if (index < 0 || index >= playing.Count) return -1;
-            string path = playing[index];
-            for (int i = 0; i < songs.Count; i++)
-                if (string.Equals(songs[i], path, StringComparison.OrdinalIgnoreCase)) return i;
-            return -1;
         }
 
         private void PlayDefaultMiniMusic()

@@ -65,6 +65,10 @@ namespace AppManager
                 Run("mini player commits a seek only when dragging ends", MiniSeekCommitsOnce);
                 Run("video player previews a seek while dragging and commits it once", VideoSeekCommitsOnce);
                 Run("music stops on a missing track and the hidden mini player pauses", MusicSilencedWhenUnreachable);
+                Run("music mode changes during loading and failure keep the requested track", MusicModeDuringLoad);
+                Run("mini player cancels cross-button presses and stale seek gestures", MiniMusicGestures);
+                Run("music popup follows the active song and keeps large collection menus reachable", MusicPopupState);
+                Run("music controls keep distinct hit zones and release cover images", MusicControlLayout);
                 Run("video output uses valid backends and detects a missing picture", VideoOutputCheck);
                 Run("video failure placeholder does not block previous/next switching", VideoFailureSwitching);
                 Run("music single-track shuffle replays; sequential end leaves the playing state", MusicSingleTrackModes);
@@ -511,6 +515,105 @@ namespace AppManager
             }
         }
 
+        private static void MiniMusicGestures()
+        {
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            using (MiniMusicPlayerControl mini = new MiniMusicPlayerControl { Size = new Size(960, 48) })
+            {
+                mini.AttachSession(session);
+                session.Restore(new List<string> { "A.wav", "B.wav" }, 0, 12, 100);
+                Rectangle mute = (Rectangle)Field(mini, "muteRect"), seek = (Rectangle)Field(mini, "seekRect");
+                MouseEventArgs click = new MouseEventArgs(MouseButtons.Left, 1, mute.X + 5, mute.Y + 5, 0);
+                Call(mini, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0));
+                Call(mini, "OnMouseUp", click);
+                Check(!session.Muted, "releasing over another button toggled mute");
+                Call(mini, "OnMouseDown", click);
+                Call(mini, "OnMouseUp", click);
+                Check(session.Muted, "a normal click did not mute");
+
+                MouseEventArgs drag = new MouseEventArgs(MouseButtons.Left, 1, seek.X + seek.Width / 2, seek.Y + 5, 0);
+                int commits = 0;
+                mini.SeekRequested += delegate { commits++; };
+                Call(mini, "OnMouseDown", drag);
+                Check((bool)Field(mini, "seeking"), "seek gesture did not start");
+                Set(session, "index", 1);
+                Set(session, "position", 0.0);
+                Set(session, "duration", 60.0);
+                Call(session, "RaiseTrackChanged");
+                Call(mini, "OnMouseUp", drag);
+                Check(commits == 0 && session.Position == 0 && !mini.Capture, "seek crossed the track change");
+                Call(mini, "OnMouseDown", drag);
+                mini.Capture = false;
+                Check((double)Field(mini, "position") == 0, "cancelled seek left the preview visible");
+                Call(mini, "OnMouseDown", drag);
+                Call(mini, "OnMouseUp", drag);
+                Check(commits == 1 && Math.Abs(session.Position - 30) < 1, "fresh seek did not commit once");
+            }
+        }
+
+        private static void MusicPopupState()
+        {
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            using (MusicPlaylistPopup popup = new MusicPlaylistPopup(session))
+            {
+                List<string> songs = new List<string>();
+                for (int i = 0; i < 40; i++) songs.Add("Song" + i + ".wav");
+                session.Restore(new List<string> { songs[0], songs[37], "Other.wav" }, 0, 0, 60);
+                popup.SetSongs(songs);
+                object list = Field(popup, "list");
+                SearchField search = (SearchField)Field(popup, "search");
+                search.Text = "Song";
+                Check((int)Field(list, "current") == 0, "missing initial highlight");
+                Set(session, "index", 1);
+                Call(session, "RaiseTrackChanged");
+                Check((int)Field(list, "current") == 37 && search.Text == "Song" && popup.RowCount == songs.Count
+                    && (int)Call(list, "RowAt", new Point(10, 5)) == 0, "track change lost the filter, scroll position or mapped highlight");
+                session.Stop();
+                Check((int)Field(list, "current") == -1, "stop left a stale highlight");
+
+                var entries = new List<KeyValuePair<string, string>>();
+                for (int i = 0; i < 24; i++) entries.Add(new KeyValuePair<string, string>(i.ToString(), "集合 " + i));
+                popup.SetCollections(entries);
+                popup.ShowLoading("23", "集合 23");
+                string selected = null;
+                popup.CollectionChosen += delegate(string key) { selected = key; };
+                var menus = (List<MenuWindow.MenuItem>)Call(popup, "BuildCollectionMenu", 22);
+                Check(menus.Count <= 22 && menus[0].Text == "集合 0", "menu exceeds work area or lost first entry");
+                MenuWindow.MenuItem last = menus[menus.Count - 1];
+                Check(last.Checked && last.SubItems.Count <= 22, "current collection group is not visible");
+                last.SubItems[last.SubItems.Count - 1].Action();
+                Check(selected == "23", "last collection did not select the requested key");
+                menus = (List<MenuWindow.MenuItem>)Call(popup, "BuildCollectionMenu", 24);
+                Check(menus.Count == 24 && menus[23].Checked && menus[23].SubItems == null, "short menu should stay flat");
+                popup.Dispose();
+                Check(Field(session, "TrackChanged") == null, "closed popup kept a track subscription");
+            }
+        }
+
+        private static void MusicControlLayout()
+        {
+            MusicTrackInfo track = new MusicTrackInfo { Title = "R&B", Cover = new Bitmap(32, 32) };
+            using (MusicPlayerControl player = new MusicPlayerControl())
+            {
+                Set(player, "track", track);
+                foreach (int width in new[] { 500, 584, 620, 651, 652, 660, 700, 960 })
+                {
+                    player.Size = new Size(width, 472);
+                    Call(player, "LayoutPlayer");
+                    int right = 0;
+                    foreach (string part in new[] { "songRect", "previousRect", "playRect", "nextRect", "modeRect", "muteRect", "volumeRect" })
+                    {
+                        Rectangle r = (Rectangle)Field(player, part);
+                        Check(r.Width > 0 && r.Left >= right && r.Right <= width, part + " overlaps at " + width);
+                        right = r.Right;
+                    }
+                }
+                Call(player, "EnsureScaledCover");
+                Check(Field(player, "scaledCover") != null, "missing cover fixture");
+            }
+            Check(track.Cover == null, "disposing the player kept the source cover");
+        }
+
         private static void VideoSeekCommitsOnce()
         {
             using (Form host = new Form { ShowInTaskbar = false, Size = new Size(480, 120), StartPosition = FormStartPosition.Manual, Location = new Point(-2000, -2000) })
@@ -638,7 +741,7 @@ namespace AppManager
             File.WriteAllText(text, "x");
             File.WriteAllText(state, "<music version=\"1\" mode=\"Bogus\" volume=\"999\" muted=\"yes\" index=\"3\" position=\"NaN\" duration=\"-5\">"
                 + "<track path=\"http://example.invalid/a.mp3\"/><track path=\"relative.wav\"/><track path=\"" + text + "\"/>"
-                + "<track path=\"" + good + "\"/><track/>"
+                + "<track path=\"" + good + "\"/><track/><track path=\"D:\\Music\\bad|name.mp3\"/>"
                 + "<track path=\"" + good + ":evil.wav\"/><track path=\"" + good.Substring(0, 2) + "resume-good.wav\"/>"
                 + "<track path=\"" + good.Substring(2) + "\"/><track path=\"" + @"\\.\" + good + "\"/></music>", new UTF8Encoding(false));
             loaded = MusicResumeState.Load(state);
@@ -826,8 +929,14 @@ namespace AppManager
                 Set(player, "queueFirst", 0);
                 int hit = (int)Call(player, "HitTest", new Point(210, 147));
                 Check(hit == 103, "filtered hit test did not return the original queue index: " + hit);
+                Call(player, "OnMouseDoubleClick", new MouseEventArgs(MouseButtons.Right, 2, 210, 147, 0));
+                Check(session.Index == 2, "right double-click started playback");
+                Set(player, "contentRect", new Rectangle(200, 100, 500, 78));
+                Check((int)Call(player, "HitTest", new Point(210, 147)) == -1, "blank queue tail hit an invisible song");
+                Set(player, "contentRect", new Rectangle(200, 100, 500, 84));
                 Call(player, "OnMouseDoubleClick", new MouseEventArgs(MouseButtons.Left, 2, 210, 147, 0));
                 Check(session.Index == 3, "double-click played the visible row number instead of the mapped track");
+                Check(search.Text == "alpha" && visible.Count == 2, "switching songs cleared the current queue filter");
 
                 MethodInfo processKey = typeof(MusicPlayerControl).GetMethod("ProcessCmdKey", BindingFlags.NonPublic | BindingFlags.Instance);
                 Func<Keys, bool> playerKey = delegate(Keys key)
@@ -881,16 +990,28 @@ namespace AppManager
                 visible = (List<int>)Field(player, "visibleIndices");
                 Check(visible.Count == 1 && visible[0] == 1, "beta search did not select its queue row");
                 string renamed = @"D:\Music\Omega Track.mp3";
-                player.RebasePath(songs[1], renamed);
+                session.RebasePath(songs[1], renamed);
                 Check(((List<int>)Field(player, "visibleIndices")).Count == 0, "non-current rename left stale search matches");
                 search.Text = "omega";
                 visible = (List<int>)Field(player, "visibleIndices");
                 Check(visible.Count == 1 && visible[0] == 1, "non-current rename did not refresh the path snapshot");
+                player.RebasePath(renamed, renamed.ToUpperInvariant());
+                Check(session.PathAt(1) == renamed.ToUpperInvariant(), "case-only rename was ignored");
 
                 search.Text = "alpha";
                 player.Open(new List<string>(songs), 1);
                 Check(string.IsNullOrEmpty(search.Text) && ((List<int>)Field(player, "visibleIndices")).Count == 4,
                     "opening a new queue did not clear the previous filter");
+                search.Text = "alpha";
+                using (MiniMusicPlayerControl mini = new MiniMusicPlayerControl())
+                {
+                    mini.AttachSession(session);
+                    mini.LoadPlaylist(new List<string> { songs[2] }, "另一集合", "other", 0);
+                    Check(search.Text == "" && visible.Count == 1 && visible[0] == 0, "switching collections kept the old queue filter");
+                    search.Text = "gamma";
+                    mini.LoadPlaylist(new List<string>(), "空集合", "empty", 0);
+                    Check(search.Text == "" && visible.Count == 0 && !session.HasTracks, "empty collection kept the old queue filter");
+                }
                 host.Hide();
             }
         }
@@ -1137,6 +1258,46 @@ namespace AppManager
             if (session == null) return null;
             PropertyInfo engine = session.GetType().GetProperty("Engine", BindingFlags.Instance | BindingFlags.NonPublic);
             return engine == null ? null : engine.GetValue(session, null);
+        }
+
+        private static void MusicModeDuringLoad()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            string song = WriteSilence("mode-load.wav", 8), missing = Path.Combine(root, "mode-missing.wav");
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            {
+                session.SetVolume(0);
+                session.Open(new List<string> { song, missing }, 0, 2, true);
+                session.SetMode(PlaybackMode.RepeatAll);
+                Check(!session.HasQueuedNext, "queued before the first START_FILE");
+                Check(PumpUntil(delegate { return session.IsLoaded && session.Position >= 1.9; }, 5000)
+                    && session.Index == 0 && !session.IsPlaying && session.HasQueuedNext, "loading changed the requested song or pause state");
+                session.SetMode(PlaybackMode.RepeatOne);
+                Check(!session.HasQueuedNext, "single-track repeat kept a queued song");
+                int starts = 0;
+                session.PlaybackStarting += delegate { starts++; };
+                session.Open(new List<string> { song, missing }, 0, 2, false);
+                session.TogglePause();
+                Check(!session.IsPlaying && PumpUntil(delegate { return session.IsLoaded; }, 5000)
+                    && !session.IsPlaying && starts == 0, "pause button did not pause during load");
+                session.TogglePause();
+                Check(session.IsPlaying && starts == 1, "resume after an early pause did not start exactly once");
+                session.Open(new List<string> { song, missing }, 0);
+                session.TogglePause();
+                session.TogglePause();
+                Check(PumpUntil(delegate { return session.IsLoaded; }, 5000) && session.IsPlaying && starts == 2,
+                    "rapid pause and resume during load lost or duplicated playback start");
+                session.PlayAt(1);
+                Check(PumpUntil(delegate { return session.Failure != ""; }, 5000), "missing track did not fail");
+                Check(!session.IsPlaying && !session.IsLoaded, "failed track still playing");
+                session.SetMode(PlaybackMode.RepeatAll);
+                Check(!session.HasQueuedNext, "queued a track on a stopped engine");
+                session.Next();
+                Check(PumpUntil(delegate { return session.IsLoaded && session.IsPlaying; }, 5000)
+                    && session.Index == 0 && session.Failure == "", "next failed to recover playback");
+            }
         }
 
         private static void MusicSilencedWhenUnreachable()

@@ -3797,6 +3797,10 @@ namespace AppManager
                     }
 
                     // 音乐也有空序列边界：新搜索滤掉点击项后，仍内嵌打开这个已确认存在的文件。
+                    Controls.MusicPlayerControl music = (Controls.MusicPlayerControl)viewers[3];
+                    Control queueSearch = (Control)typeof(Controls.MusicPlayerControl).GetField("queueSearch", Private).GetValue(music);
+                    MusicSessionOf(form).Open(new List<string> { Path.Combine(dir, "previous.mp3") }, 0);
+                    queueSearch.Text = "previous";
                     search.Text = "other";
                     Check(debounce.Enabled, "fixture: excluding music search was not scheduled");
                     Invoke(form, "ShowMusicPlayer", all[3]);
@@ -3805,6 +3809,7 @@ namespace AppManager
                     Check(shown.Count == 0, "fixture: excluding music search did not filter the clicked item");
                     Check(viewers[3].Visible && MusicSessionOf(form).CurrentPath == all[3].TargetPath,
                         "excluding the clicked song discarded internal playback");
+                    Check(queueSearch.Text == "", "opening music from the main list kept a stale queue filter");
                     MusicSessionOf(form).Stop();
                     Invoke(form, "HideMusicPlayer");
                 }
@@ -3877,12 +3882,17 @@ namespace AppManager
                 typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { clip });
                 Invoke(form, "ShowVideoPlayer", clip);
 
+                Control player = (Control)typeof(MainForm).GetField("videoPlayer", Private).GetValue(form);
+                typeof(Controls.MusicPlaybackSession).GetMethod("RaisePlaybackStarting", Private).Invoke(session, null);
+                Check(player.Visible, "late music start closed a newer video");
                 Invoke(form, "PauseMusicForVideo");
                 Check(!session.IsPlaying, "successfully loaded video did not pause the older music session");
                 session.Open(new List<string> { newSong }, 0);   // 用户随后发起的新播放请求，尚未收到音乐 START_FILE
                 Check(session.IsPlaying, "fixture: new music did not enter the playing state");
                 Invoke(form, "PauseMusicForVideo");              // 旧视频迟到的 FILE_LOADED 通知
                 Check(session.IsPlaying, "late video playback paused the newer music playback request");
+                typeof(Controls.MusicPlaybackSession).GetMethod("RaisePlaybackStarting", Private).Invoke(session, null);
+                Check(!player.Visible, "new music playback did not close the old video");
                 session.Stop();
                 Invoke(form, "HideVideoPlayer");
             }
