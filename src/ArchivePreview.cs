@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -30,8 +29,7 @@ namespace AppManager
 
     /// <summary>
     /// 压缩包内容列表（只读文件头，不解压数据）。
-    /// zip 用 .NET 自带的 ZipArchive，文件名先按 UTF-8 严格解码、失败再按系统 ANSI 代码页（中文系统为 GBK）；
-    /// 其余格式（rar/7z/tar/gz/xz/zst/cab/lzh…）及 ZipArchive 无法解析的 zip 交给系统自带的 libarchive（archiveint.dll）。
+    /// ZIP 逐项读取中央目录。其他格式和非常规 ZIP 交给系统自带的 libarchive（archiveint.dll）。
     /// </summary>
     internal sealed class ArchivePreview
     {
@@ -60,27 +58,8 @@ namespace AppManager
         {
             cancellation.ThrowIfCancellationRequested();
             long bytes = new FileInfo(path).Length;
-            ArchivePreview preview;
-            if (path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-            {
-                Exception zipError = null;
-                preview = null;
-                try { preview = ReadZip(path, cancellation, false); }
-                catch (InvalidDataException ex) { zipError = ex; }   // 分卷、非常规结构
-                catch (ArgumentException ex) { zipError = ex; }      // 条目名含 " < > | 等字符，ZipArchive 拒绝整个压缩包
-                if (preview == null)
-                {
-                    // 交给 libarchive 再试；系统没有该组件时报告 zip 自身的错误
-                    try { preview = LibArchive.Read(path, cancellation); }
-                    catch (NotSupportedException)
-                    {
-                        if (zipError != null) throw new InvalidDataException(zipError.Message, zipError);
-                        // 条目数预检改走流式、但系统缺少 libarchive：退回 ZipArchive，由条目上限截断
-                        preview = ReadZip(path, cancellation, true);
-                    }
-                }
-            }
-            else preview = LibArchive.Read(path, cancellation);
+            ArchivePreview preview = path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? ReadZip(path, cancellation) : null;
+            if (preview == null) preview = LibArchive.Read(path, cancellation);
             preview.ArchiveBytes = bytes;
             return preview;
         }
@@ -125,26 +104,68 @@ namespace AppManager
 
         // ===== zip =====
 
-        private static ArchivePreview ReadZip(string path, CancellationToken cancellation, bool ignoreDeclaredCount)
+        // .NET Framework 的 ZipArchive 会先实例化整个目录，也不公开加密位。只按实际目录边界读取，
+        // 不根据声明的条目数分配内存。无法验证的结构交给系统组件，不回退到全量加载。
+        private static ArchivePreview ReadZip(string path, CancellationToken cancellation)
         {
-            // ZipArchive 打开时会一次性读入并实例化整个中央目录，期间取消也不生效；
-            // 声明条目数超过上限的 zip 改走 libarchive 流式读取（在 MaxEntries 处截断）
-            if (!ignoreDeclaredCount && ZipDeclaredEntries(path) > MaxEntries) return null;
             Builder builder = new Builder(cancellation);
-            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Read, false, new ZipNameEncoding()))
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
             {
-                foreach (ZipArchiveEntry entry in zip.Entries)
+                long start, end;
+                long declared = ZipDeclaredEntries(stream, out start, out end);
+                if (declared < 0 || start < 0 || start > end) return null;
+                stream.Position = start;
+                byte[] header = new byte[46], buffer = new byte[ushort.MaxValue];
+                while (stream.Position < end)
                 {
-                    string name = entry.FullName;
+                    cancellation.ThrowIfCancellationRequested();
+                    if (builder.OverBudget) { builder.Cut(); return builder.Finish(); }
+                    if (end - stream.Position < header.Length || ReadFully(stream, header, 0, header.Length) != header.Length
+                        || BitConverter.ToUInt32(header, 0) != 0x02014b50 || BitConverter.ToUInt16(header, 34) != 0) return null;
+                    int flags = BitConverter.ToUInt16(header, 8), length = BitConverter.ToUInt16(header, 28);
+                    int extra = BitConverter.ToUInt16(header, 30), comment = BitConverter.ToUInt16(header, 32);
+                    if (length == 0 || length + extra + comment > end - stream.Position || ReadFully(stream, buffer, 0, length) != length) return null;
+                    Encoding encoding = (flags & 0x800) != 0 ? Encoding.UTF8 : PickNameEncoding(buffer, 0, length);
+                    string name = encoding.GetString(buffer, 0, length);
+                    long size = BitConverter.ToUInt32(header, 24);
+                    if (size == uint.MaxValue)
+                    {
+                        if (ReadFully(stream, buffer, 0, extra) != extra) return null;
+                        size = Zip64Size(buffer, extra);
+                        if (size < 0) return null;
+                        extra = 0;
+                    }
+                    if (extra + comment != 0) stream.Seek(extra + comment, SeekOrigin.Current);
                     bool folder = name.EndsWith("/", StringComparison.Ordinal) || name.EndsWith("\\", StringComparison.Ordinal);
-                    DateTime modified;
-                    try { modified = entry.LastWriteTime.LocalDateTime; }
-                    catch (ArgumentOutOfRangeException) { modified = DateTime.MinValue; }
-                    if (!builder.Add(name, folder, folder ? 0 : entry.Length, modified, false)) break;
+                    if (!builder.Add(name, folder, size, ZipTime(header), (flags & 1) != 0)) return builder.Finish();
                 }
+                if (builder.Count != declared) return null;
             }
             return builder.Finish();
+        }
+
+        private static long Zip64Size(byte[] buffer, int length)
+        {
+            // 仅当普通大小为 0xffffffff 时调用，此时 ZIP64 扩展的第一项就是解压后大小。
+            for (int i = 0; i + 4 <= length; )
+            {
+                int tag = BitConverter.ToUInt16(buffer, i), bytes = BitConverter.ToUInt16(buffer, i + 2);
+                i += 4;
+                if (i + bytes > length) return -1;
+                if (tag == 1 && bytes >= 8) return BitConverter.ToInt64(buffer, i);
+                i += bytes;
+            }
+            return -1;
+        }
+
+        private static DateTime ZipTime(byte[] header)
+        {
+            int date = BitConverter.ToUInt16(header, 14), time = BitConverter.ToUInt16(header, 12);
+            int year = 1980 + (date >> 9), month = (date >> 5) & 15, day = date & 31;
+            int hour = time >> 11, minute = (time >> 5) & 63, second = (time & 31) * 2;
+            if (month < 1 || month > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)
+                || hour > 23 || minute > 59 || second > 59) return DateTime.MinValue;
+            return new DateTime(year, month, day, hour, minute, second, DateTimeKind.Local);
         }
 
         // ===== zip 条目数预读 =====
@@ -154,35 +175,39 @@ namespace AppManager
 
         /// <summary>
         /// 从 zip 末尾的 EOCD 记录读取声明的条目总数（必要时跟随 ZIP64 定位记录）；
-        /// 找不到记录、分卷或记录损坏时返回 -1，表示无法廉价确认条目数（按普通流程读取）。
+        /// 同时验证中央目录范围。找不到记录、分卷或记录损坏时返回 -1，交由系统组件处理。
         /// </summary>
-        private static long ZipDeclaredEntries(string path)
+        private static long ZipDeclaredEntries(FileStream stream, out long start, out long end)
         {
-            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            start = end = 0;
+            long length = stream.Length;
+            if (length < EocdSize) return -1;
+            int window = (int)Math.Min(length, EocdSize + 65535);
+            byte[] tail = new byte[window];
+            stream.Position = length - window;
+            if (ReadFully(stream, tail, 0, window) < window) return -1;
+            for (int i = window - EocdSize; i >= 0; i--)
             {
-                long length = stream.Length;
-                if (length < EocdSize) return -1;
-                int window = (int)Math.Min(length, EocdSize + 65535);
-                byte[] tail = new byte[window];
-                stream.Position = length - window;
-                if (ReadFully(stream, tail, 0, window) < window) return -1;
-                for (int i = window - EocdSize; i >= 0; i--)
-                {
-                    if (BitConverter.ToUInt32(tail, i) != EocdSignature) continue;
-                    int comment = BitConverter.ToUInt16(tail, i + 20);
-                    if (i + EocdSize + comment != window) continue;   // 记录必须正好结束于文件末尾，否则是注释里的假签名
-                    if (BitConverter.ToUInt32(tail, i + 4) != 0) return -1;   // 分卷：磁盘编号必须为 0
-                    int entries = BitConverter.ToUInt16(tail, i + 10);
-                    if (entries != 0xFFFF) return entries;
-                    return Zip64DeclaredEntries(stream, length - window + i);
-                }
-                return -1;
+                if (BitConverter.ToUInt32(tail, i) != EocdSignature) continue;
+                int comment = BitConverter.ToUInt16(tail, i + 20);
+                if (i + EocdSize + comment != window) continue;
+                if (BitConverter.ToUInt32(tail, i + 4) != 0) return -1;
+                int entries = BitConverter.ToUInt16(tail, i + 10);
+                long size = BitConverter.ToUInt32(tail, i + 12);
+                start = BitConverter.ToUInt32(tail, i + 16);
+                end = length - window + i;
+                // ZIP32 可以恰好有 65535 项，ZIP64 也可能在普通记录中保留小数值。
+                if (size == end - start && BitConverter.ToUInt16(tail, i + 8) == entries) return entries;
+                long count = Zip64DeclaredEntries(stream, end, out start, out end);
+                if (count >= 0) return count;
             }
+            return -1;
         }
 
-        /// <summary>EOCD 条目数为 0xFFFF 时，按 ZIP64 定位记录（紧邻 EOCD 之前）找到 ZIP64 EOCD，读取 8 字节条目总数。</summary>
-        private static long Zip64DeclaredEntries(FileStream stream, long eocdOffset)
+        /// <summary>按紧邻 EOCD 的 ZIP64 定位记录读取目录位置与 8 字节条目总数。</summary>
+        private static long Zip64DeclaredEntries(FileStream stream, long eocdOffset, out long start, out long end)
         {
+            start = end = 0;
             if (eocdOffset < 20) return -1;
             byte[] locator = new byte[20];
             stream.Position = eocdOffset - 20;
@@ -190,12 +215,15 @@ namespace AppManager
                 || BitConverter.ToUInt32(locator, 0) != Zip64LocatorSignature
                 || BitConverter.ToUInt32(locator, 4) != 0 || BitConverter.ToUInt32(locator, 16) > 1) return -1;   // 分卷
             long recordOffset = BitConverter.ToInt64(locator, 8);
-            if (recordOffset < 0 || recordOffset > stream.Length - 56) return -1;
+            if (recordOffset < 0 || recordOffset > eocdOffset - 20 - 56) return -1;
             byte[] record = new byte[56];
             stream.Position = recordOffset;
             if (ReadFully(stream, record, 0, record.Length) < record.Length
                 || BitConverter.ToUInt32(record, 0) != Zip64EocdSignature
                 || BitConverter.ToUInt32(record, 16) != 0 || BitConverter.ToUInt32(record, 20) != 0) return -1;   // 分卷
+            start = BitConverter.ToInt64(record, 48);
+            end = recordOffset;
+            if (start < 0 || start > end || BitConverter.ToInt64(record, 40) != end - start) return -1;
             return BitConverter.ToInt64(record, 32);
         }
 
@@ -209,25 +237,6 @@ namespace AppManager
                 read += n;
             }
             return read;
-        }
-
-        /// <summary>
-        /// zip 文件名解码：未设置 UTF-8 标记的条目由 ZipArchive 交给此编码。合法 UTF-8 按 UTF-8 解
-        /// （macOS 等打包时常不设标记），否则按系统 ANSI 代码页解（Windows 资源管理器打包的中文 zip）。
-        /// </summary>
-        internal sealed class ZipNameEncoding : Encoding
-        {
-            private static readonly Encoding Legacy = Encoding.Default;
-
-            public override int GetByteCount(char[] chars, int index, int count) { return Legacy.GetByteCount(chars, index, count); }
-            public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
-            { return Legacy.GetBytes(chars, charIndex, charCount, bytes, byteIndex); }
-            public override int GetCharCount(byte[] bytes, int index, int count) { return PickNameEncoding(bytes, index, count).GetCharCount(bytes, index, count); }
-            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
-            { return PickNameEncoding(bytes, byteIndex, byteCount).GetChars(bytes, byteIndex, byteCount, chars, charIndex); }
-            public override string GetString(byte[] bytes, int index, int count) { return PickNameEncoding(bytes, index, count).GetString(bytes, index, count); }
-            public override int GetMaxByteCount(int charCount) { return Math.Max(Legacy.GetMaxByteCount(charCount), StrictUtf8.GetMaxByteCount(charCount)); }
-            public override int GetMaxCharCount(int byteCount) { return Math.Max(Legacy.GetMaxCharCount(byteCount), StrictUtf8.GetMaxCharCount(byteCount)); }
         }
 
         // ===== 目录树构建 =====
@@ -260,11 +269,11 @@ namespace AppManager
             /// <summary>读取耗时是否已超过预算。</summary>
             public bool OverBudget { get { return clock.Elapsed > ReadBudget; } }
 
-            /// <summary>达到耗时预算：标记截断并记录说明，调用方应停止读取。</summary>
-            public void Cut()
+            /// <summary>达到读取上限时记录原因，调用方应停止读取。</summary>
+            public void Cut(string reason = "读取耗时过长")
             {
                 preview.Truncated = true;
-                Fail("读取耗时过长，只列出了前面的一部分");
+                Fail(reason + "，仅显示已读取的内容");
             }
 
             private static ArchiveEntryInfo Find(ArchiveEntryInfo folder, string key)
@@ -288,7 +297,7 @@ namespace AppManager
                     cancellation.ThrowIfCancellationRequested();
                     if (OverBudget) { Cut(); return false; }
                 }
-                if (entries >= MaxEntries) { preview.Truncated = true; return false; }
+                if (entries >= MaxEntries) { Cut("条目超过 " + MaxEntries.ToString("N0") + " 项"); return false; }
                 entries++;
                 List<string> parts = Split(path);
                 if (parts == null) { tooDeep = true; return true; }
@@ -300,7 +309,8 @@ namespace AppManager
                     ArchiveEntryInfo child = Find(parent, "d:" + parts[i]);
                     if (child == null)
                     {
-                        if (folders >= MaxFolders) { preview.Truncated = true; return false; }
+                        // 首个缺失目录之后的各层都要新建，先确认整条路径能放下。
+                        if (last - i > MaxFolders - folders) { Cut("文件夹超过 " + MaxFolders.ToString("N0") + " 个"); return false; }
                         folders++;
                         child = NewFolder(parts[i], parent);
                         Attach(parent, "d:" + parts[i], child);
@@ -554,6 +564,9 @@ namespace AppManager
                         archive_read_set_seek_callback(a, source.SeekDelegate);
                         archive_read_set_callback_data(a, IntPtr.Zero);
                         int r = archive_read_open1(a);
+                        cancellation.ThrowIfCancellationRequested();
+                        if (source.Error != null) throw source.Error;
+                        if (source.BudgetExceeded || builder.OverBudget) { builder.Cut(); return builder.Finish(); }
                         if (r < WARN) throw Failure(a, source, cancellation);
                         // raw 能「读」任何文件：只有确实经过解压过滤器（gzip/xz…）才算单文件压缩流
                         if (raw && archive_filter_count(a) < 2) throw new InvalidDataException("不是压缩包");
@@ -564,12 +577,19 @@ namespace AppManager
                             if (source.BudgetExceeded || builder.OverBudget) { builder.Cut(); break; }
                             IntPtr entry;
                             r = archive_read_next_header(a, out entry);
+                            cancellation.ThrowIfCancellationRequested();
+                            if (source.Error != null)
+                            {
+                                if (builder.Count == 0) throw source.Error;
+                                builder.Fail("读取中断，请检查文件是否仍可访问，仅显示已读取的内容");
+                                break;
+                            }
+                            if (source.BudgetExceeded) { builder.Cut(); break; }
                             if (r == EOF) break;
                             if (r == RETRY) continue;
                             if (r == FAILED && entry != IntPtr.Zero && ++failures < 100) continue;   // 单个条目损坏，跳过
                             if (r < WARN || entry == IntPtr.Zero)
                             {
-                                if (source.BudgetExceeded) { builder.Cut(); break; }
                                 Exception error = Failure(a, source, cancellation);
                                 // 已读到部分内容（下载不完整等）时列出可读部分，否则视为无法读取
                                 if (builder.Count == 0) throw error;

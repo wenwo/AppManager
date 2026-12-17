@@ -212,6 +212,7 @@ namespace AppManager
                 Run("viewer failed rename leaves edits saveable and failed save requires explicit discard", ViewerFailedEdit);
                 Run("viewer rename rejects a replacement during save confirmation", ViewerRenameReplacement);
                 Run("viewer multi-open limits document navigation to the selection", ViewerDocumentSelection);
+                Run("archive multi-open respects selection and loading preserves search focus", ArchiveSelection);
                 Run("credential viewer keeps mixed image and PDF selection in both directions", CredentialViewerSelection);
                 Run("viewer cancelling import exit keeps the document saveable", ViewerCancelledImportExit);
                 Run("viewer delete cancel/failure and escape keep the viewer open", ViewerActionOutcomeKeepsViewer);
@@ -6664,6 +6665,51 @@ namespace AppManager
                 enter();
                 Check(((List<string>)ReadField(viewer, "paths")).Count == 3, "single Enter lost full text navigation");
                 CleanupTextViewer(form);
+            }
+        }
+
+        private static void ArchiveSelection()
+        {
+            AppConfig config = RenameConfig("archive-selection");
+            config.AutoScan = false;
+            string folder = Path.Combine(config.ResourceStorePath, "压缩包");
+            AppInfo a = AddEntry(config, "压缩包", Path.Combine(folder, "one.zip"), false, true, "one");
+            AppInfo b = AddEntry(config, "压缩包", Path.Combine(folder, "two.zip"), false, true, "two");
+            AppInfo c = AddEntry(config, "压缩包", Path.Combine(folder, "three.zip"), false, true, "three");
+            foreach (AppInfo item in new[] { a, b, c })
+            using (FileStream file = File.Create(item.TargetPath))
+            using (var zip = new System.IO.Compression.ZipArchive(file, System.IO.Compression.ZipArchiveMode.Create)) zip.CreateEntry("ok.txt");
+            using (MainForm form = ResourceForm(config, "压缩包", a, b, c))
+            {
+                ShowMain(form);
+                SelectForTest(form, a, b, c);
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                Controls.ArchiveViewerControl viewer = (Controls.ArchiveViewerControl)ReadField(form, "archiveViewer");
+                List<string> paths = (List<string>)ReadField(viewer, "paths");
+                grid.ClearSelection();
+                foreach (int i in new[] { 0, 2 }) grid.GetType().GetMethod("ToggleSelected", Private).Invoke(grid, new object[] { i });
+                Message key = Message.Create(grid.Handle, 0x0100, (IntPtr)Keys.Return, IntPtr.Zero);
+                string[] selected = { a.TargetPath, c.TargetPath };
+                Check(grid.PreProcessMessage(ref key) && viewer.CurrentPath == a.TargetPath && paths.SequenceEqual(selected), "Enter included unselected archive");
+                Invoke(form, "HideArchiveViewer");
+                Invoke(form, "OpenItems", grid.SelectedApps, c);
+                Check(viewer.CurrentPath == c.TargetPath && paths.SequenceEqual(selected), "right-click archive selection");
+                FindMenuItem(ViewerMenu(form, viewer, c.TargetPath), "打开文件").Action();
+                Check(viewer.CurrentPath == c.TargetPath && paths.SequenceEqual(selected), "viewer menu expanded the selected sequence");
+                viewer.GetType().GetMethod("ProcessCmdKey", Private).Invoke(viewer, new object[] { new Message(), Keys.Alt | Keys.Left });
+                Check(viewer.CurrentPath == a.TargetPath, "unselected archive after menu reload");
+                typeof(MainForm).GetMethod("ProcessCmdKey", Private).Invoke(form, new object[] { new Message(), Keys.Control | Keys.F });
+                Control list = (Control)ReadField(viewer, "list");
+                PumpUntil(delegate { return !(bool)ReadField(viewer, "loading"); }, 5000);
+                Check(list.Visible && ((Control)ReadField(form, "search")).ContainsFocus, "archive stole focus");
+                Control box = (Control)ReadField(ReadField(form, "search"), "box");
+                Message esc = Message.Create(box.Handle, 0x0100, (IntPtr)Keys.Escape, IntPtr.Zero);
+                Check(box.Text.Length == 0 && box.PreProcessMessage(ref esc) && !viewer.Visible && grid.Focused
+                    && grid.SelectedApps.SequenceEqual(new[] { a, c }), "Esc from empty search lost selection or trapped the viewer");
+                Invoke(form, "ShowArchiveViewer", a);
+                PumpUntil(delegate { return !(bool)ReadField(viewer, "loading"); }, 5000);
+                Check(paths.Count == 3 && list.Focused, "single open lost full sequence or list focus");
+                Invoke(form, "HideArchiveViewer");
             }
         }
 

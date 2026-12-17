@@ -106,11 +106,16 @@ namespace AppManager
                 Run("PDF page navigation and image pan in both directions", ViewerNavigation);
                 Run("resource routing preserves software scripts; credentials accept text", Routing);
                 Run("archive zip names (UTF-8 flag, unflagged UTF-8, GBK), tree, sizes and path normalization", ArchiveZip);
+                Run("archive ZIP mixed encryption flags and duplicate updates", ArchiveEncryption);
+                Run("archive ZIP real entry limit and ZIP64 cancellation", ArchiveEntryLimit);
                 Run("archive tar.gz/xz/bz2/zst/7z and raw gz through system libarchive; corrupt and truncated input", ArchiveLibArchive);
                 Run("archive reading shares the file, honours cancellation and releases handles", ArchiveSharing);
                 Run("archive viewer browse, natural/size sort, breadcrumbs, hint and switching", ArchiveViewer);
                 Run("archive hostile input: odd names, raw GNU tar names, deep paths, no external filters, damaged tar.gz", ArchiveHostile);
                 Run("archive entry-count precheck (EOCD/ZIP64/fake comment), streaming fallback and read budget", ArchiveLimits);
+                Run("archive folder limit keeps only whole paths", ArchiveFolderLimit);
+                Run("archive navigation cancels drag-off and lost capture", ArchiveGestures);
+                Run("archive layout follows DPI changes with a bounded type cache", ArchiveLayout);
                 Run("archive viewer sorts 60k rows by type/size/name without stalling the UI", ArchiveSortSpeed);
                 Run("external pickers serialize on STA, deduplicate and keep UI responsive", PickerSerial);
                 Run("external picker cancellation clears pending files and permits retry", PickerCancellation);
@@ -2982,6 +2987,68 @@ namespace AppManager
             }
         }
 
+        private static void ArchiveEncryption()
+        {
+            string path = MakeZip("mixed.zip", null, new[] { new[] { "first.txt", "a" }, new[] { "plain.txt", "b" },
+                new[] { "first.txt", "cc" }, new[] { "锁定.verylongformat", "d" } });
+            // 只改目录和本地头的加密位，预览不读取文件内容。重复条目以后出现的为准。
+            byte[] data = File.ReadAllBytes(path);
+            int offset = BitConverter.ToInt32(data, data.Length - 6);
+            for (int i = 0; i < 4; i++)
+            {
+                if (i == 0 || i == 3)
+                {
+                    data[offset + 8] |= 1;
+                    data[BitConverter.ToInt32(data, offset + 42) + 6] |= 1;
+                }
+                offset += 46 + BitConverter.ToUInt16(data, offset + 28) + BitConverter.ToUInt16(data, offset + 30) + BitConverter.ToUInt16(data, offset + 32);
+            }
+            File.WriteAllBytes(path, data);
+            ArchivePreview p = ArchivePreview.Read(path, CancellationToken.None);
+            Check(p.HasEncrypted && Find(p, "锁定.verylongformat").Encrypted && !Find(p, "plain.txt").Encrypted
+                && !Find(p, "first.txt").Encrypted && p.TotalSize == 4, "mixed ZIP flags or duplicate update lost");
+            using (ArchiveViewerControl viewer = new ArchiveViewerControl())
+            {
+                viewer.Open(new List<string> { path }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                ListView list = (ListView)Field(viewer, "list");
+                int locked = ((List<ArchiveEntryInfo>)Field(viewer, "rows")).FindIndex(entry => entry.Encrypted);
+                Check(locked >= 0 && list.Items[locked].SubItems[2].Text.StartsWith("已加密"), "encrypted state hidden after the type");
+            }
+        }
+
+        private static void ArchiveEntryLimit()
+        {
+            foreach (int count in new[] { (int)ushort.MaxValue, ArchivePreview.MaxEntries, ArchivePreview.MaxEntries + 1 })
+            {
+                string path = Path.Combine(root, "entries-" + count + ".zip");
+                using (FileStream stream = File.Create(path))
+                using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Create))
+                    for (int i = 0; i < count; i++) zip.CreateEntry("f" + i);
+                if (count == ushort.MaxValue)
+                {
+                    // 某些写入器在恰好 65535 项时也写 ZIP64，去掉这两条扩展记录构造合法 ZIP32。
+                    byte[] data = File.ReadAllBytes(path);
+                    int locator = data.Length - 22 - 20;
+                    if (BitConverter.ToUInt32(data, locator) == 0x07064b50)
+                    {
+                        int record = checked((int)BitConverter.ToInt64(data, locator + 8));
+                        Array.Copy(data, locator + 20, data, record, 22);
+                        BitConverter.GetBytes((uint)BitConverter.ToInt64(data, record + 40)).CopyTo(data, record + 12);
+                        BitConverter.GetBytes((uint)BitConverter.ToInt64(data, record + 48)).CopyTo(data, record + 16);
+                        Array.Resize(ref data, record + 22);
+                        File.WriteAllBytes(path, data);
+                    }
+                }
+                MethodInfo direct = typeof(ArchivePreview).GetMethod("ReadZip", BindingFlags.NonPublic | BindingFlags.Static);
+                Check(direct.Invoke(null, new object[] { path, CancellationToken.None }) != null, "unexpected native ZIP fallback: " + count);
+                ArchivePreview p = ArchivePreview.Read(path, CancellationToken.None);
+                Check(p.FileCount == Math.Min(count, ArchivePreview.MaxEntries) && p.Truncated == (count > ArchivePreview.MaxEntries)
+                    && (p.Truncated ? p.Warning.Contains("条目") : p.Warning == null), "real ZIP64 entry boundary: " + count);
+                Expect<OperationCanceledException>(delegate { ArchivePreview.Read(path, new CancellationToken(true)); });
+            }
+        }
+
         private static string SystemTar()
         {
             string tar = Path.Combine(Environment.SystemDirectory, "tar.exe");
@@ -2992,7 +3059,10 @@ namespace AppManager
         private static void ArchiveLimits()
         {
             MethodInfo declared = typeof(ArchivePreview).GetMethod("ZipDeclaredEntries", BindingFlags.NonPublic | BindingFlags.Static);
-            Func<string, long> declaredEntries = delegate(string p) { return (long)declared.Invoke(null, new object[] { p }); };
+            Func<string, long> declaredEntries = delegate(string p)
+            {
+                using (FileStream stream = File.OpenRead(p)) return (long)declared.Invoke(null, new object[] { stream, null, null });
+            };
 
             // 普通 zip 读到真实条目数；空 zip 为 0
             string path = MakeZip("limits.zip", null, ArchiveSample);
@@ -3035,6 +3105,18 @@ namespace AppManager
             string zip64 = Path.Combine(root, "zip64.zip");
             File.WriteAllBytes(zip64, crafted.ToArray());
             Check(declaredEntries(zip64) == 300000, "ZIP64 declared entries");
+            // 强制 ZIP64 的小包仍可在普通 EOCD 里保留计数和偏移，而非哨兵值。
+            byte[] sample = File.ReadAllBytes(path);
+            int end = sample.Length - 22;
+            BitConverter.GetBytes(8L).CopyTo(record, 24); BitConverter.GetBytes(8L).CopyTo(record, 32);
+            BitConverter.GetBytes((long)BitConverter.ToUInt32(sample, end + 12)).CopyTo(record, 40);
+            BitConverter.GetBytes((long)BitConverter.ToUInt32(sample, end + 16)).CopyTo(record, 48);
+            BitConverter.GetBytes((long)end).CopyTo(locator, 8);
+            crafted = new List<byte>(sample);
+            crafted.InsertRange(end, Concat(record, locator));
+            string forced = Path.Combine(root, "forced.zip");
+            File.WriteAllBytes(forced, crafted.ToArray());
+            Check(declaredEntries(forced) == 8 && ArchivePreview.Read(forced, CancellationToken.None).FileCount == 7, "small forced ZIP64");
 
             // 声明条目数超限：改走 libarchive 流式读取，真实条目照常列出
             if (SystemTar() == null) { Console.WriteLine("  skipped: system libarchive missing, streaming fallback untested"); }
@@ -3073,8 +3155,30 @@ namespace AppManager
             {
                 ArchivePreview p = ArchivePreview.Read(path, CancellationToken.None);
                 Check(p.Truncated && p.Warning != null && p.Warning.IndexOf("耗时") >= 0, "budget truncates with warning");
+                if (SystemTar() != null)
+                {
+                    string tar = MakeTar("budget.tar", new List<byte[]> { Encoding.ASCII.GetBytes("ok.txt") }, null);
+                    p = ArchivePreview.Read(tar, CancellationToken.None);
+                    Check(p.Truncated && p.Warning.Contains("耗时"), "native open timeout misreported");
+                }
             }
             finally { ArchivePreview.ReadBudget = oldBudget; }
+        }
+
+        private static void ArchiveFolderLimit()
+        {
+            string path = Path.Combine(root, "folders.zip");
+            using (FileStream stream = File.Create(path))
+            using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Create))
+            {
+                for (int i = 0; i < ArchivePreview.MaxFolders - 1; i++) zip.CreateEntry(i + "/");
+                zip.CreateEntry("0/kept.txt");
+                zip.CreateEntry("extra/deep/missing.txt");
+            }
+            ArchivePreview p = ArchivePreview.Read(path, CancellationToken.None);
+            Check(p.Truncated && p.FolderCount == ArchivePreview.MaxFolders - 1 && Find(p, "extra") == null,
+                "folder limit left a partial path: " + p.FolderCount);
+            Check(p.Warning.Contains("文件夹") && Find(p, "0/kept.txt") != null, "missing folder warning or lost earlier file");
         }
 
         private static void RunTar(string tar, string arguments)
@@ -3230,6 +3334,9 @@ namespace AppManager
                 list.SelectedIndices.Clear(); list.SelectedIndices.Add(0);
                 Call(viewer, "SortBy", 1);
                 Check(list.SelectedIndices.Count == 1 && list.SelectedIndices[0] == 0 && rows[0] == null, "up row selection lost by sort");
+                Call(viewer, "SortBy", 1);
+                Check(rows[0] == null && rows[1].IsFolder && !rows[2].IsFolder && list.SelectedIndices[0] == 0, "reversing mixed rows moved the up row or folder");
+                Call(viewer, "SortBy", 1);
                 Check(HeaderFormat(list, 1) == 0x0200 && HeaderFormat(list, 0) == 0, "sort arrow: name=" + HeaderFormat(list, 0) + " size=" + HeaderFormat(list, 1));
                 Call(viewer, "SortBy", 0);
                 Check(HeaderFormat(list, 0) == 0x0400 && HeaderFormat(list, 1) == 0, "sort arrow reset");
@@ -3247,6 +3354,11 @@ namespace AppManager
                 Call(viewer, "SortBy", 0);
                 Check(rows.FindIndex(delegate(ArchiveEntryInfo r) { return r.Name == "file2.txt"; })
                     < rows.FindIndex(delegate(ArchiveEntryInfo r) { return r.Name == "file10.txt"; }), "name order restored");
+                ArchiveEntryInfo[] original = rows.ToArray();
+                Call(viewer, "SortBy", 0);
+                Check(rows[0] == original[lastFolder] && rows[firstFile] == original[original.Length - 1]
+                    && rows[list.SelectedIndices[0]] == sub, "name reverse lost grouping or selection");
+                Call(viewer, "SortBy", 0);
 
                 list.SelectedIndices.Clear(); list.SelectedIndices.Add(firstFile);
                 Call(viewer, "ActivateSelected");
@@ -3259,7 +3371,7 @@ namespace AppManager
 
                 viewer.Open(new List<string> { broken }, 0);
                 Pump(delegate { return !(bool)Field(viewer, "loading"); });
-                Check((bool)Field(viewer, "loadFailed") && ((string)Field(viewer, "failureText")).StartsWith("无法读取此压缩包：") && !Shown(list), "broken zip");
+                Check((bool)Field(viewer, "loadFailed") && !string.IsNullOrEmpty((string)Field(viewer, "failureText")) && !Shown(list), "broken zip");
                 viewer.ClosePreview();
                 Check(rows.Count == 0 && list.VirtualListSize == 0 && !Shown(viewer), "closed viewer retained rows");
             }
@@ -3347,7 +3459,7 @@ namespace AppManager
                 viewer.ClosePreview();
             }
 
-            // zip 条目名含「|」：ZipArchive 拒绝整个压缩包，应改由 libarchive 列出
+            // zip 条目名含「|」：原样列出，不将包内名称作为本地路径处理
             string zip = MakeZip("pipe.zip", null, new string[][] { new string[] { "a#b.txt", "x" }, new string[] { "ok.txt", "y" } });
             byte[] bytes = File.ReadAllBytes(zip);
             for (int i = 0; i + 2 < bytes.Length; i++) if (bytes[i] == 'a' && bytes[i + 1] == '#' && bytes[i + 2] == 'b') bytes[i + 1] = (byte)'|';
@@ -3394,6 +3506,107 @@ namespace AppManager
             Expect<InvalidDataException>(delegate { ArchivePreview.Read(broken, CancellationToken.None); });
         }
 
+        private static void ArchiveGestures()
+        {
+            using (Form form = new Form())
+            using (ArchiveViewerControl viewer = new ArchiveViewerControl())
+            {
+                form.Controls.Add(viewer); viewer.Size = new Size(900, 600);
+                string path = MakeZip("gestures.zip", null, ArchiveSample);
+                viewer.Open(new List<string> { path, path }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                int closes = 0;
+                viewer.CloseRequested += delegate { closes++; };
+                Func<Rectangle, MouseEventArgs> at = delegate(Rectangle r) { return new MouseEventArgs(MouseButtons.Left, 1, r.X + 5, r.Y + 5, 0); };
+                MouseEventArgs back = at((Rectangle)Field(viewer, "backRect")), next = at((Rectangle)Field(viewer, "nextRect"));
+                Call(viewer, "OnMouseDown", back); Call(viewer, "OnMouseUp", next);
+                Check(closes == 0 && (int)Field(viewer, "index") == 0, "cross-button drag activated");
+                Call(viewer, "OnMouseDown", next); viewer.Capture = false; Call(viewer, "OnMouseUp", next);
+                Check((int)Field(viewer, "index") == 0, "capture loss activated navigation");
+                ArchivePreview p = (ArchivePreview)Field(viewer, "current");
+                ArchiveEntryInfo folder = Find(p, "子目录 a");
+                Call(viewer, "ShowFolder", folder, null);
+                object first = ((System.Collections.IList)Field(viewer, "crumbs"))[0];
+                MouseEventArgs crumb = at((Rectangle)first.GetType().GetField("Bounds").GetValue(first));
+                Call(viewer, "OnMouseDown", crumb); Call(viewer, "OnMouseUp", back);
+                Check(Field(viewer, "folder") == folder, "breadcrumb drag activated");
+                Call(viewer, "OnMouseDown", crumb); Call(viewer, "OnMouseUp", crumb);
+                Check(Field(viewer, "folder") == p.Root, "breadcrumb click ignored");
+                Call(viewer, "OnMouseDown", next); Call(viewer, "OnMouseUp", next);
+                Check((int)Field(viewer, "index") == 1, "next click ignored");
+                // 在读取完成前按下，完成后仍在同一按钮上松开，应当只切一次。
+                Call(viewer, "OnMouseDown", next);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Call(viewer, "OnMouseUp", next);
+                Check((int)Field(viewer, "index") == 0, "load completion cancelled a pending click");
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Call(viewer, "OnMouseDown", next); Call(viewer, "Step", 1); Call(viewer, "OnMouseUp", next);
+                Check((int)Field(viewer, "index") == 1, "stale click survived a separate archive switch");
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Call(viewer, "OnMouseDown", back); Call(viewer, "OnMouseUp", back);
+                Check(closes == 1 && !viewer.Capture, "back click or capture release");
+            }
+        }
+
+        private static void ArchiveLayout()
+        {
+            using (DpiAwareForm form = new DpiAwareForm())
+            using (ArchiveViewerControl viewer = new ArchiveViewerControl())
+            {
+                form.Controls.Add(viewer);
+                viewer.Open(new List<string> { MakeZip("layout.zip", null, ArchiveSample) }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                ArchivePreview p = (ArchivePreview)Field(viewer, "current");
+                Call(viewer, "ShowFolder", Find(p, "子目录 a/深层"), null);
+                ListView list = (ListView)Field(viewer, "list");
+                foreach (int dpi in new[] { 96, 144, 192, 96 })
+                {
+                    SetTestDpi(form, dpi, new Rectangle(10, 10, 960, 560));
+                    viewer.Size = new Size(DpiHelper.Scale(240, dpi), DpiHelper.Scale(420, dpi));
+                    Rectangle open = ((Control)Field(viewer, "externalButton")).Bounds;
+                    foreach (object crumb in (System.Collections.IList)Field(viewer, "crumbs"))
+                        Check(!open.IntersectsWith((Rectangle)crumb.GetType().GetField("Bounds").GetValue(crumb)), "breadcrumb overlapped external button");
+                    viewer.Size = new Size(DpiHelper.Scale(480, dpi), DpiHelper.Scale(420, dpi));
+                    Rectangle back = (Rectangle)Field(viewer, "backRect");
+                    Check(back.Top == DpiHelper.Scale(6, dpi) && ((ImageList)Field(viewer, "icons")).ImageSize.Width == DpiHelper.Scale(16, dpi)
+                        && ((ImageList)Field(viewer, "rowSpacer")).ImageSize.Height == DpiHelper.Scale(30, dpi), "archive DPI " + dpi);
+                    int width = 0;
+                    foreach (ColumnHeader column in list.Columns) width += column.Width;
+                    Check(width <= list.ClientSize.Width && list.Columns[0].Width >= DpiHelper.Scale(100, dpi), "columns overflow at " + dpi);
+                }
+                p.Truncated = true; p.HasEncrypted = true;
+                p.Warning = "文件夹超过 50,000 个，仅显示已读取的内容；部分条目路径层级过深，未列出";
+                IntPtr listHandle = list.Handle;
+                list.SelectedIndices.Clear(); list.SelectedIndices.Add(1);
+                Call(viewer, "ActivateSelected");
+                Check((string)Field(viewer, "hint") != null, "no file hint");
+                int fullHint = 0;
+                foreach (int width in new[] { 1000, 584, 480 })
+                {
+                    viewer.Width = width;
+                    using (Bitmap frame = new Bitmap(viewer.Width, viewer.Height))
+                    using (Graphics g = Graphics.FromImage(frame))
+                    {
+                        g.Clear(Theme.Background);
+                        Call(viewer, "DrawInfoBar", g);
+                        Rectangle bar = (Rectangle)Field(viewer, "infoBarRect");
+                        Check(frame.GetPixel(20, bar.Top + bar.Height / 2).ToArgb() == Theme.WarningBg.ToArgb(), "hint hid the warning badge");
+                        int ink = 0;
+                        for (int x = 0; x < width - 96; x++) for (int y = bar.Top; y < bar.Bottom; y++)
+                        {
+                            Color c = frame.GetPixel(x, y);
+                            if (c.B > c.R + 65 && c.B > c.G + 40) ink++;
+                        }
+                        if (width == 1000) fullHint = ink;
+                        Check(ink > 0 && ink >= fullHint * 0.95, "long warning hid the file hint at " + width);
+                    }
+                }
+                Dictionary<string, string> types = (Dictionary<string, string>)Field(viewer, "typeNames");
+                for (int i = 0; i < 1000; i++) Call(viewer, "TypeText", new ArchiveEntryInfo { Name = "file.ext" + i });
+                Check(types.Count <= 256 && (string)Call(viewer, "TypeText", new ArchiveEntryInfo { Name = "file.ext999" }) == "EXT999 文件", "type cache grew beyond limit");
+            }
+        }
+
         private static void ArchiveSortSpeed()
         {
             string path = Path.Combine(root, "sort-speed.zip");
@@ -3409,15 +3622,50 @@ namespace AppManager
                 viewer.Open(new List<string> { path }, 0);
                 Pump(delegate { return !(bool)Field(viewer, "loading"); });
                 List<ArchiveEntryInfo> rows = (List<ArchiveEntryInfo>)Field(viewer, "rows");
+                ListView list = (ListView)Field(viewer, "list");
+                handle = list.Handle;
+                ArchiveEntryInfo selected = rows[427];
+                bool first = true;
                 foreach (int column in new int[] { 2, 2, 1, 3, 0, 0 })
                 {
                     Stopwatch elapsed = Stopwatch.StartNew();
                     Call(viewer, "SortBy", column);
                     long ms = elapsed.ElapsedMilliseconds;
-                    Console.WriteLine("  SortBy(" + column + ") 60k rows: " + ms + " ms");
+                    if (first)
+                    {
+                        Check((bool)Field(viewer, "sorting"), "type sort ran synchronously");
+                        list.SelectedIndices.Clear(); list.SelectedIndices.Add(427);
+                    }
+                    else Check(!(bool)Field(viewer, "sorting"), "repeated type click restarted work");
+                    Pump(delegate { return !(bool)Field(viewer, "sorting"); });
+                    Console.WriteLine("  SortBy(" + column + ") 60k rows: UI " + ms + " ms, total " + elapsed.ElapsedMilliseconds + " ms");
                     Check(ms < 1000, "sorting 60k rows stalled the UI for " + ms + " ms");
-                    Check(rows.Count == 60000, "rows lost by sort");
+                    Check(rows.Count == 60000 && rows[list.SelectedIndices[0]] == selected, "rows or latest selection lost by sort");
+                    if (column == 2)
+                    {
+                        Check((int)Field(viewer, "sortColumn") == 2, "type sort failed");
+                        string previous = null;
+                        Dictionary<string, string> types = (Dictionary<string, string>)Field(viewer, "typeNames");
+                        foreach (ArchiveEntryInfo entry in rows)
+                        {
+                            string type = types[ArchiveViewerControl.Extension(entry)];
+                            int cmp = string.Compare(previous, type, StringComparison.CurrentCulture);
+                            Check(previous == null || (first ? cmp <= 0 : cmp >= 0), "type order incorrect");
+                            previous = type;
+                        }
+                    }
+                    first = false;
                 }
+                Call(viewer, "SortBy", 2); Call(viewer, "SortBy", 2);
+                Pump(delegate { return !(bool)Field(viewer, "sorting"); });
+                Check((bool)Field(viewer, "sortDescending") && (int)Field(viewer, "sortColumn") == 2, "lost direction during sort");
+                Call(viewer, "SortBy", 0); Call(viewer, "SortBy", 2); Call(viewer, "SortBy", 0);
+                Check(!(bool)Field(viewer, "sorting") && rows[0].Name == "file0.txt", "late sort after switching columns");
+                Call(viewer, "SortBy", 2);
+                string small = MakeZip("after-sort.zip", null, new[] { new[] { "only.txt", "a" } });
+                viewer.Open(new List<string> { small }, 0);
+                Pump(delegate { return !(bool)Field(viewer, "loading"); });
+                Check(!(bool)Field(viewer, "sorting") && rows.Count == 1 && rows[0].Name == "only.txt", "stale rows after switch");
                 viewer.ClosePreview();
             }
         }

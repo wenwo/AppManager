@@ -4722,26 +4722,29 @@ namespace AppManager
             bool image = !text && (MediaRules.IsPdf(first.TargetPath)
                 || (currentCategory == "证件" && MediaRules.IsImage(first.TargetPath)));
             bool video = !text && !image && MediaRules.IsVideo(first.TargetPath);
-            if (!text && !image && !video) return false;
+            bool archive = MediaRules.IsArchive(first.TargetPath);
+            if (!text && !image && !video && !archive) return false;
             if (!FlushPendingSearch()) return true;
             List<string> selected = new List<string>();
             int skipped = 0;
             foreach (AppInfo item in apps)
             {
                 bool embedded = IsEmbeddedViewerItem(item);
-                bool matches = video ? MediaRules.IsVideo(item.TargetPath)
+                bool matches = archive ? MediaRules.IsArchive(item.TargetPath)
+                    : video ? MediaRules.IsVideo(item.TargetPath)
                     : text ? MediaRules.IsText(item.TargetPath)
                     : MediaRules.IsImageDocument(item.TargetPath);
                 if (embedded && matches)
                     selected.Add(item.TargetPath);
                 else if (keyboard || embedded) skipped++;
             }
-            if (video) OpenVideoSequence(first, selected);
+            if (archive) OpenArchiveSequence(first, selected);
+            else if (video) OpenVideoSequence(first, selected);
             else if (text) OpenTextSequence(first, selected);
             else OpenImageSequence(first, selected);
             if (skipped > 0)
                 importTip.Show("另有 " + skipped + " 个项目使用其他查看器，请单独打开。",
-                    video ? (Control)videoPlayer : text ? (Control)textViewer : imageViewer, Dpi(16), Dpi(44), 5000);
+                    archive ? (Control)archiveViewer : video ? (Control)videoPlayer : text ? (Control)textViewer : imageViewer, Dpi(16), Dpi(44), 5000);
             return true;
         }
 
@@ -4814,7 +4817,11 @@ namespace AppManager
         private void ShowArchiveViewer(AppInfo app)
         {
             if (!FlushPendingSearch()) return;
-            List<string> archives = MediaSequence(MediaRules.IsArchive, false);
+            OpenArchiveSequence(app, MediaSequence(MediaRules.IsArchive, false));
+        }
+
+        private void OpenArchiveSequence(AppInfo app, List<string> archives)
+        {
             int idx = archives.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { archives.Insert(0, app.TargetPath); idx = 0; }
             HideOtherViewers(archiveViewer);
@@ -5381,7 +5388,9 @@ namespace AppManager
 
             List<AppInfo> targets = new List<AppInfo>();
             targets.Add(app);
-            List<MenuWindow.MenuItem> items = BuildContextMenu(app, targets);
+            Action reopen = null;
+            if (viewer == archiveViewer) reopen = delegate { archiveViewer.ReloadCurrent(path); };
+            List<MenuWindow.MenuItem> items = BuildContextMenu(app, targets, reopen);
             WrapViewerMenuItems(items, path, viewer, new HashSet<MenuWindow.MenuItem>());
             return items;
         }
@@ -5523,6 +5532,11 @@ namespace AppManager
 
         private List<MenuWindow.MenuItem> BuildContextMenu(AppInfo app, List<AppInfo> targets)
         {
+            return BuildContextMenu(app, targets, null);
+        }
+
+        private List<MenuWindow.MenuItem> BuildContextMenu(AppInfo app, List<AppInfo> targets, Action reopen)
+        {
             List<MenuWindow.MenuItem> items = new List<MenuWindow.MenuItem>();
             bool website = contentMode == SidebarControl.ContentMode.Website;
             bool readOnly = IsReadOnlyCategory(currentCategory);
@@ -5544,7 +5558,7 @@ namespace AppManager
             else if (readOnly)
             {
                 // 与双击一致：图片/视频走应用内查看器与播放器，其余交给系统启动
-                items.Add(MkMenu("打开", delegate { OnLaunch(app); }));
+                items.Add(MkMenu("打开", reopen ?? delegate { OnLaunch(app); }));
                 items.Add(MkMenu("打开所在位置", delegate { Launcher.OpenFileLocation(app); }));
                 items.Add(MkSep());
                 AddCopyFilesMenu(items, targets);
@@ -5562,7 +5576,7 @@ namespace AppManager
                 if (app.IsFile)
                 {
                     // 文件/文件夹条目：打开自身 + 定位（媒体文件与双击一致，走应用内查看器/播放器）
-                    items.Add(MkMenu(app.IsFolder ? "打开文件夹" : "打开文件", delegate { OnLaunch(app); }));
+                    items.Add(MkMenu(app.IsFolder ? "打开文件夹" : "打开文件", reopen ?? delegate { OnLaunch(app); }));
                     items.Add(MkMenu("打开所在位置", delegate { Launcher.OpenFileLocation(app); }));
                     // 用户添加的条目可改名
                     if (FindAddedEntry(app.TargetPath, currentCategory) >= 0 || IsAddedAnywhere(app.TargetPath))
@@ -7852,6 +7866,12 @@ namespace AppManager
             if (keyData == Keys.Escape && search != null && !string.IsNullOrEmpty(search.Text))
             {
                 search.Text = string.Empty;   // 触发 TextChanged → RefreshGrid
+                return true;
+            }
+            if (keyData == Keys.Escape && search != null && search.ContainsFocus && archiveViewer != null && archiveViewer.Visible)
+            {
+                HideArchiveViewer();
+                if (grid.Visible) grid.Focus();
                 return true;
             }
             // Esc：集合内容内先回到信息页；信息页再回到「全部」，符合「一处撤销」的直觉

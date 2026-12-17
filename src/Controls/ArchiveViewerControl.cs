@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using CancellationToken = System.Threading.CancellationToken;
 
 namespace AppManager.Controls
 {
@@ -19,27 +20,31 @@ namespace AppManager.Controls
 
         private const int MaxIconTypes = 512;      // 扩展名种类过多（构造的压缩包）时其余共用通用图标
         private const int MaxTypeNames = 256;      // 每种扩展名查一次系统类型名（约 0.6 ms）；超出后用「XXX 文件」
+        private static readonly char[] InvalidNameChars = Path.GetInvalidFileNameChars();
 
         private readonly ListView list;
         private readonly ImageList icons;
         private readonly ImageList rowSpacer;   // 不放图片，只用它的高度撑开行高；图标由 DrawRowCell 从 icons 里画
         private readonly PreviewLoader<ArchivePreview> loader;
+        private readonly PreviewLoader<int[]> typeSorter;
         private readonly RoundButton externalButton;
         private readonly Timer hintTimer;
         private readonly List<string> paths = new List<string>();
         private readonly List<ArchiveEntryInfo> rows = new List<ArchiveEntryInfo>();   // null 为「上一级」行
         private readonly List<Crumb> crumbs = new List<Crumb>();
         private readonly Dictionary<string, int> iconIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> typeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private Dictionary<string, string> typeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private int index;
         private ArchivePreview current;
         private ArchiveEntryInfo folder;
         private bool loading, loadFailed;
-        private string failureText = "无法读取此压缩包";
+        private string failureText;
         private string hint;
         private int sortColumn;
-        private bool sortDescending;
-        private int hoverCrumb = -1;
+        private bool sortDescending, sorting;
+        private enum Button { None, Back, Previous, Next, Crumb }
+        private Button hovered, pressed;
+        private ArchiveEntryInfo hoverCrumb, pressedCrumb;
         private Rectangle backRect, prevRect, nextRect, infoBarRect;
 
         /// <summary>当前浏览的压缩包；无内容时为 null。</summary>
@@ -84,6 +89,7 @@ namespace AppManager.Controls
             TabStop = true;
             Visible = false;
             loader = new PreviewLoader<ArchivePreview>(this);
+            typeSorter = new PreviewLoader<int[]>(this);
 
             externalButton = new RoundButton { Text = "外部打开", Accent = false };
             externalButton.Click += delegate
@@ -149,7 +155,6 @@ namespace AppManager.Controls
             if (paths.Count == 0) { ClosePreview(); RequestClose(); return; }
             index = Math.Min(Math.Max(startIndex, 0), paths.Count - 1);
             Visible = true;
-            Focus();
             LoadCurrent();
         }
 
@@ -180,6 +185,7 @@ namespace AppManager.Controls
 
         private void ResetContent()
         {
+            CancelSort();
             current = null;
             folder = null;
             rows.Clear();
@@ -187,18 +193,25 @@ namespace AppManager.Controls
             list.VirtualListSize = 0;
             list.Visible = false;
             crumbs.Clear();
-            hoverCrumb = -1;
+            ResetButtons();
+        }
+
+        internal void ReloadCurrent(string path)
+        {
+            if (Visible && CurrentPath != null && string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase))
+                LoadCurrent();
         }
 
         private void LoadCurrent()
         {
+            Focus();   // 切包时先从旧列表接回焦点，读取期间用户仍可转到搜索框。
             loader.Clear();
             ResetContent();
             hintTimer.Stop();
             hint = null;
             loadFailed = false;
             loading = true;
-            failureText = "无法读取此压缩包";
+            failureText = null;
             string path = paths[index];
             LayoutChrome();
             loader.Load(delegate(System.Threading.CancellationToken cancellation)
@@ -212,14 +225,13 @@ namespace AppManager.Controls
                 loading = false;
                 if (error != null)
                 {
-                    failureText = "无法读取此压缩包：" + error.Message;
+                    failureText = error.Message;
                     loadFailed = true;
                     LayoutChrome();
                 }
                 else
                 {
                     current = preview;
-                    EnsureIconSize();
                     ShowFolder(preview.Root, null);
                 }
                 Invalidate();
@@ -232,6 +244,10 @@ namespace AppManager.Controls
         private void ShowFolder(ArchiveEntryInfo target, ArchiveEntryInfo select)
         {
             if (current == null || target == null) return;
+            bool focusList = folder != null || Focused;
+            if (folder != null) ResetButtons();   // 首次加载完成时保留正在按住的返回或切包按钮。
+            hintTimer.Stop();
+            hint = null;
             folder = target;
             FillRows();
             list.SelectedIndices.Clear();
@@ -246,7 +262,7 @@ namespace AppManager.Controls
                 list.Items[selected].Focused = true;
                 list.EnsureVisible(selected);
                 list.Invalidate();
-                list.Focus();
+                if (focusList) list.Focus();
             }
             LayoutChrome();
             Invalidate();
@@ -266,7 +282,7 @@ namespace AppManager.Controls
             ArchiveEntryInfo entry = rows[i];
             if (entry == null) GoUp();
             else if (entry.IsFolder) ShowFolder(entry, null);
-            else ShowHint("暂不支持直接打开压缩包内的文件，可点「外部打开」用其它程序查看");
+            else ShowHint("请点「外部打开」查看包内文件");
         }
 
         private void ShowHint(string text)
@@ -292,16 +308,16 @@ namespace AppManager.Controls
             ListViewItem item;
             if (entry == null)
             {
-                item = new ListViewItem("..", IconFor(null));
+                item = new ListViewItem("..");
                 item.SubItems.Add(string.Empty);
                 item.SubItems.Add("上一级");
                 item.SubItems.Add(string.Empty);
             }
             else
             {
-                item = new ListViewItem(entry.Name, IconFor(entry));
+                item = new ListViewItem(entry.Name);
                 item.SubItems.Add(SizeText(entry));
-                item.SubItems.Add(entry.Encrypted ? TypeText(entry) + " · 已加密" : TypeText(entry));
+                item.SubItems.Add(entry.Encrypted ? "已加密 · " + TypeText(entry) : TypeText(entry));
                 item.SubItems.Add(entry.Modified == DateTime.MinValue ? string.Empty : entry.Modified.ToString("yyyy-MM-dd HH:mm"));
             }
             e.Item = item;
@@ -333,19 +349,24 @@ namespace AppManager.Controls
             int dot = name.LastIndexOf('.');
             if (dot < 0 || dot == name.Length - 1 || name.Length - dot > 16) return string.Empty;
             string ext = name.Substring(dot);
-            if (ext.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || ext.IndexOf(' ') >= 0) return string.Empty;
+            if (ext.IndexOfAny(InvalidNameChars) >= 0 || ext.IndexOf(' ') >= 0) return string.Empty;
             return ext.ToLowerInvariant();
         }
 
         private string TypeText(ArchiveEntryInfo entry)
         {
+            return ResolveType(entry, typeNames);
+        }
+
+        private static string ResolveType(ArchiveEntryInfo entry, Dictionary<string, string> cache)
+        {
             if (entry.IsFolder) return "文件夹";
             string ext = Extension(entry);
             string name;
-            if (typeNames.TryGetValue(ext, out name)) return name;
-            name = typeNames.Count < MaxTypeNames ? Icons.ExtensionTypeName(ext, false) : null;
+            if (cache.TryGetValue(ext, out name)) return name;
+            name = cache.Count < MaxTypeNames ? Icons.ExtensionTypeName(ext, false) : null;
             if (string.IsNullOrEmpty(name)) name = ext.Length > 0 ? ext.Substring(1).ToUpperInvariant() + " 文件" : "文件";
-            typeNames[ext] = name;
+            if (cache.Count < MaxTypeNames) cache[ext] = name;
             return name;
         }
 
@@ -426,52 +447,137 @@ namespace AppManager.Controls
         /// </summary>
         private void FillRows()
         {
+            CancelSort();
             List<ArchiveEntryInfo> children = folder.Children;   // 已按名称排好
             rows.Clear();
             if (folder.Parent != null) rows.Add(null);
-            if (sortColumn == 0 && !sortDescending || children.Count < 2) { rows.AddRange(children); return; }
+            if (sortColumn == 2 && children.Count >= MaxTypeNames)
+            {
+                rows.AddRange(children);
+                StartTypeSort();
+            }
+            else if (sortColumn == 0 || children.Count < 2)
+            {
+                rows.AddRange(children);
+                if (sortDescending) ReverseGroups();
+            }
+            else AppendSorted(children, SortOrder(children, sortColumn, typeNames, CancellationToken.None));
+        }
+
+        private void CancelSort()
+        {
+            if (!sorting) return;
+            typeSorter.Clear();
+            sorting = false;
+            Invalidate(infoBarRect);
+        }
+
+        // 子项在加载后不再变化。后台只写自己的类型缓存，发布时再取最新的方向和选中项。
+        private void StartTypeSort()
+        {
+            ArchiveEntryInfo target = folder;
+            Dictionary<string, string> cache = new Dictionary<string, string>(typeNames, StringComparer.OrdinalIgnoreCase);
+            sorting = true;
+            Invalidate(infoBarRect);
+            typeSorter.Load(delegate(CancellationToken token) { return SortOrder(target.Children, 2, cache, token); },
+                delegate(int[] order, Exception error)
+                {
+                    if (target != folder || sortColumn != 2) return;
+                    sorting = false;
+                    if (error != null)
+                    {
+                        sortColumn = 0;
+                        sortDescending = false;
+                        UpdateSortArrows();
+                        ShowHint("类型排序失败，已按名称排列。可再次点击类型重试");
+                    }
+                    else typeNames = cache;
+                    ReorderRows(false, order);
+                    Invalidate(infoBarRect);
+                });
+        }
+
+        private static int[] SortOrder(List<ArchiveEntryInfo> children, int column, Dictionary<string, string> cache, CancellationToken token)
+        {
             int n = children.Count;
             long[] keys = new long[n];
-            if (sortColumn == 2)
+            if (column == 2)
             {
                 string[] types = new string[n];
                 List<string> distinct = new List<string>();
                 HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
                 for (int i = 0; i < n; i++)
                 {
-                    types[i] = TypeText(children[i]);
+                    if ((i & 63) == 0) token.ThrowIfCancellationRequested();
+                    types[i] = ResolveType(children[i], cache);
                     if (seen.Add(types[i])) distinct.Add(types[i]);
                 }
-                distinct.Sort(StringComparer.CurrentCulture);
+                StringComparer comparer = StringComparer.CurrentCulture;
+                distinct.Sort(delegate(string x, string y)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return comparer.Compare(x, y);
+                });
                 Dictionary<string, int> rank = new Dictionary<string, int>(StringComparer.Ordinal);
                 for (int i = 0; i < distinct.Count; i++) rank[distinct[i]] = i;
                 for (int i = 0; i < n; i++) keys[i] = rank[types[i]];
             }
-            else if (sortColumn == 1) for (int i = 0; i < n; i++) keys[i] = children[i].Size;
-            else if (sortColumn == 3) for (int i = 0; i < n; i++) keys[i] = children[i].Modified.Ticks;
+            else if (column == 1) for (int i = 0; i < n; i++) keys[i] = children[i].Size;
+            else if (column == 3) for (int i = 0; i < n; i++) keys[i] = children[i].Modified.Ticks;
             int[] order = new int[n];
             for (int i = 0; i < n; i++) order[i] = i;
-            bool descending = sortDescending;
             Array.Sort(order, delegate(int x, int y)
             {
+                token.ThrowIfCancellationRequested();
                 bool fx = children[x].IsFolder, fy = children[y].IsFolder;
                 if (fx != fy) return fx ? -1 : 1;
                 int r = keys[x].CompareTo(keys[y]);
                 if (r == 0) r = x.CompareTo(y);
-                return descending ? -r : r;
+                return r;
             });
-            for (int i = 0; i < n; i++) rows.Add(children[order[i]]);
+            return order;
+        }
+
+        private void AppendSorted(List<ArchiveEntryInfo> children, int[] order)
+        {
+            foreach (int i in order) rows.Add(children[i]);
+            if (sortDescending) ReverseGroups();
+        }
+
+        // 同列切换方向只需反转两段，保留「上一级」和文件夹优先的顺序。
+        private void ReverseGroups()
+        {
+            int start = folder.Parent == null ? 0 : 1;
+            int files = start;
+            while (files < rows.Count && rows[files].IsFolder) files++;
+            rows.Reverse(start, files - start);
+            rows.Reverse(files, rows.Count - files);
         }
 
         private void SortBy(int column)
         {
-            if (column == sortColumn) sortDescending = !sortDescending;
+            bool reverse = column == sortColumn;
+            if (reverse) sortDescending = !sortDescending;
             else { sortColumn = column; sortDescending = column == 1 || column == 3; }   // 大小、时间默认从大到小
             UpdateSortArrows();
             if (current == null || folder == null) return;
+            if (reverse && sorting) return;   // 复用在途的升序结果
+            if (!reverse && column == 2 && folder.Children.Count >= MaxTypeNames) { StartTypeSort(); return; }
+            ReorderRows(reverse, null);
+        }
+
+        private void ReorderRows(bool reverse, int[] order)
+        {
             int old = list.SelectedIndices.Count > 0 ? list.SelectedIndices[0] : -1;
             ArchiveEntryInfo selected = old >= 0 && old < rows.Count ? rows[old] : null;   // null 也可能是「上一级」行
-            FillRows();
+            if (order != null)
+            {
+                rows.Clear();
+                if (folder.Parent != null) rows.Add(null);
+                AppendSorted(folder.Children, order);
+            }
+            else if (reverse) ReverseGroups();
+            else FillRows();
             list.SelectedIndices.Clear();
             int i = old < 0 ? -1 : selected != null ? rows.IndexOf(selected) : 0;   // 「上一级」行排序后仍在首行
             if (i >= 0) { list.SelectedIndices.Add(i); list.Items[i].Focused = true; list.EnsureVisible(i); }
@@ -519,7 +625,7 @@ namespace AppManager.Controls
             if (e.ColumnIndex == 0)
             {
                 int size = icons.ImageSize.Width;
-                // 不读 e.Item.ImageIndex：列表挂的是撑行高的空图片表，ImageIndex 会被它截成 -1
+                // 仅绘制名称列时查图标，虚拟列表取行无需预取。
                 int icon = e.ItemIndex >= 0 && e.ItemIndex < rows.Count ? IconFor(rows[e.ItemIndex]) : -1;
                 if (icon >= 0 && icon < icons.Images.Count)
                     icons.Draw(g, r.X + Dpi(8), r.Y + (r.Height - size) / 2, icon);
@@ -586,9 +692,11 @@ namespace AppManager.Controls
 
         private void LayoutChrome()
         {
+            EnsureIconSize();
             int buttonY = Dpi(6), buttonH = Dpi(30);
-            externalButton.Bounds = new Rectangle(Math.Max(0, Width - Dpi(112)), buttonY, Dpi(96), buttonH);
-            backRect = new Rectangle(ChromePad, 6, Dpi(76), TopBarH - 12);
+            backRect = new Rectangle(ChromePad, buttonY, Dpi(76), buttonH);
+            int buttonWidth = Math.Min(Dpi(96), Math.Max(0, Width - ChromePad - backRect.Right - Dpi(8)));
+            externalButton.Bounds = new Rectangle(Width - ChromePad - buttonWidth, buttonY, buttonWidth, buttonH);
             int infoTop = Height - InfoBarH;
             infoBarRect = new Rectangle(0, infoTop, Width, InfoBarH);
             int pillW = PillBtnW * 2;
@@ -601,12 +709,14 @@ namespace AppManager.Controls
             LayoutCrumbs();
         }
 
-        /// <summary>名称列占满剩余宽度，其余列按 DPI 固定宽度。</summary>
+        /// <summary>窄窗口先收窄类型列，再收窄名称列，保留大小和时间的可读性。</summary>
         private void LayoutColumns()
         {
             if (list.Columns.Count < 4) return;
-            int size = Dpi(90), type = Dpi(150), time = Dpi(140);
-            int name = Math.Max(Dpi(160), list.ClientSize.Width - size - type - time - SystemInformation.VerticalScrollBarWidth);
+            int size = Dpi(90), time = Dpi(140);
+            int available = list.ClientSize.Width - size - time;
+            int type = Math.Max(Dpi(90), Math.Min(Dpi(150), available - Dpi(160)));
+            int name = Math.Max(Dpi(100), available - type);
             if (list.Columns[0].Width != name) list.Columns[0].Width = name;
             if (list.Columns[1].Width != size) list.Columns[1].Width = size;
             if (list.Columns[2].Width != type) list.Columns[2].Width = type;
@@ -618,16 +728,17 @@ namespace AppManager.Controls
         {
             crumbs.Clear();
             if (paths.Count == 0) return;
+            int left = backRect.Right + Dpi(12), right = externalButton.Left - Dpi(12);
+            if (right - left < Dpi(24)) return;
             List<Crumb> chain = new List<Crumb>();
             for (ArchiveEntryInfo node = folder; node != null; node = node.Parent)
-                chain.Insert(0, new Crumb { Text = node.Parent == null ? Path.GetFileName(paths[index]) : node.Name, Target = node });
+                chain.Add(new Crumb { Text = node.Parent == null ? Path.GetFileName(paths[index]) : node.Name, Target = node });
+            chain.Reverse();
             if (chain.Count == 0) chain.Add(new Crumb { Text = Path.GetFileName(paths[index]) });
             chain[chain.Count - 1].Target = null;   // 当前目录不可点击
 
             Font font = Theme.ButtonFont;
             TextFormatFlags flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
-            int left = backRect.Right + Dpi(12);
-            int right = externalButton.Left - Dpi(12);
             int sep = SeparatorWidth();
             int ellipsis = TextRenderer.MeasureText("…", font, Size.Empty, flags).Width + Dpi(4);
             int[] widths = new int[chain.Count];
@@ -643,7 +754,7 @@ namespace AppManager.Controls
                 used += sep + widths[first];
             }
             int x = left;
-            if (first > 0)
+            if (first > 0 && available >= ellipsis + sep + Dpi(24))
             {
                 crumbs.Add(new Crumb { Text = "…", Bounds = new Rectangle(x, 0, ellipsis, TopBarH) });
                 x += ellipsis + sep;
@@ -684,28 +795,30 @@ namespace AppManager.Controls
         {
             Rectangle area = ListArea;
             if (area.Width <= 0 || area.Height <= 0) return;
-            using (SolidBrush b = new SolidBrush(Color.White)) g.FillRectangle(b, area);
+            using (SolidBrush b = new SolidBrush(Theme.Card)) g.FillRectangle(b, area);
             using (Pen p = new Pen(Theme.Separator, 1)) g.DrawRectangle(p, area);
-            string message = loadFailed ? failureText
-                : loading ? "正在读取…"
-                : current != null && rows.Count == 0 ? "压缩包为空" : null;
-            if (message != null)
+            if (loading)
                 using (SolidBrush b = new SolidBrush(Theme.TextSecondary))
-                    Draw.DrawStringCenter(g, message, Theme.BodyFont, b, area);
+                    Draw.DrawStringCenter(g, "正在读取…", Theme.BodyFont, b, area);
+            else if (loadFailed)
+                Draw.DrawEmptyState(g, area, "\uE7BA", "无法读取此压缩包", new[] { failureText, "可点右上角「外部打开」尝试查看。" }, DpiHelper.ForControl(this));
+            else if (current != null && rows.Count == 0)
+                Draw.DrawEmptyState(g, area, "\uE8B7", current.Warning == null ? "压缩包为空" : "没有可显示的条目",
+                    current.Warning == null ? null : new[] { current.Warning }, DpiHelper.ForControl(this));
         }
 
         private void DrawTopBar(Graphics g)
         {
-            Draw.DrawBackButton(g, backRect, false, false, DpiHelper.ForControl(this));
+            Draw.DrawBackButton(g, backRect, hovered == Button.Back, pressed == Button.Back, DpiHelper.ForControl(this));
             TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
-                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
             int sep = SeparatorWidth();
             for (int i = 0; i < crumbs.Count; i++)
             {
                 Crumb crumb = crumbs[i];
                 bool last = i == crumbs.Count - 1;
                 Color color = last ? Theme.TextPrimary
-                    : crumb.Target != null && i == hoverCrumb ? Theme.AccentText : Theme.TextSecondary;
+                    : crumb.Target != null && crumb.Target == hoverCrumb ? Theme.AccentText : Theme.TextSecondary;
                 TextRenderer.DrawText(g, crumb.Text, Theme.ButtonFont, crumb.Bounds, color, flags);
                 if (!last)
                     TextRenderer.DrawText(g, " › ", Theme.ButtonFont,
@@ -715,15 +828,24 @@ namespace AppManager.Controls
 
         private void DrawPill(Graphics g)
         {
+            Rectangle pill = new Rectangle(prevRect.X, prevRect.Y, prevRect.Width + nextRect.Width, PillH);
+            Draw.DrawShadow(g, pill, PillH / 2, 0.8f);
             using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
-                Draw.FillRoundedRect(g, b, new Rectangle(prevRect.X, prevRect.Y, prevRect.Width + nextRect.Width, PillH), PillH / 2);
+                Draw.FillRoundedRect(g, b, pill, PillH / 2);
             DrawChevron(g, prevRect, true);
             DrawChevron(g, nextRect, false);
         }
 
         private void DrawChevron(Graphics g, Rectangle r, bool left)
         {
-            using (Pen p = new Pen(paths.Count < 2 ? Color.FromArgb(90, 255, 255, 255) : Color.White, 1.8F))
+            Button button = left ? Button.Previous : Button.Next;
+            if (hovered == button || pressed == button)
+            {
+                Rectangle hot = Rectangle.Inflate(r, -Dpi(3), -Dpi(3));
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(pressed == button ? 60 : 34, Color.White)))
+                    Draw.FillRoundedRect(g, b, hot, hot.Height / 2);
+            }
+            using (Pen p = new Pen(paths.Count < 2 ? Color.FromArgb(90, 255, 255, 255) : Color.White, Dpi(18) / 10F))
             {
                 p.StartCap = System.Drawing.Drawing2D.LineCap.Round;
                 p.EndCap = System.Drawing.Drawing2D.LineCap.Round;
@@ -746,36 +868,66 @@ namespace AppManager.Controls
                 Math.Max(0, countR.Left - Dpi(12) - (infoBarRect.X + pad)), infoBarRect.Height);
             TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
                 | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-            if (hint != null) TextRenderer.DrawText(g, hint, Theme.BodyFont, textR, Theme.AccentText, flags);
-            else TextRenderer.DrawText(g, Summary(), Theme.BodyFont, textR, Theme.TextPrimary, flags);
+            string warning = current == null ? null : current.Warning;
+            if (current != null && current.HasEncrypted) warning = warning == null ? "含加密文件" : warning + " · 含加密文件";
+            if (warning != null && textR.Width > Dpi(24))
+            {
+                int inset = Dpi(8), height = Dpi(24);
+                int available = textR.Width;
+                if (hint != null)
+                    available = Math.Max(Dpi(48), available - TextRenderer.MeasureText(g, hint, Theme.BodyFont).Width - inset);
+                int width = TextRenderer.MeasureText(g, warning, Theme.CaptionFont).Width + inset * 2;
+                if (width > available && current.Warning != null && hint != null)
+                {
+                    warning = current.HasEncrypted ? "部分未显示 · 含加密文件" : "部分内容未显示";
+                    width = TextRenderer.MeasureText(g, warning, Theme.CaptionFont).Width + inset * 2;
+                }
+                width = Math.Min(width, Math.Min(available, textR.Width));
+                Rectangle badge = new Rectangle(textR.X, textR.Y + (textR.Height - height) / 2, width, height);
+                using (SolidBrush fill = new SolidBrush(Theme.WarningBg)) Draw.FillRoundedRect(g, fill, badge, Dpi(Theme.RadiusControl));
+                TextRenderer.DrawText(g, warning, Theme.CaptionFont, Rectangle.Inflate(badge, -inset, 0), Theme.WarningText, flags);
+                textR.X += width + inset;
+                textR.Width = Math.Max(0, textR.Width - width - inset);
+            }
+            if (textR.Width > 0) TextRenderer.DrawText(g, hint ?? (sorting ? "正在按类型排序…" : Summary()), Theme.BodyFont, textR,
+                hint == null ? Theme.TextPrimary : Theme.AccentText, flags);
             if (paths.Count > 0)
                 TextRenderer.DrawText(g, (index + 1) + " / " + paths.Count, Theme.CaptionFont, countR, Theme.TextSecondary,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
 
-        /// <summary>底栏摘要：文件名 · 数量 · 解压后大小 · 压缩包大小，以及加密/截断/损坏提示。</summary>
+        /// <summary>底栏先显示统计，文件名可在顶部路径查看。</summary>
         private string Summary()
         {
             if (paths.Count == 0 || index >= paths.Count) return string.Empty;
-            string text = Path.GetFileName(paths[index]);
-            if (current == null) return text;
-            text += " · " + (current.FolderCount > 0 ? current.FolderCount + " 个文件夹，" : string.Empty) + current.FileCount + " 个文件";
+            string name = Path.GetFileName(paths[index]);
+            if (current == null) return name;
+            string text = (current.FolderCount > 0 ? current.FolderCount + " 个文件夹，" : string.Empty) + current.FileCount + " 个文件";
             if (current.SizeUnknown && current.TotalSize == 0) text += " · 解压后大小未知";
             else text += " · 解压后 " + HumanSize(current.TotalSize) + (current.SizeUnknown ? "+" : string.Empty);
             text += " · 压缩包 " + HumanSize(current.ArchiveBytes);
-            if (current.HasEncrypted) text += " · 含加密文件";
-            if (current.Truncated) text += " · 仅列出前 " + ArchivePreview.MaxEntries.ToString("N0") + " 项";
-            if (current.Warning != null) text += " · " + current.Warning;
-            return text;
+            return text + " · " + name;
         }
 
         // ===== 交互 =====
 
-        private int CrumbAt(Point p)
+        private Button HitButton(Point p, out ArchiveEntryInfo target)
         {
-            for (int i = 0; i < crumbs.Count; i++)
-                if (crumbs[i].Target != null && crumbs[i].Bounds.Contains(p)) return i;
-            return -1;
+            target = null;
+            if (backRect.Contains(p)) return Button.Back;
+            if (paths.Count > 1 && prevRect.Contains(p)) return Button.Previous;
+            if (paths.Count > 1 && nextRect.Contains(p)) return Button.Next;
+            foreach (Crumb crumb in crumbs)
+                if (crumb.Target != null && crumb.Bounds.Contains(p)) { target = crumb.Target; return Button.Crumb; }
+            return Button.None;
+        }
+
+        private void ResetButtons()
+        {
+            pressed = hovered = Button.None;
+            pressedCrumb = hoverCrumb = null;
+            Capture = false;
+            Cursor = Cursors.Default;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -784,35 +936,64 @@ namespace AppManager.Controls
             if (e.Button == MouseButtons.XButton1) { GoUp(); return; }
             if (e.Button == MouseButtons.Right)
             {
+                ResetButtons();
+                Invalidate();
                 RequestResourceContext(PointToScreen(e.Location));
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
-            if (backRect.Contains(e.Location)) { RequestClose(); return; }
-            if (prevRect.Contains(e.Location)) { Step(-1); return; }
-            if (nextRect.Contains(e.Location)) { Step(1); return; }
-            int crumb = CrumbAt(e.Location);
-            if (crumb >= 0)
+            pressed = HitButton(e.Location, out pressedCrumb);
+            if (pressed != Button.None) { Capture = true; Invalidate(); }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left || pressed == Button.None) return;
+            ArchiveEntryInfo target;
+            Button hit = HitButton(e.Location, out target);
+            bool activate = hit == pressed && target == pressedCrumb;
+            ResetButtons();
+            Invalidate();
+            if (!activate) return;
+            if (hit == Button.Back) RequestClose();
+            else if (hit == Button.Previous) Step(-1);
+            else if (hit == Button.Next) Step(1);
+            else if (target != null)
             {
                 // 跳到上层目录时选中来时经过的那个子文件夹
-                ArchiveEntryInfo target = crumbs[crumb].Target, from = folder;
+                ArchiveEntryInfo from = folder;
                 while (from != null && from.Parent != target) from = from.Parent;
                 ShowFolder(target, from);
             }
         }
 
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && pressed != Button.None) { ResetButtons(); Invalidate(); }
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            int crumb = CrumbAt(e.Location);
-            Cursor = crumb >= 0 ? Cursors.Hand : Cursors.Default;
-            if (crumb != hoverCrumb) { hoverCrumb = crumb; Invalidate(new Rectangle(0, 0, Width, TopBarH)); }
+            ArchiveEntryInfo target;
+            Button hit = HitButton(e.Location, out target);
+            if (hit == hovered && target == hoverCrumb) return;
+            hovered = hit;
+            hoverCrumb = target;
+            Cursor = hit == Button.None ? Cursors.Default : Cursors.Hand;
+            Invalidate();
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (hoverCrumb >= 0) { hoverCrumb = -1; Invalidate(new Rectangle(0, 0, Width, TopBarH)); }
+            if (hovered == Button.None) return;
+            hovered = Button.None;
+            hoverCrumb = null;
+            Cursor = Cursors.Default;
+            Invalidate();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -829,6 +1010,7 @@ namespace AppManager.Controls
             if (disposing)
             {
                 loader.Dispose();
+                typeSorter.Dispose();
                 hintTimer.Dispose();
                 list.Dispose();
                 icons.Dispose();
