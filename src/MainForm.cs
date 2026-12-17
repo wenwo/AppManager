@@ -63,6 +63,8 @@ namespace AppManager
         private int musicOpenGeneration;   // 只认最后一次双击打开请求，分类切换或改播其它歌曲时丢弃旧查询
         private long videoMusicRequestGeneration;   // 打开视频时的音乐播放代次，之后的新音乐请求优先
         private System.Windows.Forms.Timer searchDebounce;   // 搜索输入防抖计时器
+        private string appliedSearch = string.Empty;
+        private bool restoringSearch;
         private ToggleSwitch viewToggle;
         private Label toggleLabel;
         private RoundButton organizeBtn;
@@ -1072,10 +1074,11 @@ namespace AppManager
             // 输入防抖：连续按键期间不反复全量刷新（RefreshGrid 遍历全集较重），停顿 250ms 后刷新一次；
             // 清空搜索时立即刷新，保证 Esc/删空即时恢复全量列表
             searchDebounce = new System.Windows.Forms.Timer { Interval = 250 };
-            searchDebounce.Tick += delegate { RefreshGrid(); };
+            searchDebounce.Tick += delegate { ApplySearch(); };
             search.TextChanged += delegate
             {
-                if (string.IsNullOrEmpty(search.Text)) RefreshGrid();
+                if (restoringSearch) return;
+                if (string.IsNullOrEmpty(search.Text)) ApplySearch();
                 else
                 {
                     searchDebounce.Stop();
@@ -1107,7 +1110,10 @@ namespace AppManager
             {
                 if (restoringViewToggle) { UpdateToggleLabel(); return; }
                 if (!SaveCategoryGridMode(currentCategory, viewToggle.Checked))
+                {
                     RestoreViewToggle(GetCategoryGridMode(currentCategory));
+                    return;
+                }
                 grid.GridMode = viewToggle.Checked;
                 StartIconLoad();
                 SyncHeaderStrip();
@@ -1756,6 +1762,15 @@ namespace AppManager
         /// <summary>保存失败时优先采用数据库重载的偏好；未能重载时还原原值（包括未设置）。</summary>
         private bool SaveCategoryGridMode(string cat, bool gridMode)
         {
+            if (config.Database != null && !config.LoadFailed)
+            {
+                string warning;
+                bool saved = config.Database.TrySaveViewMode(config, cat, gridMode, out warning);
+                if (warning != null) RunOnUi(delegate {
+                    MessageDialog.Show(this, warning, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                });
+                return saved;
+            }
             Dictionary<string, bool> modes = config.CategoryViewMode;
             bool previous;
             bool hadValue = modes.TryGetValue(cat, out previous);
@@ -2162,10 +2177,29 @@ namespace AppManager
             RefreshGrid(false);
         }
 
-        /// <summary>键盘取结果或打开查看器前应用最新搜索，避免随后延迟刷新。</summary>
-        private void FlushPendingSearch()
+        /// <summary>改词和清空共用可取消的离开确认。取消或保存失败时保留正文及原来的结果。</summary>
+        private bool ApplySearch()
         {
-            if (searchDebounce.Enabled) RefreshGrid();
+            if (textViewer.ResolvingEdits)
+            {
+                searchDebounce.Start();
+                return false;
+            }
+            searchDebounce.Stop();
+            if (textViewer.Visible && !textViewer.ConfirmLeave())
+            {
+                restoringSearch = true;
+                try { search.Text = appliedSearch; }
+                finally { restoringSearch = false; }
+                return false;
+            }
+            RefreshGrid();
+            return true;
+        }
+
+        private bool FlushPendingSearch()
+        {
+            return !searchDebounce.Enabled || ApplySearch();
         }
 
         /// <summary>刷新列表；keepViewers=true 时保留打开中的图片/视频查看器（自动收录的静默重扫不打断播放）。</summary>
@@ -2191,7 +2225,9 @@ namespace AppManager
                 HideVideoPlayer();
                 HideMusicPlayer();
             }
-            string kw = (search.Text ?? string.Empty).Trim().ToLowerInvariant();
+            // 后台刷新不能提前应用尚未确认的关键词。
+            if (!keepViewers || !searchDebounce.Enabled) appliedSearch = SearchTextNow;
+            string kw = appliedSearch.Trim().ToLowerInvariant();
             List<AppInfo> shown = new List<AppInfo>();
 
             if (config.Database != null)
@@ -3141,6 +3177,7 @@ namespace AppManager
             if (listSortColumn == column) listSortAsc = !listSortAsc;
             else { listSortColumn = column; listSortAsc = column == "name"; }
             grid.SetSortIndicator(listSortColumn, listSortAsc);
+            searchDebounce.Stop();   // 用户主动排序时同时应用新词，避免稍后再刷一次。
             RefreshGrid(true);
         }
 
@@ -4078,6 +4115,7 @@ namespace AppManager
         private void EditCollection(ResourceCollection c)
         {
             if (c == null) return;
+            if (search.Text.Length > 0 && textViewer.Visible && !textViewer.ConfirmLeave()) return;
             collectionInfo.EndEdit();   // 先退出可能存在的页内编辑，避免把旧表单数据带到另一个集合
             string key = CollectionKeys.GetKey(c);
             currentCollection = key;
@@ -4679,7 +4717,7 @@ namespace AppManager
                 || (currentCategory == "证件" && MediaRules.IsImage(first.TargetPath)));
             bool video = !text && !image && MediaRules.IsVideo(first.TargetPath);
             if (!text && !image && !video) return false;
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return true;
             List<string> selected = new List<string>();
             int skipped = 0;
             foreach (AppInfo item in apps)
@@ -4721,7 +4759,7 @@ namespace AppManager
         /// <summary>双击照片：在当前列表的图片序列中打开查看器。</summary>
         private void ShowImageViewer(AppInfo app)
         {
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return;
             OpenImageSequence(app, MediaSequence(MediaRules.IsImageDocument, false));
         }
 
@@ -4745,7 +4783,7 @@ namespace AppManager
 
         private void ShowTextViewer(AppInfo app)
         {
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return;
             OpenTextSequence(app, MediaSequence(MediaRules.IsText, false));
         }
 
@@ -4769,7 +4807,7 @@ namespace AppManager
         /// <summary>双击压缩包：在当前列表的压缩包序列中打开查看器，列出包内文件。</summary>
         private void ShowArchiveViewer(AppInfo app)
         {
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return;
             List<string> archives = MediaSequence(MediaRules.IsArchive, false);
             int idx = archives.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0) { archives.Insert(0, app.TargetPath); idx = 0; }
@@ -4807,7 +4845,7 @@ namespace AppManager
         /// </summary>
         private void OpenVideoSequence(AppInfo app, List<string> selected)
         {
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return;
             miniMusicLoadGeneration++;   // 作废旧迷你列表查询，防止回调开播音乐并关闭视频
             // 当前文件由 OnLaunch 和播放器各自校验；其它条目不在 UI 线程逐个探测，慢速网络路径也不能卡住打开
             List<string> vids = selected != null && selected.Count > 0
@@ -5050,7 +5088,7 @@ namespace AppManager
 
         private void ShowMusicPlayer(AppInfo app)
         {
-            FlushPendingSearch();
+            if (!FlushPendingSearch()) return;
             int generation = ++musicOpenGeneration;
             if (config.Database == null)
             {
@@ -7735,17 +7773,17 @@ namespace AppManager
             // 防抖期间 shownApps 仍是旧结果，取首项或转移焦点前先应用当前输入。
             if (search != null && search.ContainsFocus && (keyData == Keys.Down || (keyData == Keys.Return && SearchActive)))
             {
-                FlushPendingSearch();
-                if (shownApps.Count == 0) return true;
+                if (!FlushPendingSearch() || shownApps.Count == 0) return true;
+                if (textViewer.Visible && SearchActive)
+                {
+                    if (!textViewer.ConfirmLeave()) return true;
+                    HideTextViewer();
+                }
                 if (keyData == Keys.Return) OnLaunch(shownApps[0]);
                 else
                 {
                     // 关键词未变时不会重新过滤，先收起覆盖结果的查看器，保留刚才的选择。
-                    if (!grid.Visible && SearchActive)
-                    {
-                        if (textViewer.Visible && !textViewer.ConfirmLeave()) return true;
-                        HideOtherViewers(null);
-                    }
+                    if (!grid.Visible && SearchActive) HideOtherViewers(null);
                     if (grid.Visible) grid.FocusSearchResults();
                 }
                 return true;

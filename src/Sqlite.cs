@@ -33,13 +33,13 @@ namespace AppManager
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_backup_step(IntPtr backup, int pages);
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_backup_finish(IntPtr backup);
 
-        internal Sqlite(string path, bool readOnly)
+        internal Sqlite(string path, bool readOnly, int busyTimeoutMs = 5000)
         {
             int rc = sqlite3_open_v2(Utf8(path), out handle, (readOnly ? 1 : 2 | 4) | 0x10000, IntPtr.Zero);
             if (rc != 0) { string error = Error; Dispose(); throw new IOException("SQLite open: " + error); }
             try
             {
-                sqlite3_busy_timeout(handle, 5000);
+                sqlite3_busy_timeout(handle, busyTimeoutMs);
                 Execute("PRAGMA foreign_keys=ON");
                 if (!readOnly)
                 {

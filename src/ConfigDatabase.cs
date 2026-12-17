@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Xml;
 
 namespace AppManager
@@ -637,15 +638,50 @@ namespace AppManager
             return key;
         }
 
+        // 视图切换不排队等后台写入。先取得锁再改共享偏好，失败时在释放锁前还原。
+        internal bool TrySaveViewMode(AppConfig config, string category, bool gridMode, out string warning)
+        {
+            warning = null;
+            if (!Monitor.TryEnter(gate))
+            {
+                warning = "正在更新数据库，请稍后再切换视图。";
+                return false;
+            }
+            try
+            {
+                Dictionary<string, bool> modes = config.CategoryViewMode;
+                bool previous;
+                bool hadValue = modes.TryGetValue(category, out previous);
+                modes[category] = gridMode;
+                bool started;
+                if (SaveCore(config, "BuildControls", 50, out started)) return true;
+                if (hadValue) modes[category] = previous;
+                else modes.Remove(category);
+                // 未进入事务时只有本次偏好被修改，重读整库会再次等待同一把锁。
+                if (started) config.ReportSaveFailure(config.DatabaseError);
+                else warning = "视图未更改，请稍后重试。\n" + config.DatabaseError;
+                return false;
+            }
+            finally { Monitor.Exit(gate); }
+        }
+
         internal bool Save(AppConfig config, string action)
         {
+            bool started;
+            return SaveCore(config, action, 5000, out started);
+        }
+
+        private bool SaveCore(AppConfig config, string action, int busyTimeoutMs, out bool started)
+        {
+            started = false;
             lock (gate)
             {
                 try
                 {
-                    using (Sqlite db = Open())
+                    using (Sqlite db = new Sqlite(FilePath, false, busyTimeoutMs))
                     {
                         db.Execute("BEGIN IMMEDIATE");
+                        started = true;
                         try
                         {
                             if ((config.Database == this && config.DatabaseRevision != revision) || Number(db.Scalar("SELECT value FROM metadata WHERE key='revision'")) != revision)

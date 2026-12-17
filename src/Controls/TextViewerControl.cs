@@ -151,7 +151,6 @@ namespace AppManager.Controls
             if (paths.Count == 0) { ClosePreview(); RequestClose(); return; }
             index = Math.Min(Math.Max(startIndex, 0), paths.Count - 1);
             Visible = true;
-            Focus();
             LoadCurrent();
         }
 
@@ -171,6 +170,7 @@ namespace AppManager.Controls
 
         private void LoadCurrent()
         {
+            Focus();   // 显式打开或切换文档时取得焦点，异步完成后尊重用户后续的焦点选择。
             loader.Clear();
             renderTimer.Stop();
             renderer.Clear();
@@ -255,6 +255,7 @@ namespace AppManager.Controls
         private void ShowCurrentView()
         {
             if (current == null) return;
+            bool focusBody = Focused || textBox.Focused || markdownBox.Focused;
             LayoutTextBox();
             if (MarkdownVisible) RenderMarkdown(false);
             else if (!editorLoaded)
@@ -269,6 +270,7 @@ namespace AppManager.Controls
             }
             textBox.Visible = !MarkdownVisible;
             markdownBox.Visible = MarkdownVisible && !loading;
+            if (!focusBody) return;
             if (loading) Focus();
             else if (MarkdownVisible) markdownBox.Focus();
             else textBox.Focus();
@@ -316,7 +318,7 @@ namespace AppManager.Controls
                     renderedWidth = width;
                     renderedTwips = twips;
                     markdownBox.Visible = true;
-                    if (opening && ContainsFocus) markdownBox.Focus();
+                    if (opening && Focused) markdownBox.Focus();
                     markdownBox.Select(0, 0);
                     if (firstChar > 0)
                     {

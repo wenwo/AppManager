@@ -128,6 +128,9 @@ namespace AppManager
                 Run("search results only offer removal for items in the category; record delete purges keyed config", SearchContextRemoval);
                 Run("search follows the selected category and direct collection scope in database and fallback", SearchScopeFollowsCategory);
                 Run("search keys use the latest results even before the debounce tick", SearchKeysBeforeRefresh);
+                Run("search keeps focus across text and markdown loads", SearchViewerFocus);
+                Run("search cancellation preserves the draft and applied query", SearchDraftCancellation);
+                Run("search followed by a header sort applies the keyword once", SearchSortOnce);
                 Run("search field scales once and clear button follows input", SearchFieldClearButton);
                 Run("scanner name merge never lets files or document shortcuts swallow software", ScannerNameMerge);
                 Run("scanner merges duplicate launch targets only when arguments also match", ScannerLaunchIdentityMerge);
@@ -141,6 +144,7 @@ namespace AppManager
                 Run("list row actions and opening an item require distinct left clicks", ListActionButtons);
                 Run("toolbar keeps counts in the title and the mini player reachable", ToolbarCountAndPlayerWidth);
                 Run("toolbar rolls back a failed view change and allows retry", ToolbarViewSaveFailure);
+                Run("temporary test cleanup handles transient and persistent locks", TestCleanupLocks);
                 Run("toolbar mini player ignores empty controls and invisible progress", ToolbarMiniPlayer);
                 Run("grid measures only visible rows; column width grows while scrolling to wider rows", GridVisibleMeasurement);
                 Run("list header paints before rows for empty and populated lists with bounded measurement", GridHeaderFirstPaint);
@@ -259,14 +263,32 @@ namespace AppManager
             }
             finally
             {
-                Paths.ConfigFileOverride = null;
-                Paths.DataDirOverride = null;
-                DesktopOrganizer.UserDesktopOverride = null;
-                DesktopOrganizer.PublicDesktopOverride = null;
-                Directory.Delete(root, true);
+                // 进程结束前始终保留临时路径，迟到的后台任务也不能写到真实数据目录。
+                try { DeleteTestDirectory(root); }
+                catch (Exception ex)
+                {
+                    failed++;
+                    Console.Error.WriteLine("FAIL cleanup: " + root + " (" + ex.HResult + ") " + ex.Message);
+                }
             }
             Console.WriteLine("RESULT " + passed + " passed, " + failed + " failed");
             return failed == 0 ? 0 : 1;
+        }
+
+        private static void DeleteTestDirectory(string path)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { Directory.Delete(path, true); return; }
+                catch (DirectoryNotFoundException) { return; }
+                catch (IOException ex)
+                {
+                    // 文件共享冲突、字节锁或目录仍非空：给刚退出的预览任务有限的释放时间。
+                    int code = ex.HResult & 0xffff;
+                    if (attempt >= 5 || (code != 32 && code != 33 && code != 145)) throw;
+                    Thread.Sleep(40 * (attempt + 1));
+                }
+            }
         }
 
         private static void Run(string name, Action action)
@@ -11079,6 +11101,24 @@ namespace AppManager
             }
         }
 
+        private static void TestCleanupLocks()
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, "cleanup-lock")).FullName;
+            string file = Path.Combine(folder, "held.tmp");
+            using (FileStream held = File.Create(file))
+            {
+                bool failedCleanly = false;
+                try { DeleteTestDirectory(folder); }
+                catch (IOException) { failedCleanly = true; }
+                Check(failedCleanly && File.Exists(file), "permanent cleanup failure was hidden");
+                Thread release = new Thread(new ThreadStart(delegate { Thread.Sleep(60); held.Dispose(); }));
+                release.Start();
+                try { DeleteTestDirectory(folder); }
+                finally { release.Join(); }
+                Check(!Directory.Exists(folder), "cleanup did not recover when the file was released");
+            }
+        }
+
         private static void ToolbarViewSaveFailure()
         {
             AppConfig config = RenameConfig("toolbar-view");
@@ -11093,18 +11133,36 @@ namespace AppManager
                 Controls.ToggleSwitch toggle = (Controls.ToggleSwitch)ReadField(form, "viewToggle");
                 Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
                 Control caption = (Control)ReadField(form, "toggleLabel"), header = (Control)ReadField(form, "headerStrip");
+                long revision = config.DatabaseRevision;
+                Action testBusy = delegate {
+                    Stopwatch watch = new Stopwatch();
+                    bool extra;
+                    bool warned = AnswerMessageDialog("保存失败", 1, delegate {
+                        watch.Start();
+                        toggle.Checked = true;
+                        watch.Stop();
+                        Application.DoEvents();
+                    }, out extra);
+                    Check(warned && !extra, "expected one warning after the blocked view save");
+                    Check(watch.ElapsedMilliseconds < 500, "view toggle waited for a busy database: " + watch.ElapsedMilliseconds + " ms");
+                    Check(!toggle.Checked && !grid.GridMode && caption.Text == "列表" && header.Visible && !config.CategoryViewMode["常用"]
+                        && config.DatabaseRevision == revision, "failed view change left the switch and list out of sync");
+                };
                 using (Sqlite db = new Sqlite(config.Database.FilePath, false))
                 {
                     db.Execute("BEGIN IMMEDIATE");
-                    try
-                    {
-                        Check(AnswerMessageDialog("保存失败", 1, delegate { toggle.Checked = true; Application.DoEvents(); }),
-                            "no warning after the blocked view save");
-                    }
+                    try { testBusy(); }
                     finally { db.Execute("ROLLBACK"); }
                 }
-                Check(!toggle.Checked && !grid.GridMode && caption.Text == "列表" && header.Visible && !config.CategoryViewMode["常用"],
-                    "failed view change left the switch and list out of sync");
+                using (ManualResetEvent locked = new ManualResetEvent(false))
+                using (ManualResetEvent release = new ManualResetEvent(false))
+                {
+                    object gate = ReadField(config.Database, "gate");
+                    Thread holder = new Thread(new ThreadStart(delegate { lock (gate) { locked.Set(); release.WaitOne(3000); } }));
+                    holder.Start();
+                    try { Check(locked.WaitOne(2000), "fixture did not acquire the store lock"); testBusy(); }
+                    finally { release.Set(); holder.Join(); }
+                }
                 toggle.Checked = true;
                 Check(grid.GridMode && caption.Text == "网格" && !header.Visible && AppConfig.Load().CategoryViewMode["常用"],
                     "view change could not be retried");
@@ -11636,6 +11694,88 @@ namespace AppManager
                 }
             }
             finally { config.Database = database; }
+        }
+
+        private static void SearchViewerFocus()
+        {
+            AppConfig config = RenameConfig("search-load");
+            config.AutoScan = false;
+            AppInfo text = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.txt"), false, true, "alpha");
+            AppInfo markdown = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.md"), false, true, "alpha-md");
+            using (MainForm form = ResourceForm(config, "文档", text, markdown))
+            {
+                ShowMain(form);
+                Controls.SearchField search = (Controls.SearchField)ReadField(form, "search");
+                TextBox box = (TextBox)ReadField(search, "box");
+                Controls.TextViewerControl viewer = (Controls.TextViewerControl)ReadField(form, "textViewer");
+                search.Text = "alpha";
+                foreach (AppInfo file in new[] { text, markdown })
+                {
+                    Invoke(form, "ShowTextViewer", file);
+                    Check((bool)ReadField(viewer, "loading"), "fixture did not start an asynchronous load");
+                    typeof(MainForm).GetMethod("ProcessCmdKey", Private).Invoke(form, new object[] { new Message(), Keys.Control | Keys.F });
+                    Control body = (Control)ReadField(viewer, file == text ? "textBox" : "markdownBox");
+                    PumpUntil(delegate { return body.Visible && !(bool)ReadField(viewer, "loading"); }, 5000);
+                    Check(body.Visible && box.Focused && box.SelectedText == "alpha", "viewer stole search focus: " + file.Name);
+                    Invoke(form, "HideTextViewer");
+                    Invoke(form, "ShowTextViewer", file);
+                    PumpUntil(delegate { return body.Visible && !(bool)ReadField(viewer, "loading"); }, 5000);
+                    Check(body.Focused, "normal opening lost document focus: " + file.Name);
+                    Invoke(form, "HideTextViewer");
+                }
+            }
+        }
+
+        private static void SearchDraftCancellation()
+        {
+            AppConfig config = RenameConfig("search-cancel");
+            config.AutoScan = false;
+            AppInfo file = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.txt"), false, true, "alpha");
+            using (MainForm form = ResourceForm(config, "文档", file))
+            {
+                ShowMain(form);
+                Controls.SearchField search = (Controls.SearchField)ReadField(form, "search");
+                System.Windows.Forms.Timer timer = (System.Windows.Forms.Timer)ReadField(form, "searchDebounce");
+                search.Text = " Alpha ";
+                Invoke(form, "FlushPendingSearch");
+                Controls.TextViewerControl viewer = OpenTextViewer(form, file, file);
+                MakeTextDirty(viewer);
+                string draft = ((Control)ReadField(viewer, "textBox")).Text;
+                foreach (Keys key in new[] { Keys.Down, Keys.Enter, Keys.Escape, Keys.None })
+                {
+                    search.FocusInput();
+                    bool extra;
+                    bool answered = AnswerMessageDialog("文本", 2, delegate {
+                        if (key != Keys.Escape) search.Text = "no-match";
+                        if (key == Keys.None) PumpUntil(delegate { return !timer.Enabled; }, 1500);
+                        else typeof(MainForm).GetMethod("ProcessCmdKey", Private).Invoke(form, new object[] { new Message(), key });
+                    }, out extra);
+                    Check(answered && !extra && !timer.Enabled && search.Text == " Alpha " && viewer.Visible && (bool)ReadField(viewer, "dirty")
+                        && ((Control)ReadField(viewer, "textBox")).Text == draft && ((List<AppInfo>)ReadField(form, "shownApps")).Single().Key == file.Key,
+                        "cancel changed the draft or result list: " + key);
+                }
+                Check(AnswerMessageDialog("文本", 7, delegate { search.Text = ""; }) && !viewer.Visible && !timer.Enabled,
+                    "explicit discard did not apply the cleared query");
+            }
+        }
+
+        private static void SearchSortOnce()
+        {
+            AppConfig config = RenameConfig("search-sort");
+            config.AutoScan = false;
+            AppInfo a = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.txt"), false, true, "alpha");
+            AppInfo b = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "bravo.txt"), false, true, "bravo");
+            using (MainForm form = ResourceForm(config, "文档", a, b))
+            {
+                ShowMain(form);
+                ((Control)ReadField(form, "search")).Text = "bravo";
+                Invoke(form, "OnGridSortRequested", "name");
+                List<AppInfo> rows = (List<AppInfo>)ReadField(form, "shownApps");
+                Check(rows.Single().Key == b.Key && !((System.Windows.Forms.Timer)ReadField(form, "searchDebounce")).Enabled,
+                    "sorting left a second search scheduled");
+                PumpUntil(delegate { return !ReferenceEquals(rows, ReadField(form, "shownApps")); }, 400);
+                Check(ReferenceEquals(rows, ReadField(form, "shownApps")), "debounce reset the sorted results");
+            }
         }
 
         private static void SearchKeysBeforeRefresh()
