@@ -26,8 +26,7 @@ namespace AppManager.Controls
         private readonly HashSet<int> selectedSet = new HashSet<int>();   // 多选命中判断 O(1)，列表仍保留选择顺序
         private int selectAnchor = -1;      // 连选锚点
         private bool collapseOnUp;          // 已选多项时普通点击：未拖动则在松手时收敛为单项
-        private readonly SolidBrush selectFillBrush = new SolidBrush(Color.FromArgb(24, Theme.Accent));
-        private readonly SolidBrush selectRowBrush = new SolidBrush(Color.FromArgb(24, Theme.Accent));
+        private readonly SolidBrush selectRowBrush = new SolidBrush(Theme.SelectionBg);
         private readonly Pen selectPen = new Pen(Theme.Accent, 2f);
 
         // 复用的绘制资源：避免每帧为每个条目新建画笔/字体/路径，降低 GDI 句柄抖动
@@ -74,6 +73,8 @@ namespace AppManager.Controls
         private DragDropIntent dropTargetIntent = DragDropIntent.Neutral;
         private Point dragStart;
         private bool suppressClick;
+        private AppInfo pressedActionItem;
+        private int pressedAction;
         private bool dragInternal;        // 本次拖动是否参与网格内排序/拖出加入分类（否则只能拖到窗口外）
         private bool externalDragTried;   // 本次拖动已尝试转为系统拖放（无可导出文件时不再重复读盘）
         private bool dragVisualStarted;
@@ -89,6 +90,7 @@ namespace AppManager.Controls
         internal const int ListHeaderH = 36;       // 与左侧分类行同高，保证三栏文字中心对齐
         private int ListBottomPad { get { return Dpi(10); } }     // 列表底部留白（滚动范围）
         private int ListMargin { get { return Dpi(14); } }
+        private int ListInset { get { return Dpi(Theme.CardPadding); } }
         private int ListIcon { get { return Dpi(20); } }
         private int ActionBtnW { get { return Dpi(48); } }
         private int ActionBtnGap { get { return Dpi(4); } }
@@ -318,7 +320,6 @@ namespace AppManager.Controls
                 headerBgBrush.Dispose();
                 headerLinePen.Dispose();
                 cardBorderPen.Dispose();
-                selectFillBrush.Dispose();
                 selectRowBrush.Dispose();
                 selectPen.Dispose();
                 pathFormat.Dispose();
@@ -678,6 +679,8 @@ namespace AppManager.Controls
             if (dpiChanged)
             {
                 lastDpi = dpi;
+                selectPen.Width = Dpi(2);
+                cardBorderPen.Width = Math.Max(1, Dpi(1));
                 gridGapWidth = -1;
                 if (gridItemPath != null) { gridItemPath.Dispose(); gridItemPath = null; }
                 locTextMaxW = -1;
@@ -1031,7 +1034,8 @@ namespace AppManager.Controls
         {
             if (clip.IsEmpty) return Rectangle.Empty;
             clip.Offset(-AutoScrollPosition.X, -AutoScrollPosition.Y);
-            clip.Inflate(8, 8);   // 外扩覆盖卡片阴影/悬停位移，避免边缘残影
+            int margin = Dpi(8);   // 外扩覆盖卡片阴影/悬停位移，避免边缘残影
+            clip.Inflate(margin, margin);
             return clip;
         }
 
@@ -1045,32 +1049,29 @@ namespace AppManager.Controls
             int firstRow = clip.IsEmpty ? 0 : Math.Max(0, (clip.Y - GridItemGap) / cellStep - 1);
             int lastRow = clip.IsEmpty ? GridRows() - 1 : Math.Min(GridRows() - 1, (clip.Bottom - GridItemGap) / cellStep + 1);
             int last = Math.Min(apps.Count, (lastRow + 1) * cols) - 1;
+            int iconSize = Dpi(Theme.IconSize), iconTop = Dpi(10), textTop = iconTop + iconSize + Dpi(6);
+            int placeholderRadius = Dpi(Theme.CornerRadius), dot = Dpi(8);
             for (int i = firstRow * cols; i <= last; i++)
             {
                 Rectangle r = GridRect(i);
+                if (!clip.IsEmpty && !r.IntersectsWith(clip)) continue;
                 bool hover = (i == hoverIndex);
 
                 // 默认平面卡片，仅悬停时轻微上浮并显示弱阴影
                 Rectangle shadowRect = r;
                 if (hover)
                 {
-                    shadowRect.Offset(0, -1);
-                    Draw.DrawShadow(g, shadowRect, Dpi(Theme.RadiusCard), 0.22f);
+                    shadowRect.Offset(0, -Dpi(1));
+                    Draw.DrawShadow(g, shadowRect, Dpi(Theme.RadiusCard), 0.22f, lastDpi);
                 }
 
                 g.TranslateTransform(shadowRect.X, shadowRect.Y);
-                g.FillPath(cardBrush, gridItemPath);
-                if (hover) g.FillPath(hoverBrush, gridItemPath);
-                g.DrawPath(cardBorderPen, gridItemPath);
-                if (IsSelected(i))
-                {
-                    g.FillPath(selectFillBrush, gridItemPath);
-                    g.DrawPath(selectPen, gridItemPath);
-                }
+                bool selectedCard = IsSelected(i);
+                g.FillPath(selectedCard ? selectRowBrush : hover ? hoverBrush : cardBrush, gridItemPath);
+                g.DrawPath(selectedCard ? selectPen : cardBorderPen, gridItemPath);
 
                 AppInfo a = apps[i];
-                int iconSize = Dpi(Theme.IconSize);
-                Rectangle ir = new Rectangle((r.Width - iconSize) / 2, 10, iconSize, iconSize);
+                Rectangle ir = new Rectangle((r.Width - iconSize) / 2, iconTop, iconSize, iconSize);
                 if (a.Icon != null)
                 {
                     try { DrawItemIcon(g, a.Icon, ir, IsCut(a)); } catch { }
@@ -1079,12 +1080,12 @@ namespace AppManager.Controls
                 {
                     // 图标尚未加载：浅灰圆角占位，避免纯白卡片出现空洞
                     using (SolidBrush pb = new SolidBrush(Theme.SegmentBg))
-                        Draw.FillRoundedRect(g, pb, ir, 12);
+                        Draw.FillRoundedRect(g, pb, ir, placeholderRadius);
                 }
-                Rectangle tr = new Rectangle(0, ir.Bottom + 6, r.Width, r.Height - ir.Height - 18);
+                Rectangle tr = new Rectangle(0, textTop, r.Width, r.Height - textTop - Dpi(2));
                 Draw.DrawStringCenter(g, a.DisplayName(), Font, textBrush, tr);
                 if (a.IsFavorite)
-                    g.FillEllipse(favoriteBrush, r.Width - 16, 6, 8, 8);
+                    g.FillEllipse(favoriteBrush, r.Width - dot * 2, Dpi(6), dot, dot);
 
                 g.TranslateTransform(-shadowRect.X, -shadowRect.Y);
             }
@@ -1122,7 +1123,7 @@ namespace AppManager.Controls
                 }
 
                 // 图标：列表用 shell 小图标按 1:1 绘制（不缩放大图，避免发虚）
-                Rectangle ir = new Rectangle(r.X + 12, r.Y + (r.Height - ListIcon) / 2, ListIcon, ListIcon);
+                Rectangle ir = new Rectangle(r.X + ListInset, r.Y + (r.Height - ListIcon) / 2, ListIcon, ListIcon);
                 DrawListIcon(g, a, ir);
 
                 // 各数据列矩形（宽度整表统一，保证各行上下对齐；与表头共用同一套几何）
@@ -1153,8 +1154,8 @@ namespace AppManager.Controls
             out Rectangle nameRect, out Rectangle catRect, out Rectangle sizeRect,
             out Rectangle timeRect, out Rectangle locRect)
         {
-            int rightEnd = row.Right - 12 - actionReserve;
-            int textLeft = row.X + 12 + ListIcon + 10;   // 与行内图标右侧的名称起点一致
+            int rightEnd = row.Right - ListInset - actionReserve;
+            int textLeft = row.X + ListInset + ListIcon + Dpi(10);   // 与行内图标右侧的名称起点一致
             int catW = CategoryColumnWidth(g, row.Width);
             int locW = LocationColumnWidth(g, row.Width);
             // 可见行增量测量让列宽随滚动增长：变宽后整表重绘一次，保证各行与表头列对齐
@@ -1450,7 +1451,7 @@ namespace AppManager.Controls
         {
             string[] labels = rowActionLabels;
             int total = labels.Length * (ActionBtnW + ActionBtnGap) - ActionBtnGap;
-            int x = r.Right - 12 - total;
+            int x = r.Right - ListInset - total;
             for (int bi = 0; bi < labels.Length; bi++)
             {
                 Rectangle br = new Rectangle(x + bi * (ActionBtnW + ActionBtnGap), r.Y, ActionBtnW, r.Height);
@@ -1485,6 +1486,7 @@ namespace AppManager.Controls
                     if (Math.Abs(e.X - dragStart.X) > d.Width || Math.Abs(e.Y - dragStart.Y) > d.Height)
                     {
                         dragging = true;
+                        suppressClick = true;   // WinForms 在 MouseUp 前派发 Click/DoubleClick
                         BeginDragVisual(PointToScreen(e.Location));
                     }
                 }
@@ -1603,7 +1605,8 @@ namespace AppManager.Controls
                 dirty = dirty.IsEmpty ? r : Rectangle.Union(dirty, r);
             }
             if (dirty.IsEmpty) { Invalidate(); return; }
-            dirty.Inflate(10, 10);
+            int margin = Dpi(10);
+            dirty.Inflate(margin, margin);
             dirty.Offset(AutoScrollPosition.X, AutoScrollPosition.Y);
             Invalidate(dirty);
         }
@@ -1662,7 +1665,7 @@ namespace AppManager.Controls
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
-            if (suppressClick) { suppressClick = false; return; }
+            if (suppressClick || dragging) return;
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             int idx = HitIndex(e.Location);
             if (idx < 0)
@@ -1686,11 +1689,12 @@ namespace AppManager.Controls
                 return;
             }
             // 左键：列表行操作按钮优先命中
-            if (!grid && ShowRowActions)
+            if (!grid && ShowRowActions && ReferenceEquals(pressedActionItem, apps[idx]))
             {
                 int act = HitActionButton(e.Location, idx);
-                if (act >= 0)
+                if (act >= 0 && act == pressedAction)
                 {
+                    pressedActionItem = null;
                     AppInfo a = apps[idx];
                     if (act == 0) { Action<AppInfo> h = RenameRequested; if (h != null) h(a); }
                     else if (act == 1) { Action<AppInfo> h = DeleteRequested; if (h != null) h(a); }
@@ -1705,7 +1709,7 @@ namespace AppManager.Controls
             Point p = new Point(client.X - AutoScrollPosition.X, client.Y - AutoScrollPosition.Y);
             Rectangle r = ListRowRect(idx);
             int total = 2 * (ActionBtnW + ActionBtnGap) - ActionBtnGap;
-            int x = r.Right - 12 - total;
+            int x = r.Right - ListInset - total;
             for (int bi = 0; bi < 2; bi++)
             {
                 Rectangle br = new Rectangle(x + bi * (ActionBtnW + ActionBtnGap), r.Y, ActionBtnW, r.Height);
@@ -1828,7 +1832,7 @@ namespace AppManager.Controls
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left) return;
+            if (e.Button != MouseButtons.Left || suppressClick || dragging) return;
             int idx = HitIndex(e.Location);
             if (idx < 0 || (!grid && ShowRowActions && HitActionButton(e.Location, idx) >= 0)) return;
             Action<AppInfo> h = LaunchRequested;
@@ -1839,11 +1843,18 @@ namespace AppManager.Controls
         {
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left) Focus();   // 点击后获得焦点，方向键/Enter/Delete 才能作用于网格
+            if (dragging) return;
+            pressedActionItem = null;
             suppressClick = false;
             if (ScrollBarMouseDown(e)) { suppressClick = true; return; }   // 按在滚动条上：不选中、不开始拖动排序
             if (e.Button != MouseButtons.Left) return;
 
             int idx = HitIndex(e.Location);
+            if (!grid && ShowRowActions && idx >= 0 && idx == hoverIndex)
+            {
+                pressedAction = HitActionButton(e.Location, idx);
+                if (pressedAction >= 0) pressedActionItem = apps[idx];
+            }
             bool ctrl = (ModifierKeys & Keys.Control) == Keys.Control;
             bool shift = (ModifierKeys & Keys.Shift) == Keys.Shift;
             if (idx >= 0)
@@ -1959,6 +1970,8 @@ namespace AppManager.Controls
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) { base.OnMouseUp(e); return; }
+            pressedActionItem = null;
             if (ScrollBarMouseUp(e)) { base.OnMouseUp(e); return; }
             handlingMouseUp = true;
             try
@@ -2015,6 +2028,7 @@ namespace AppManager.Controls
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
+            if (!Capture) pressedActionItem = null;
             if (scrollDragging && !Capture) { scrollDragging = false; InvalidateScrollBar(); }
             // OLE 接管时系统会释放鼠标捕获；松手时也会释放。两种都不应取消当前拖影会话。
             if (!handlingMouseUp && !externalDragActive && (dragPending || dragging) && !Capture)
@@ -2065,6 +2079,7 @@ namespace AppManager.Controls
 
         private void ResetDragState()
         {
+            pressedActionItem = null;
             dragPending = false;
             dragging = false;
             dragFrom = -1;

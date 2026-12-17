@@ -21,13 +21,13 @@ namespace AppManager
         public static readonly Color SelectedCard = Color.FromArgb(246, 250, 255); // 选中的卡片底色（配强调色描边），比 SelectionBg 更浅
 
         // 强调色
-        public static readonly Color Accent = Color.FromArgb(22, 119, 255); // #1677FF，图标/描边/实底按钮
+        public static readonly Color Accent = Color.FromArgb(13, 100, 224); // #0D64E0，图标/描边/实底按钮
         public static readonly Color AccentText = Color.FromArgb(9, 88, 217); // #0958D9，浅底小字号文字专用高对比蓝
-        public static readonly Color AccentRipple = Color.FromArgb(32, 22, 119, 255);
+        public static readonly Color AccentRipple = Color.FromArgb(32, Accent);
         public static readonly Color AccentDisabled = Color.FromArgb(150, 194, 255);
         // 实底主按钮的悬停 / 按下色：所有自绘主按钮共用，悬停略亮、按下略暗
-        public static readonly Color AccentHover = Color.FromArgb(45, 132, 255);
-        public static readonly Color AccentPressed = Color.FromArgb(20, 105, 225); // 停用状态下的强调色（已勾选但不可改的勾选框等）
+        public static readonly Color AccentHover = Color.FromArgb(19, 109, 239);
+        public static readonly Color AccentPressed = Color.FromArgb(9, 88, 217);
 
         // 文字：主文字近黑；次文字保证小字号可读；第三级仅用于占位与禁用
         public static readonly Color TextPrimary = Color.FromArgb(32, 33, 36);
@@ -38,17 +38,17 @@ namespace AppManager
         public static readonly Color Separator = Color.FromArgb(229, 232, 238);
 
         // 语义色：危险/成功/状态等，集中管理避免魔法值散落
-        public static readonly Color DeleteRed = Color.FromArgb(245, 74, 69);
-        public static readonly Color RowDangerText = Color.FromArgb(193, 37, 33); // 列表悬停和选中底色上的小字号危险操作
+        public static readonly Color DeleteRed = Color.FromArgb(193, 37, 33);
+        public static readonly Color RowDangerText = DeleteRed; // 列表悬停和选中底色上的小字号危险操作
         // 危险操作实底按钮（删除等）的悬停 / 按下色：与强调色按钮同样的「悬停略亮、按下略暗」
-        public static readonly Color DangerHover = Color.FromArgb(248, 99, 94);
-        public static readonly Color DangerPressed = Color.FromArgb(221, 62, 57);
+        public static readonly Color DangerHover = Color.FromArgb(207, 48, 42);
+        public static readonly Color DangerPressed = Color.FromArgb(165, 29, 26);
         // 状态文字与浅底：成功 / 警示 / 失败，导入记录、布局备份、设置页等共用同一组
-        public static readonly Color SuccessText = Color.FromArgb(24, 128, 66);
+        public static readonly Color SuccessText = Color.FromArgb(21, 123, 60);
         public static readonly Color SuccessBg = Color.FromArgb(228, 245, 234);
-        public static readonly Color WarningText = Color.FromArgb(196, 98, 0);
+        public static readonly Color WarningText = Color.FromArgb(169, 84, 0);
         public static readonly Color WarningBg = Color.FromArgb(255, 241, 222);
-        public static readonly Color DangerText = Color.FromArgb(207, 48, 42);
+        public static readonly Color DangerText = Color.FromArgb(197, 43, 38);
         public static readonly Color DangerBg = Color.FromArgb(255, 235, 233);
         public static readonly Color NeutralTint = Color.FromArgb(110, 116, 125);   // 图标块的中性灰（停用项、恢复前留底等）
         public static readonly Color FolderTint = Color.FromArgb(232, 160, 40);     // 文件夹图标的黄色：各个选文件的列表、缩略图网格共用

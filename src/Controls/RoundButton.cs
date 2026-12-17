@@ -10,22 +10,16 @@ namespace AppManager.Controls
     /// <summary>
     /// 圆角按钮：扁平蓝色主按钮与中性灰次按钮，提供清晰的悬停/按下反馈。
     /// </summary>
-    public class RoundButton : Control
+    public class RoundButton : PressableControl
     {
         private bool _accent;
         private bool _danger;
         private bool _dropDown;
         private bool _dimmed;
-        private bool _hover;
-        private bool _pressed;
         private UiIconKind? _icon;
 
         public RoundButton()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.ResizeRedraw | ControlStyles.UserPaint
-                | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
             Font = Theme.ButtonFont;
             Size = new Size(90, 34);
         }
@@ -54,50 +48,7 @@ namespace AppManager.Controls
         [Category("外观")]
         public UiIconKind? Icon { get { return _icon; } set { _icon = value; Invalidate(); } }
 
-        protected override void OnClick(EventArgs e)
-        {
-            MouseEventArgs mouse = e as MouseEventArgs;
-            if (mouse != null && mouse.Button != MouseButtons.Left) return;
-            base.OnClick(e);
-        }
-
-        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); }
-            base.OnMouseDown(e);
-        }
-        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
-        protected override void OnLostFocus(EventArgs e) { _pressed = false; Invalidate(); base.OnLostFocus(e); }
-        protected override void OnEnabledChanged(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
-        // 键盘可达：Enter 与 Space 都能触发（原生 Button 只认 Enter，自绘按钮两者都收）
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
-            {
-                _pressed = true;
-                Invalidate();
-                e.Handled = true;
-            }
-            base.OnKeyDown(e);
-        }
-        protected override void OnKeyUp(KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
-            {
-                e.Handled = true;
-                if (_pressed)
-                {
-                    _pressed = false;
-                    Invalidate();
-                    OnClick(EventArgs.Empty);
-                }
-                return;
-            }
-            base.OnKeyUp(e);
-        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -119,25 +70,26 @@ namespace AppManager.Controls
                     else Draw.DrawStringCenter(g, Text, Font, br, content);
                 }
                 if (_dropDown) PaintDropDownArrow(g, r, Theme.TextTertiary);
+                PaintFocusRing(g, r, radius, Theme.AccentText);
                 return;
             }
             if (_danger)
             {
-                Color bg = _pressed ? Theme.DangerPressed : (_hover ? Theme.DangerHover : Theme.DeleteRed);
+                Color bg = Pressed ? Theme.DangerPressed : (Hovered ? Theme.DangerHover : Theme.DeleteRed);
                 using (SolidBrush b = new SolidBrush(bg)) Draw.FillRoundedRect(g, b, r, radius);
             }
             else if (_accent)
             {
-                Color bg = _pressed ? Theme.AccentPressed : (_hover ? Theme.AccentHover : Theme.Accent);
+                Color bg = Pressed ? Theme.AccentPressed : (Hovered ? Theme.AccentHover : Theme.Accent);
                 using (SolidBrush b = new SolidBrush(bg)) Draw.FillRoundedRect(g, b, r, radius);
             }
             else
             {
                 Color bg = menuOpen ? Theme.SelectionBg : Theme.Card;
-                if (_pressed) bg = Blend(bg, Color.Black, 0.06f);
-                else if (_hover && !menuOpen) bg = Theme.CardHover;
+                if (Pressed) bg = Blend(bg, Color.Black, 0.06f);
+                else if (Hovered && !menuOpen) bg = Theme.CardHover;
                 using (SolidBrush b = new SolidBrush(bg)) Draw.FillRoundedRect(g, b, r, radius);
-                Color border = _hover || menuOpen ? Blend(Theme.ControlBorder, Theme.Accent, 0.2f) : Theme.ControlBorder;
+                Color border = Hovered || menuOpen ? Blend(Theme.ControlBorder, Theme.Accent, 0.2f) : Theme.ControlBorder;
                 using (Pen p = new Pen(border, 1)) Draw.DrawRoundedRect(g, p, r, radius);
             }
             Color tc = _accent || _danger ? Color.White : Theme.TextPrimary;
@@ -147,6 +99,7 @@ namespace AppManager.Controls
                 else Draw.DrawStringCenter(g, Text, Font, br, content);
             }
             if (_dropDown) PaintDropDownArrow(g, r, _accent || _danger ? Color.White : Theme.TextSecondary);
+            PaintFocusRing(g, r, radius, _accent || _danger ? Color.White : Theme.AccentText);
         }
 
         /// <summary>按钮右侧向下的小箭头：表示点了会弹出菜单。</summary>

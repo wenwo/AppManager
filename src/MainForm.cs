@@ -3440,8 +3440,8 @@ namespace AppManager
         // ===== 集合（资源分类的第二级侧边栏 + 信息页） =====
 
         /// <summary>集合信息页大封面尺寸（外部构建位图按此尺寸，绘制时按可用宽度缩放）。</summary>
-        private const int CollectionInfoCoverW = 320;
-        private const int CollectionInfoCoverH = 200;
+        private const int CollectionInfoCoverW = CollectionInfoPanel.DisplayCoverWidth;
+        private const int CollectionInfoCoverH = CollectionInfoCoverW * 5 / 8;
 
         /// <summary>是否展示集合侧边栏：仅资源模式且当前为可编辑资源分类（「全部资源」与软件模式不展示）。</summary>
         private bool CanShowCollectionSidebar
@@ -3949,6 +3949,8 @@ namespace AppManager
             // 非图片成员复用图标后台加载结果；尚未到位时显示占位，绝不在此同步调用 Icons.Extract。
             Bitmap icon = first.Icon ?? first.SmallIcon;
             if (icon == null) { coverIconWaiters.Add(first); return null; }   // 图标到位后由 FlushIconRefresh 重建封面
+            // 非图片成员只取原始图标，不随照片缓存扩容而增加图标周围的留白。
+            if (width == CollectionInfoCoverW) return ComposeIconCover(icon, 320, 200);
             return ComposeIconCover(icon, width, height);
         }
 

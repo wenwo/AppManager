@@ -77,6 +77,11 @@ namespace AppManager
                 Run("background status: queued update, disposal race, no handle", StatusRace);
                 Run("rounded path and progress bar: one-pixel fill renders without invalid arcs", RoundedPathNarrow);
                 Run("visual surfaces keep contrast and low-elevation shadows remain visible", VisualSurfaceHierarchy);
+                Run("visual contrast of button states and status labels", VisualContrast);
+                Run("visual DPI: settings glyph, grid spacing and clipped shadow", VisualGridDpi);
+                Run("visual DPI: collection display and actions fit", CollectionDisplayDpi);
+                Run("visual feedback: buttons only activate on matching input", ButtonInput);
+                Run("visual feedback: keyboard focus follows Tab and skips disabled buttons", ButtonFocus);
                 Run("text is centred on its ink so it shares a baseline with the drawn icons", TextInkCentering);
                 Run("top bar controls answer the keyboard, show hover and toggle their menus", TopBarInteraction);
                 Run("sidebars scale their row geometry with the display scale", SidebarDpiLayout);
@@ -196,6 +201,7 @@ namespace AppManager
                 Run("collection move keeps ids, order and references across parents", CollectionMovePersistence);
                 Run("collection move rejects invalid targets and failed saves stay retryable", CollectionMoveGuards);
                 Run("collection internal drag reports one final drop and cancels on escape", CollectionSidebarInternalDrag);
+                Run("collection sidebar clips covers and releases the scrollbar on capture loss", CollectionScrollEdges);
                 Run("collection move remaps the UI selection and is blocked while editing", CollectionMoveUi);
                 Run("grid delete handles every selected item; arrow starts at the first item", GridBatchDeleteAndArrow);
                 Run("icon cache evicts by bytes and LRU instead of clearing everything", IconCacheLru);
@@ -4736,7 +4742,32 @@ namespace AppManager
                     });
                 sidebar.SetItems(scrollItems);
                 int rowHeight = (int)type.GetProperty("RowH", Private).GetValue(sidebar, null);
+                type.GetMethod("OnMouseMove", Private).Invoke(sidebar,
+                    new object[] { new MouseEventArgs(MouseButtons.None, 0, arrowPoint.X, arrowPoint.Y, 0) });
+                Check((int)ReadField(sidebar, "arrowHoverIndex") == 1 && sidebar.Cursor == Cursors.Hand, "parent arrow is not hot");
+                sidebar.ScrollByWheel(-120);
+                Check((int)ReadField(sidebar, "hoverIndex") == 2 && (int)ReadField(sidebar, "arrowHoverIndex") == -1
+                    && sidebar.Cursor == Cursors.Default, "stationary pointer still highlights the previous collection after scrolling");
+                sidebar.ScrollByWheel(120);
+                Check((int)ReadField(sidebar, "arrowHoverIndex") == 1, "reverse scroll did not restore the arrow");
+                // 按下后仅跨过行界，没有达到拖动阈值，松手时高亮必须跟随实际选中行。
+                int x = rootRow.Left + rootRow.Width / 2, boundary = rootRow.Top + rowHeight;
+                MouseEventArgs down = new MouseEventArgs(MouseButtons.Left, 1, x, boundary - 1, 0);
+                MouseEventArgs up = new MouseEventArgs(MouseButtons.Left, 1, x, boundary, 0);
+                type.GetMethod("OnMouseMove", Private).Invoke(sidebar, new object[] { down });
+                type.GetMethod("OnMouseDown", Private).Invoke(sidebar, new object[] { down });
+                type.GetMethod("OnMouseMove", Private).Invoke(sidebar, new object[] { up });
+                sidebar.CancelInternalDrag();
+                Check((int)ReadField(sidebar, "hoverIndex") == 2, "cancelled press left the wrong row highlighted");
+                type.GetMethod("OnMouseDown", Private).Invoke(sidebar, new object[] { down });
+                type.GetMethod("OnMouseMove", Private).Invoke(sidebar, new object[] { up });
+                type.GetMethod("OnMouseClick", Private).Invoke(sidebar, new object[] { up });
+                type.GetMethod("OnMouseUp", Private).Invoke(sidebar, new object[] { up });
+                Check(selectedKey == childKey && (int)ReadField(sidebar, "hoverIndex") == 2 && !sidebar.IsInternalDragActive,
+                    "a short press across a row boundary left stale hover");
+                type.GetMethod("OnMouseLeave", Private).Invoke(sidebar, new object[] { EventArgs.Empty });
                 type.GetMethod("SetScroll", Private).Invoke(sidebar, new object[] { rowHeight * 2 + 5 });
+                Check((int)ReadField(sidebar, "hoverIndex") == -1, "scrolling restored hover after mouse leave");
 
                 List<Controls.CollectionSidebar.Item> collapsed = new List<Controls.CollectionSidebar.Item>();
                 collapsed.Add(new Controls.CollectionSidebar.Item { IsAll = true, Name = "全部" });
@@ -5881,6 +5912,37 @@ namespace AppManager
             }
         }
 
+        private static void CollectionScrollEdges()
+        {
+            using (DpiAwareForm host = new DpiAwareForm())
+            using (Controls.CollectionSidebar sidebar = new Controls.CollectionSidebar { Size = new Size(176, 228) })
+            using (Bitmap shot = new Bitmap(176, 228))
+            {
+                host.Controls.Add(sidebar);
+                List<Controls.CollectionSidebar.Item> items = new List<Controls.CollectionSidebar.Item>();
+                for (int i = 0; i < 12; i++)
+                {
+                    Bitmap cover = new Bitmap(26, 26);
+                    using (Graphics g = Graphics.FromImage(cover)) g.Clear(Color.Magenta);
+                    items.Add(new Controls.CollectionSidebar.Item { Key = "c" + i, Name = "集合", Cover = cover });
+                }
+                sidebar.SetItems(items);
+                sidebar.ScrollByWheel(-60);
+                sidebar.DrawToBitmap(shot, sidebar.ClientRectangle);
+                Check(shot.GetPixel(41, 40).ToArgb() == Color.Magenta.ToArgb(), "cover fixture not visible");
+                Check(shot.GetPixel(41, 30).ToArgb() != Color.Magenta.ToArgb() && shot.GetPixel(41, 191).ToArgb() != Color.Magenta.ToArgb(),
+                    "partial row cover leaked into fixed header or footer");
+                Type type = sidebar.GetType();
+                type.GetMethod("OnMouseDown", Private).Invoke(sidebar, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 170, 44, 0) });
+                Check((bool)ReadField(sidebar, "scrollDragging"), "scroll thumb not grabbed");
+                sidebar.Capture = false;
+                type.GetMethod("OnMouseCaptureChanged", Private).Invoke(sidebar, new object[] { EventArgs.Empty });
+                int offset = (int)ReadField(sidebar, "scrollOffset");
+                type.GetMethod("OnMouseMove", Private).Invoke(sidebar, new object[] { new MouseEventArgs(MouseButtons.None, 0, 80, 150, 0) });
+                Check(!(bool)ReadField(sidebar, "scrollDragging") && offset == (int)ReadField(sidebar, "scrollOffset"), "scrolling continued without capture");
+            }
+        }
+
         private static void CollectionSidebarInternalDrag()
         {
             using (Form host = new Form
@@ -5922,6 +5984,9 @@ namespace AppManager
                     return DragDropEffects.Move;
                 };
                 sidebar.MoveRequested += delegate(CollectionMoveRequest request) { drops++; last = request; };
+                int selections = 0;
+                sidebar.ItemSelected += delegate { selections++; };
+                sidebar.ItemActivated += delegate { selections++; };
 
                 Rectangle sourceRow = (Rectangle)itemRect.Invoke(sidebar, new object[] { 1 });
                 Rectangle targetRow = (Rectangle)itemRect.Invoke(sidebar, new object[] { 4 });
@@ -5932,8 +5997,12 @@ namespace AppManager
                 Check(sidebar.IsInternalDragActive, "mouse down did not start an internal drag candidate");
                 type.GetMethod("BeginInternalDrag", Private).Invoke(sidebar, null);
                 int beforeDropFeedback = feedback;
+                // WinForms 在 MouseUp 前派发 Click，不能在落点额外选择或进入集合。
+                type.GetMethod("OnMouseClick", Private).Invoke(sidebar,
+                    new object[] { new MouseEventArgs(MouseButtons.Left, 1, target.X, target.Y, 0) });
                 type.GetMethod("OnMouseUp", Private).Invoke(sidebar,
                     new object[] { new MouseEventArgs(MouseButtons.Left, 1, target.X, target.Y, 0) });
+                Check(selections == 0, "drag selected the drop target before MouseUp");
                 Check(drops == 1 && last != null && last.Kind == CollectionMoveKind.Into
                     && last.SourceKey == rootA && last.TargetKey == rootB,
                     "internal drag did not report exactly one final move");
@@ -5946,6 +6015,9 @@ namespace AppManager
                 type.GetMethod("OnMouseDown", Private).Invoke(sidebar,
                     new object[] { new MouseEventArgs(MouseButtons.Left, 1, source.X, source.Y, 0) });
                 type.GetMethod("BeginInternalDrag", Private).Invoke(sidebar, null);
+                type.GetMethod("OnMouseDoubleClick", Private).Invoke(sidebar,
+                    new object[] { new MouseEventArgs(MouseButtons.Left, 2, target.X, target.Y, 0) });
+                Check(selections == 0, "rejected drag activated the target");
                 type.GetMethod("OnMouseUp", Private).Invoke(sidebar,
                     new object[] { new MouseEventArgs(MouseButtons.Left, 1, target.X, target.Y, 0) });
                 Check(drops == 0 && last != null && !sidebar.IsInternalDragActive,
@@ -5961,6 +6033,11 @@ namespace AppManager
                 type.GetMethod("OnMouseUp", Private).Invoke(sidebar,
                     new object[] { new MouseEventArgs(MouseButtons.Left, 1, target.X, target.Y, 0) });
                 Check(drops == 0, "escape still requested a collection move");
+                Rectangle all = (Rectangle)itemRect.Invoke(sidebar, new object[] { 0 });
+                MouseEventArgs nextClick = new MouseEventArgs(MouseButtons.Left, 1, all.Left + 10, all.Top + 8, 0);
+                foreach (string step in new[] { "OnMouseDown", "OnMouseClick", "OnMouseUp" })
+                    type.GetMethod(step, Private).Invoke(sidebar, new object[] { nextClick });
+                Check(selections == 1, "cancelled drag swallowed the next click on All");
 
                 int externalCalls = 0;
                 sidebar.ExternalDrop = delegate(string key, DragEventArgs args, bool drop)
@@ -6138,6 +6215,19 @@ namespace AppManager
                 CollectionMoveRequest blocked = MoveRequest(CollectionMoveKind.ToRoot, movedChild, null);
                 Check((DragDropEffects)Invoke(form, "ResolveCollectionMoveFeedback", blocked) == DragDropEffects.None,
                     "editing did not reject collection drag feedback");
+                TextBox draft = (TextBox)ReadField(info, "nameBox");
+                draft.Text = "尚未保存的集合名";
+                sidebarType.GetMethod("SetScrollOffset", Private).Invoke(sidebar, new object[] { 0 });
+                Rectangle source = (Rectangle)sidebarType.GetMethod("ItemRect", Private).Invoke(sidebar, new object[] { 1 });
+                Rectangle target = (Rectangle)sidebarType.GetMethod("ItemRect", Private).Invoke(sidebar, new object[] { 2 });
+                sidebarType.GetMethod("OnMouseDown", Private).Invoke(sidebar, new object[] {
+                    new MouseEventArgs(MouseButtons.Left, 1, source.Left + source.Width / 2, source.Top + source.Height / 2, 0) });
+                sidebarType.GetMethod("BeginInternalDrag", Private).Invoke(sidebar, null);
+                MouseEventArgs release = new MouseEventArgs(MouseButtons.Left, 1, target.Left + target.Width / 2, target.Top + target.Height / 2, 0);
+                sidebarType.GetMethod("OnMouseClick", Private).Invoke(sidebar, new object[] { release });
+                sidebarType.GetMethod("OnMouseUp", Private).Invoke(sidebar, new object[] { release });
+                Check(info.IsEditing && draft.Text == "尚未保存的集合名" && (string)ReadField(form, "currentCollection") == movedChild
+                    && config.DatabaseRevision == editingRevision, "rejected drag discarded the draft or changed the collection");
                 Invoke(form, "MoveCollection", blocked);
                 Check(info.IsEditing && config.DatabaseRevision == editingRevision
                     && CollectionOps.FindByKey(config, movedChild) != null,
@@ -10925,7 +11015,7 @@ namespace AppManager
                         "list column gaps differ at width " + width + ": " + string.Join(",", Array.ConvertAll(gaps, delegate(int gap) { return gap.ToString(); })));
                     // 名称文字始终可以写到分类列前：宽行里长名称不能在旁边留着空白时被截断
                     Check(gaps[0] == baseGap, "name column stops short of the category column at width " + width + ": " + gaps[0]);
-                    Check(location.Right == row.Right - 12, "location column left the right edge at width " + width);
+                    Check(location.Right == row.Right - DpiHelper.Scale(12, dpi), "location column left the right edge at width " + width);
                     Check(name.Width >= DpiHelper.Scale(76, dpi), "name column too narrow at width " + width);
                     if (logicalWidth == 1600)
                     {
@@ -10969,7 +11059,7 @@ namespace AppManager
                         Check(edge < column.Left && column.Width > 0, "columns collide at " + width + ": " + edge + " / " + column);
                         edge = column.Right;
                     }
-                    Check(edge == row.Right - 12 - reserve, "columns intrude into actions at " + width + ": " + edge);
+                    Check(edge == row.Right - DpiHelper.Scale(12, dpi) - reserve, "columns intrude into actions at " + width + ": " + edge);
                     if (!time.IsEmpty)
                     {
                         grid.HandleHeaderClick(graphics, new Point(time.Left + time.Width / 2, 10));
@@ -11006,13 +11096,14 @@ namespace AppManager
                 grid.MenuRequested += delegate { menus++; };
                 Rectangle row = (Rectangle)grid.GetType().GetMethod("ListRowRect", Private).Invoke(grid, new object[] { 0 });
                 int dpi = DpiHelper.ForControl(grid);
-                int remove = row.Right - 12 - DpiHelper.Scale(24, dpi);
+                int remove = row.Right - DpiHelper.Scale(12, dpi) - DpiHelper.Scale(24, dpi);
                 int rename = remove - DpiHelper.Scale(48, dpi) - DpiHelper.Scale(4, dpi);
                 int body = row.Left + 80;
                 Action<MouseButtons, int, int> click = delegate(MouseButtons button, int count, int x)
                 {
-                    grid.GetType().GetMethod(count == 1 ? "OnMouseClick" : "OnMouseDoubleClick", Private).Invoke(grid,
-                        new object[] { new MouseEventArgs(button, count, x, row.Top + row.Height / 2, 0) });
+                    MouseEventArgs e = new MouseEventArgs(button, count, x, row.Top + row.Height / 2, 0);
+                    foreach (string step in new[] { "OnMouseMove", "OnMouseDown", count == 1 ? "OnMouseClick" : "OnMouseDoubleClick", "OnMouseUp" })
+                        grid.GetType().GetMethod(step, Private).Invoke(grid, new object[] { e });
                 };
                 click(MouseButtons.Middle, 1, rename);
                 click(MouseButtons.Middle, 1, remove);
@@ -11030,6 +11121,34 @@ namespace AppManager
                 grid.ShowRowActions = false;
                 click(MouseButtons.Left, 2, remove);
                 Check(opened == 2, "hidden buttons still intercept double-clicks");
+                grid.ShowRowActions = true;
+                grid.AllowReorder = true;
+                grid.SetApps(new List<AppInfo> { new AppInfo { Key = "a", Name = "A" }, new AppInfo { Key = "b", Name = "B" } });
+                Type type = grid.GetType();
+                Rectangle second = (Rectangle)type.GetMethod("ListRowRect", Private).Invoke(grid, new object[] { 1 });
+                MouseEventArgs start = new MouseEventArgs(MouseButtons.Left, 1, body, row.Top + row.Height / 2, 0);
+                MouseEventArgs end = new MouseEventArgs(MouseButtons.Left, 1, remove, second.Top + second.Height / 2, 0);
+                Action<string, MouseEventArgs> send = (step, e) => type.GetMethod(step, Private).Invoke(grid, new object[] { e });
+                send("OnMouseDown", start);
+                send("OnMouseMove", end);
+                Check((bool)ReadField(grid, "dragging"), "row drag not started");
+                send("OnMouseClick", end);
+                send("OnMouseDoubleClick", start);
+                send("OnMouseUp", end);
+                Check(deleted == 1 && opened == 2, "drag fired a row action or opened an item");
+                send("OnMouseDown", start);
+                send("OnMouseClick", end);
+                send("OnMouseUp", end);
+                Check(deleted == 1, "release without matching press removed a different item");
+                MouseEventArgs renamePress = new MouseEventArgs(MouseButtons.Left, 1, rename, start.Y, 0);
+                MouseEventArgs removeRelease = new MouseEventArgs(MouseButtons.Left, 1, remove, start.Y, 0);
+                send("OnMouseMove", renamePress);
+                send("OnMouseDown", renamePress);
+                send("OnMouseClick", removeRelease);
+                send("OnMouseUp", removeRelease);
+                Check(renamed == 1 && deleted == 1, "switching buttons during a press executed the release action");
+                click(MouseButtons.Left, 1, remove);
+                Check(deleted == 2, "first real click after drag was suppressed");
             }
         }
 
@@ -13179,6 +13298,188 @@ namespace AppManager
             }
         }
 
+        private static void VisualContrast()
+        {
+            Color deleteInk = (Color)typeof(Controls.BackupListControl).GetField("DangerText", StaticPrivate).GetValue(null);
+            Check(Contrast(deleteInk, Draw.Mix(Theme.DeleteRed, Theme.Card, 0.84F)) >= 4.5, "pressed backup delete contrast below 4.5");
+            foreach (Color color in new[] { Theme.Accent, Theme.AccentHover, Theme.AccentPressed,
+                Theme.DeleteRed, Theme.DangerHover, Theme.DangerPressed })
+                Check(Contrast(Color.White, color) >= 4.5, "white button text contrast below 4.5 on " + color);
+            Check(Contrast(Theme.WarningText, Theme.WarningBg) >= 4.5 && Contrast(Theme.DangerText, Theme.DangerBg) >= 4.5
+                && Contrast(Theme.SuccessText, Theme.SuccessBg) >= 4.5, "status label contrast below 4.5");
+        }
+
+        private static void VisualGridDpi()
+        {
+            using (DpiAwareForm host = new DpiAwareForm())
+            using (Controls.IconButton gear = new Controls.IconButton { Kind = Controls.IconKind.Settings })
+            using (Controls.AppGridControl grid = new Controls.AppGridControl())
+            {
+                host.Controls.Add(gear);
+                host.Controls.Add(grid);
+                grid.SetApps(new List<AppInfo> { new AppInfo { Name = "测试", Key = "a", IsFavorite = true }, new AppInfo { Name = "B", Key = "b" } });
+                foreach (int dpi in new[] { 96, 120, 144, 168, 192, 96 })
+                {
+                    SetDpi(host, dpi, new Rectangle(0, 0, 800, 500));
+                    Func<int, int> scale = value => DpiHelper.Scale(value, dpi);
+                    gear.Size = new Size(scale(34), scale(30));
+                    using (Bitmap bitmap = new Bitmap(gear.Width, gear.Height))
+                    {
+                        gear.DrawToBitmap(bitmap, gear.ClientRectangle);
+                        Rectangle ink = Rectangle.Empty;
+                        for (int y = 0; y < bitmap.Height; y++)
+                            for (int x = 0; x < bitmap.Width; x++)
+                                if (IsInk(bitmap.GetPixel(x, y)))
+                                    ink = ink.IsEmpty ? new Rectangle(x, y, 1, 1) : Rectangle.Union(ink, new Rectangle(x, y, 1, 1));
+                        Check(Math.Abs(Math.Max(ink.Width, ink.Height) - scale(15)) <= 2
+                            && Math.Abs(ink.Left + ink.Right - gear.Width) <= 2 && Math.Abs(ink.Top + ink.Bottom - gear.Height) <= 2,
+                            "settings glyph is clipped or off centre at " + dpi + ": " + ink);
+                    }
+                    grid.Size = new Size(scale(320), scale(160));
+                    Type type = grid.GetType();
+                    Rectangle card = (Rectangle)type.GetMethod("GridRect", Private).Invoke(grid, new object[] { 0 });
+                    Rectangle other = (Rectangle)type.GetMethod("GridRect", Private).Invoke(grid, new object[] { 1 });
+                    type.GetField("hoverIndex", Private).SetValue(grid, 0);
+                    using (Bitmap bitmap = new Bitmap(grid.Width, grid.Height))
+                    using (Graphics graphics = Graphics.FromImage(bitmap))
+                    {
+                        bitmap.SetResolution(dpi, dpi);
+                        graphics.Clear(Theme.Background);
+                        int x = card.Left + card.Width / 2, top = card.Top - scale(1);
+                        Point edge = new Point(x, top - scale(5));
+                        MethodInfo paint = type.GetMethod("PaintContent", Private);
+                        paint.Invoke(grid, new object[] { new PaintEventArgs(graphics, new Rectangle(edge, new Size(1, 1))) });
+                        Check(bitmap.GetPixel(x, edge.Y).ToArgb() != Theme.Background.ToArgb(), "missing outer grid shadow at " + dpi);
+                        Check(bitmap.GetPixel(other.Left + scale(6), other.Top + scale(30)).ToArgb() == Theme.Background.ToArgb(), "painted unrelated column");
+                        paint.Invoke(grid, new object[] { new PaintEventArgs(graphics, Rectangle.Empty) });
+                        Check(bitmap.GetPixel(x, top + scale(10) - 2).ToArgb() == Theme.CardHover.ToArgb()
+                            && bitmap.GetPixel(x, top + scale(10) + 2).ToArgb() == Theme.SegmentBg.ToArgb(), "grid icon inset at " + dpi);
+                        Check(bitmap.GetPixel(card.Right - scale(12), top + scale(10)).ToArgb() == Theme.Accent.ToArgb(), "favourite dot at " + dpi);
+                        Check(bitmap.GetPixel(other.Left + scale(6), other.Top + scale(30)).ToArgb() == Theme.Card.ToArgb(), "empty clip skipped a card");
+                    }
+                }
+            }
+        }
+
+        private static void CollectionDisplayDpi()
+        {
+            using (DpiAwareForm host = new DpiAwareForm())
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            {
+                host.Controls.Add(panel);
+                Bitmap sample = new Bitmap(320, 200);
+                using (Graphics g = Graphics.FromImage(sample))
+                {
+                    g.Clear(Color.SteelBlue);
+                    g.FillRectangle(Brushes.Gold, 0, 0, 80, 200);
+                    g.FillRectangle(Brushes.LimeGreen, 240, 0, 80, 200);
+                }
+                panel.SetInfo("照片", "集合名称", "简介", 0, "", .5F, .5F, sample, new List<string>());
+                foreach (int dpi in new[] { 96, 120, 144, 168, 192, 240, 96 })
+                {
+                    SetDpi(host, dpi, new Rectangle(0, 0, 800, 500));
+                    foreach (int width in new[] { 760, 380, 264, 180 })
+                    foreach (int height in new[] { 320, 171 })
+                    {
+                        panel.Size = new Size(DpiHelper.Scale(width, dpi), DpiHelper.Scale(height, dpi));
+                        panel.GetType().GetMethod("EnsureLayout", Private).Invoke(panel, null);
+                        Rectangle name = (Rectangle)ReadField(panel, "nameDisplayRect"), desc = (Rectangle)ReadField(panel, "descDisplayRect"),
+                            meta = (Rectangle)ReadField(panel, "metaDisplayRect"), enter = (Rectangle)ReadField(panel, "btnEnterRect"),
+                            edit = (Rectangle)ReadField(panel, "btnEditRect"), cover = (Rectangle)ReadField(panel, "coverRect");
+                        Check(cover.Width > 0 && Math.Abs(cover.Height - cover.Width * 5.0 / 8) <= 1, "collection cover lost its 8:5 framing: " + cover);
+                        if (width == 264 && height == 320)
+                        using (Bitmap shot = new Bitmap(panel.Width, panel.Height))
+                        {
+                            panel.DrawToBitmap(shot, panel.ClientRectangle);
+                            int y = cover.Top + cover.Height / 2;
+                            Check(shot.GetPixel(cover.Left + cover.Width / 8, y).ToArgb() == Color.Gold.ToArgb()
+                                && shot.GetPixel(cover.Right - cover.Width / 8, y).ToArgb() == Color.LimeGreen.ToArgb(),
+                                "collection cover cropped the saved framing at " + dpi);
+                        }
+                        Check(name.Height >= Theme.PageTitleFont.GetHeight(dpi) && desc.Top >= name.Bottom && meta.Top >= desc.Bottom
+                            && cover.Right < name.Left && enter.Top >= Math.Max(meta.Bottom, cover.Bottom) && edit.Left > enter.Right,
+                            "collection geometry clips text or overlaps at " + dpi + " DPI, width " + width);
+                        foreach (Rectangle rect in new[] { name, desc, meta, cover, enter, edit })
+                            Check(panel.ClientRectangle.Contains(rect), "collection control outside client: " + rect);
+                    }
+                }
+            }
+        }
+
+        private static void ButtonInput()
+        {
+            foreach (Control button in new Control[] { new Controls.RoundButton(), new Controls.IconButton(), new Controls.ToggleSwitch() })
+            using (button)
+            {
+                int count = 0;
+                button.Click += delegate { count++; };
+                Action<string, EventArgs> send = (method, args) => button.GetType().GetMethod(method, Private).Invoke(button, new object[] { args });
+                send("OnClick", new MouseEventArgs(MouseButtons.Right, 1, 4, 4, 0));
+                send("OnKeyDown", new KeyEventArgs(Keys.Space));
+                send("OnKeyUp", new KeyEventArgs(Keys.Enter));
+                Check(count == 0, "wrong input activated " + button.GetType());
+                send("OnKeyDown", new KeyEventArgs(Keys.Space));
+                send("OnKeyUp", new KeyEventArgs(Keys.Space));
+                Check(count == 1, "key repeat fired more than once");
+                send("OnKeyDown", new KeyEventArgs(Keys.Enter));
+                button.Enabled = false;
+                button.Enabled = true;
+                send("OnKeyUp", new KeyEventArgs(Keys.Enter));
+                Check(count == 1, "stale key survived disable");
+                MouseEventArgs left = new MouseEventArgs(MouseButtons.Left, 1, 5, 5, 0);
+                send("OnKeyDown", new KeyEventArgs(Keys.Space));
+                send("OnMouseDown", left); send("OnClick", left); send("OnMouseUp", left);
+                send("OnKeyUp", new KeyEventArgs(Keys.Space));
+                Check(count == 2, "mouse click inside a key press activated twice");
+                send("OnMouseDown", left);
+                PressAndRelease(button, Keys.Enter);
+                send("OnClick", left); send("OnMouseUp", left);
+                Check(count == 3, "key press inside a mouse click activated twice");
+                send("OnMouseDown", left); send("OnMouseCaptureChanged", EventArgs.Empty); send("OnClick", left);
+                Check(count == 3, "cancelled mouse press still activated");
+                Message repeat = Message.Create(button.Handle, 0x100, (IntPtr)Keys.Space, (IntPtr)0x40000001);
+                Check(button.PreProcessMessage(ref repeat), "inherited key repeat was not handled");
+                send("OnKeyUp", new KeyEventArgs(Keys.Space));
+                Check(count == 3, "key repeat after focus change activated the new control");
+            }
+        }
+
+        private static void ButtonFocus()
+        {
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000) })
+            {
+                Control[] buttons = { new Controls.RoundButton { Dimmed = true }, new Controls.IconButton { Enabled = false },
+                    new Controls.ToggleSwitch(), new Controls.IconButton { Kind = Controls.IconKind.Settings } };
+                for (int i = 0; i < buttons.Length; i++)
+                {
+                    buttons[i].Top = i * 40;
+                    buttons[i].TabIndex = i;
+                    host.Controls.Add(buttons[i]);
+                }
+                host.Show();
+                buttons[0].Focus();
+                // 离屏窗口没有首帧，先触发 WinForms 的焦点提示状态初始化。
+                using (Bitmap initial = new Bitmap(host.Width, host.Height))
+                    host.DrawToBitmap(initial, new Rectangle(Point.Empty, initial.Size));
+                SendMessage(host.Handle, 0x0127, new IntPtr(0x10002), IntPtr.Zero); // WM_CHANGEUISTATE: UIS_CLEAR, UISF_HIDEFOCUS
+                foreach (int index in new[] { 0, 2, 3 })
+                {
+                    Control current = buttons[index];
+                    Check(current.Focused, "Tab did not focus " + current.GetType());
+                    using (Bitmap shot = new Bitmap(current.Width, current.Height))
+                    {
+                        current.DrawToBitmap(shot, current.ClientRectangle);
+                        int x = shot.Width / 2, y = DpiHelper.Scale(2, DpiHelper.ForControl(current)) + (index == 0 ? 1 : index == 2 ? 2 : 0);
+                        Color focused = shot.GetPixel(x, y);
+                        host.SelectNextControl(current, true, true, false, true);
+                        current.DrawToBitmap(shot, current.ClientRectangle);
+                        Check(focused.B > focused.R && focused.ToArgb() != shot.GetPixel(x, y).ToArgb(),
+                            "focus ring missing or stale: " + current.GetType() + " " + focused + " -> " + shot.GetPixel(x, y));
+                    }
+                }
+            }
+        }
+
         private static void VisualSurfaceHierarchy()
         {
             // 容器明度固定为导航层 < 空闲输入 < 内容 < 顶栏 < 卡片，避免不同页面各自反转明暗关系；
@@ -13218,7 +13519,11 @@ namespace AppManager
                 sidebar.DrawToBitmap(hot, new Rectangle(Point.Empty, hot.Size));
                 Point sample = new Point(segment.Right - 10, segment.Y + segment.Height / 2);
                 Check(normal.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavSegmentBg.ToArgb()
-                    && hot.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavHover.ToArgb(), "inactive segment did not repaint its hover surface");
+                    && hot.GetPixel(sample.X, sample.Y).ToArgb() == Theme.SidebarSubBg.ToArgb(), "inactive segment did not repaint its hover surface");
+                type.GetField("pressedSegment", Private).SetValue(sidebar, 1);
+                sidebar.DrawToBitmap(hot, new Rectangle(Point.Empty, hot.Size));
+                Check(hot.GetPixel(sample.X, sample.Y).ToArgb() == Theme.NavDivider.ToArgb()
+                    && Contrast(Theme.IconColor, Theme.NavDivider) >= 4.5, "inactive segment lacks readable pressed feedback");
 
                 sidebar.SetItems(new List<Controls.SidebarControl.SidebarItem>
                 {
@@ -13255,6 +13560,10 @@ namespace AppManager
                 Check(elevated.GetPixel(4, y).ToArgb() == Theme.SidebarBg.ToArgb(), "rail shadow leaked away from the edge");
                 sidebar.SubRailVisible = true;
                 sidebar.DrawToBitmap(adjacent, new Rectangle(Point.Empty, adjacent.Size));
+                int headerY = DpiHelper.Scale(Theme.TitleRowHeight / 2, dpi);
+                Check(adjacent.GetPixel(lineX, headerY).ToArgb() == Theme.NavEdge.ToArgb()
+                    && adjacent.GetPixel(shadowX, headerY).ToArgb() == elevated.GetPixel(shadowX, headerY).ToArgb(),
+                    "the secondary rail below the toolbar changed the title edge");
                 Check(adjacent.GetPixel(lineX, y).ToArgb() == Theme.NavDivider.ToArgb(), "rail edge next to the second rail is not a divider");
                 Check(adjacent.GetPixel(shadowX, y).ToArgb() == Theme.SidebarBg.ToArgb(), "rail edge next to the second rail still casts a shadow");
             }
@@ -13271,6 +13580,13 @@ namespace AppManager
                 }
             }
 
+            using (Bitmap empty = new Bitmap(32, 32))
+            using (Graphics graphics = Graphics.FromImage(empty))
+            {
+                graphics.Clear(Theme.Background);
+                Draw.DrawShadow(graphics, new Rectangle(16, 2, 0, 28), 8);
+                Check(empty.GetPixel(16, 16).ToArgb() == Theme.Background.ToArgb(), "empty cover left a vertical shadow");
+            }
             // 最外层位于原矩形外 5px。0 强度必须完全透明；常用低强度都保留最外层，不再被 int 截断为 0。
             Check(ShadowOuterPixel(0F).ToArgb() == Theme.Background.ToArgb(), "zero-strength shadow changed the canvas");
             foreach (float strength in new float[] { 0.18F, 0.22F, 0.6F, 0.8F })
@@ -13413,7 +13729,7 @@ namespace AppManager
                 using (Bitmap hot = new Bitmap(toggle.Width, toggle.Height))
                 {
                     toggle.DrawToBitmap(idle, new Rectangle(Point.Empty, idle.Size));
-                    typeof(Controls.ToggleSwitch).GetField("_hover", Private).SetValue(toggle, true);
+                    typeof(Controls.ToggleSwitch).GetMethod("OnMouseEnter", Private).Invoke(toggle, new object[] { EventArgs.Empty });
                     toggle.Invalidate();
                     toggle.DrawToBitmap(hot, new Rectangle(Point.Empty, hot.Size));
                     Point sample = new Point(track.X + 4, track.Y + track.Height / 2);

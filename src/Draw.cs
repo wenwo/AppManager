@@ -224,7 +224,7 @@ namespace AppManager
         /// </summary>
         public static void DrawListCard(Graphics g, Rectangle card, int radius, int viewTop, int viewBottom)
         {
-            int margin = radius + 8;
+            int margin = radius + DpiHelper.Scale(8, (int)g.DpiY);
             int top = Math.Max(card.Top, viewTop - margin), bottom = Math.Min(card.Bottom, viewBottom + margin);
             if (bottom <= top || card.Width <= 0) return;
             Rectangle part = new Rectangle(card.X, top, card.Width, bottom - top);
@@ -414,13 +414,15 @@ namespace AppManager
         /// <summary>绘制柔和阴影；strength 为整体强度系数（0~1），iOS 质感用低强度。
         /// 画刷按强度静态缓存、路径按尺寸静态缓存（网格卡片尺寸固定，命中率高），
         /// 避免每张卡片每帧创建 5 组 Brush/Path。</summary>
-        public static void DrawShadow(Graphics g, Rectangle rect, int radius, float strength)
+        public static void DrawShadow(Graphics g, Rectangle rect, int radius, float strength, int dpi = 0)
         {
+            if (rect.Width <= 0 || rect.Height <= 0) return;
+            if (dpi <= 0) dpi = (int)g.DpiY;
             const int layers = 5;
             SolidBrush[] brushes = ShadowBrushes(strength);
             for (int i = layers; i > 0; i--)
             {
-                int off = i;
+                int off = Math.Max(1, DpiHelper.Scale(i, dpi));
                 Rectangle r = Rectangle.Inflate(rect, off, off);
                 if (r.Width <= 0 || r.Height <= 0) continue;
                 SolidBrush b = brushes[i - 1];
@@ -539,22 +541,7 @@ namespace AppManager
         private static float InkOffset(Font font, string text, float dpi)
         {
             float top = float.MaxValue, bottom = float.MinValue;
-            for (int i = 0; i < text.Length; i++)
-            {
-                char c = text[i];
-                if (c <= ' ') continue;   // 空白不影响墨迹范围
-                GlyphInk ink = GlyphInkOf(font, c, dpi);
-                if (ink.Bottom <= ink.Top) continue;
-                if (ink.Top < top) top = ink.Top;
-                if (ink.Bottom > bottom) bottom = ink.Bottom;
-            }
-            if (top == float.MaxValue) return 0F;
-            return -(top + bottom) / 2F;
-        }
-
-        /// <summary>取字符墨迹范围；每个 (字体, DPI, 字符) 只实测一次并缓存，绘制热路径只查表。</summary>
-        private static GlyphInk GlyphInkOf(Font font, char c, float dpi)
-        {
+            // 同一串文字只取一次字体缓存，避免每个字符都构造键和进出锁。
             string key = font.Name + "|" + font.SizeInPoints.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 + "|" + font.Style + "|" + dpi.ToString(System.Globalization.CultureInfo.InvariantCulture);
             lock (inkLock)
@@ -566,13 +553,22 @@ namespace AppManager
                     perFont = new Dictionary<char, GlyphInk>();
                     inkCache[key] = perFont;
                 }
-                GlyphInk ink;
-                if (perFont.TryGetValue(c, out ink)) return ink;
-                if (perFont.Count > 4096) perFont.Clear();
-                ink = MeasureGlyphInk(font, c, dpi);
-                perFont[c] = ink;
-                return ink;
+                foreach (char c in text)
+                {
+                    if (c <= ' ') continue;
+                    GlyphInk ink;
+                    if (!perFont.TryGetValue(c, out ink))
+                    {
+                        if (perFont.Count > 4096) perFont.Clear();
+                        ink = MeasureGlyphInk(font, c, dpi);
+                        perFont[c] = ink;
+                    }
+                    if (ink.Bottom <= ink.Top) continue;
+                    if (ink.Top < top) top = ink.Top;
+                    if (ink.Bottom > bottom) bottom = ink.Bottom;
+                }
             }
+            return top == float.MaxValue ? 0F : -(top + bottom) / 2F;
         }
 
         /// <summary>

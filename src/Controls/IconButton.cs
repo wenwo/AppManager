@@ -23,7 +23,7 @@ namespace AppManager.Controls
     /// 设置图标取自系统 Segoe 图标字体并转为路径加粗绘制；最小化/最大化/还原/关闭为自绘图形。
     /// 齿轮墨迹归一化到统一外形尺寸后居中，四个图标共用统一线宽，大小与笔画保持一致。
     /// </summary>
-    public class IconButton : Control
+    public class IconButton : PressableControl
     {
         private const string SettingsGlyph = "\uE713";
         private const float StrokeWidth = 1.8F;   // 线宽：贴近 Win11 标题栏图标的纤细笔画
@@ -38,8 +38,6 @@ namespace AppManager.Controls
         private static readonly Color GlyphColor = Color.FromArgb(82, 82, 86);
 
         private IconKind _kind = IconKind.None;
-        private bool _hover;
-        private bool _pressed;
         private string _accessibleLabel;
         // 图标色覆盖：默认 null 时用统一 GlyphColor（标题栏深灰）；深色背景场景（如图片查看器）可设浅色
         private Color? _iconColor;
@@ -58,12 +56,7 @@ namespace AppManager.Controls
 
         public IconButton()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.ResizeRedraw | ControlStyles.UserPaint
-                | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
             Size = new Size(34, 30);
-            TabStop = true;
         }
 
         /// <summary>图标类型，切换类型不会改变按钮尺寸。</summary>
@@ -80,60 +73,20 @@ namespace AppManager.Controls
             set { _accessibleLabel = value; AccessibleName = value; }
         }
 
-        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); }
-            base.OnMouseDown(e);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
-
-        // 键盘可达：Enter 与 Space 都能触发，与 RoundButton 行为一致
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
-            {
-                _pressed = true;
-                Invalidate();
-                e.Handled = true;
-            }
-            base.OnKeyDown(e);
-        }
-
-        protected override void OnKeyUp(KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
-            {
-                e.Handled = true;
-                if (_pressed)
-                {
-                    _pressed = false;
-                    Invalidate();
-                    OnClick(EventArgs.Empty);
-                }
-                return;
-            }
-            base.OnKeyUp(e);
-        }
-
-        protected override void OnLostFocus(EventArgs e) { _pressed = false; Invalidate(); base.OnLostFocus(e); }
-
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             // 悬停/按下：仅显示浅色圆角底，不画描边（Windows 11 标题栏风格）
-            if (_hover || _pressed)
+            if (Hovered || Pressed)
             {
                 Rectangle r = ClientRectangle;
                 r.Inflate(-S(4), -S(2));
-                Color fill = _pressed ? Color.FromArgb(44, 0, 0, 0) : Color.FromArgb(22, 0, 0, 0);
+                Color fill = Pressed ? Color.FromArgb(44, 0, 0, 0) : Color.FromArgb(22, 0, 0, 0);
                 using (SolidBrush b = new SolidBrush(fill))
                     Draw.FillRoundedRect(g, b, r, S(Theme.RadiusControl));
             }
+            PaintFocusRing(g, ClientRectangle, S(Theme.RadiusControl), _iconColor ?? Theme.AccentText);
             if (_kind == IconKind.None) return;
             Color stroke = _iconColor ?? GlyphColor;
 
@@ -195,9 +148,9 @@ namespace AppManager.Controls
                     float scale = GearBox * Zoom / Math.Max(b.Width, b.Height);
                     using (Matrix m = new Matrix())
                     {
-                        m.Translate(-(b.X + b.Width / 2F), -(b.Y + b.Height / 2F));
-                        m.Scale(scale, scale);
-                        m.Translate(cx, cy);
+                        m.Translate(-(b.X + b.Width / 2F), -(b.Y + b.Height / 2F), MatrixOrder.Append);
+                        m.Scale(scale, scale, MatrixOrder.Append);
+                        m.Translate(cx, cy, MatrixOrder.Append);
                         path.Transform(m);
                     }
                 }

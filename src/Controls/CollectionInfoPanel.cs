@@ -81,9 +81,11 @@ namespace AppManager.Controls
         private int hoverBtn = -1;
         private int pressBtn = -1;
         private bool layoutDirty = true;     // 布局缓存失效标记：仅在尺寸/状态变化时重算
+        private int layoutDpi;
         private int previewGen;              // 编辑态封面原图异步加载代次
 
         private int BtnH { get { return Dpi(36); } }
+        internal const int DisplayCoverWidth = 560;   // 200% 下的展示上限，取景与缓存均为 8:5
         private int ThumbSize { get { return Dpi(72); } }
         private int ThumbGap { get { return Dpi(10); } }
         private const int MaxMemberThumbs = 60;
@@ -608,7 +610,9 @@ namespace AppManager.Controls
         /// <summary>布局按需计算：仅在尺寸/状态变化后重算，避免每次重绘都重复计算并触发子控件重排。</summary>
         private void EnsureLayout()
         {
-            if (!layoutDirty) return;
+            int dpi = DpiHelper.ForControl(this);
+            if (!layoutDirty && layoutDpi == dpi) return;
+            layoutDpi = dpi;
             layoutDirty = false;
             LayoutChrome();
         }
@@ -624,32 +628,46 @@ namespace AppManager.Controls
                 LayoutEditor();
                 return;
             }
-            int avail = Math.Min(760, Math.Max(400, Width - 96));
+            int avail = Math.Min(Dpi(760), Math.Max(Dpi(400), Width - Dpi(96)));
+            avail = Math.Min(avail, Math.Max(0, Width - Dpi(24)));
             int gx = (Width - avail) / 2;
             int leftW = avail / 2;
-            int coverW = Math.Min(280, Math.Max(160, leftW - 32));
+            // 先留出操作行和阴影，再按剩余宽高等比缩小封面，避免二次裁掉用户选好的取景。
+            int availableH = Math.Max(0, Height - BtnH - 2 * Dpi(6));
+            int gapY = Math.Min(Dpi(24), Math.Max(Dpi(8), availableH - Dpi(124)));
+            int rowLimit = Math.Max(0, availableH - gapY);
+            int coverW = Math.Min(Math.Min(Dpi(280), DisplayCoverWidth), Math.Max(0, leftW - Dpi(32)));
+            coverW = Math.Min(coverW, rowLimit * 8 / 5);
             int coverX = gx + (leftW - coverW) / 2;
-            int textColumnX = gx + leftW + 24;
-            int textColumnW = Math.Max(150, avail - leftW - 48);
+            int inset = Math.Min(Dpi(24), Math.Max(0, (avail - leftW - Dpi(150)) / 2));
+            int textColumnX = gx + leftW + inset;
+            int textColumnW = avail - leftW - inset * 2;
             pickerVisible = false;
             coverDragging = false;
 
-            int dCoverH = Math.Min(240, Math.Max(110, (int)Math.Round(coverW * 5.0 / 8.0)));
-            int displayRowH = Math.Max(dCoverH, 124);
-            int dTotal = displayRowH + 24 + BtnH;
-            int dy = Math.Max(24, (Height - dTotal) / 2);
+            int dCoverH = (int)Math.Round(coverW * 5.0 / 8.0);
+            int textH = Math.Min(rowLimit, Dpi(124));
+            int displayRowH = Math.Max(dCoverH, textH);
+            int dTotal = displayRowH + gapY + BtnH;
+            int dy = Math.Max(0, (Height - dTotal) / 2);
             coverRect = new Rectangle(coverX, dy + (displayRowH - dCoverH) / 2, coverW, dCoverH);
 
-            int textY = dy + (displayRowH - 124) / 2;
-            nameDisplayRect = new Rectangle(textColumnX, textY, textColumnW, 30);
-            descDisplayRect = new Rectangle(textColumnX, textY + 38, textColumnW, 60);
-            metaDisplayRect = new Rectangle(textColumnX, textY + 104, textColumnW, 20);
+            int textY = dy + (displayRowH - textH) / 2;
+            int nameH = Math.Min(textH, Dpi(30));
+            int metaH = textH >= nameH + Dpi(26) ? Dpi(20) : 0;
+            int metaY = textY + textH - metaH;
+            int descY = Math.Min(metaY, textY + Dpi(38));
+            nameDisplayRect = new Rectangle(textColumnX, textY, textColumnW, nameH);
+            descDisplayRect = new Rectangle(textColumnX, descY, textColumnW, Math.Max(0, metaY - descY - Dpi(6)));
+            metaDisplayRect = new Rectangle(textColumnX, metaY, textColumnW, metaH);
 
-            int btnW = 104 + 10 + 88;
-            int bx = Math.Max(8, Math.Min(coverRect.X + (coverRect.Width - btnW) / 2, Width - 8 - btnW));
-            int btnY2 = dy + displayRowH + 24;
-            btnEnterRect = new Rectangle(bx, btnY2, 104, BtnH);
-            btnEditRect = new Rectangle(btnEnterRect.Right + 10, btnY2, 88, BtnH);
+            int gap = Dpi(10), padding = Dpi(8);
+            int btnW = Math.Min(Dpi(104) + gap + Dpi(88), Math.Max(gap, Width - 2 * padding));
+            int enterW = Math.Min(Dpi(104), (btnW - gap + Dpi(16)) / 2);
+            int bx = Math.Max(padding, Math.Min(coverRect.X + (coverRect.Width - btnW) / 2, Width - padding - btnW));
+            int btnY2 = Math.Max(0, Math.Min(Height - BtnH, dy + displayRowH + gapY));
+            btnEnterRect = new Rectangle(bx, btnY2, enterW, BtnH);
+            btnEditRect = new Rectangle(btnEnterRect.Right + gap, btnY2, Math.Max(0, btnW - gap - enterW), BtnH);
         }
 
         // ===== 集合图片分页选择 =====
@@ -702,29 +720,33 @@ namespace AppManager.Controls
                 return;
             }
 
-            Draw.DrawShadow(g, coverRect, 16, 0.7f);
-            using (GraphicsPath cp = Draw.RoundedPath(coverRect, 16))
+            if (coverRect.Width > 0 && coverRect.Height > 0)
+            using (GraphicsPath cp = Draw.RoundedPath(coverRect, Dpi(16)))
             {
+                Draw.DrawShadow(g, coverRect, Dpi(16), 0.7f, layoutDpi);
                 using (SolidBrush bg = new SolidBrush(Theme.Card))
                     g.FillPath(bg, cp);
                 GraphicsState st = g.Save();
-                g.SetClip(cp);
+                g.SetClip(cp, CombineMode.Intersect);
                 if (cover != null) DrawCoverFilled(g, cover, coverRect);
                 else PaintCoverPlaceholder(g, coverRect);
                 g.Restore(st);
             }
 
             // 封面在左、文字在右，两侧各自在列内居中
+            if (nameDisplayRect.Height > 0)
             using (SolidBrush nb = new SolidBrush(Theme.TextPrimary))
                 Draw.DrawStringCenter(g, name, Theme.PageTitleFont, nb, nameDisplayRect);
 
             string desc = description.Length == 0 ? "暂无简介" : description;
-            TextRenderer.DrawText(g, desc, Theme.BodyFont, descDisplayRect, Theme.TextSecondary,
-                TextFormatFlags.WordBreak | TextFormatFlags.HorizontalCenter | TextFormatFlags.Top
-                | TextFormatFlags.EndEllipsis);
+            if (descDisplayRect.Height >= Dpi(20))
+                TextRenderer.DrawText(g, desc, Theme.BodyFont, descDisplayRect, Theme.TextSecondary,
+                    TextFormatFlags.WordBreak | TextFormatFlags.HorizontalCenter | TextFormatFlags.Top
+                    | TextFormatFlags.EndEllipsis);
 
             string meta = (parent.Length == 0 ? string.Empty : parent + " · ") + count + " 项资源 · "
                 + childFolderCount + " 个子集合";
+            if (metaDisplayRect.Height > 0)
             using (SolidBrush sb = new SolidBrush(Theme.TextSecondary))
                 Draw.DrawStringCenter(g, meta, Theme.CaptionFont, sb, metaDisplayRect);
 

@@ -95,7 +95,7 @@ namespace AppManager.Controls
         public int CurrentWidth { get { return collapsed ? CollapsedWidth : Theme.SidebarWidth; } }
 
         /// <summary>
-        /// 右侧是否紧邻二级导航（集合栏）：为 true 时右缘只画导航分隔线；
+        /// 右侧是否紧邻二级导航（集合栏）：为 true 时顶栏下方只画导航分隔线；
         /// 为 false 时右缘直接邻接内容区，画更强的边界线 + 内侧投影。由主窗体随集合栏显隐同步。
         /// </summary>
         public bool SubRailVisible
@@ -179,9 +179,14 @@ namespace AppManager.Controls
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            // 导航右缘边界：集合栏显示时两栏相邻只画分隔线；否则直接邻接内容区，画边界线 + 内侧投影。
-            // 画在条目之前，悬停/选中胶囊保持干净。
-            Draw.DrawRailEdge(g, ClientRectangle, DpiHelper.ForControl(this), !subRailVisible);
+            // 顶栏始终与分类栏相邻，只有顶栏下方可能紧邻集合栏。
+            using (Pen separator = new Pen(Theme.NavDivider, 1))
+                g.DrawLine(separator, 0, HeaderHeight - 1, ClientSize.Width, HeaderHeight - 1);
+            int dpi = DpiHelper.ForControl(this);
+            int edgeHeight = subRailVisible ? Math.Min(HeaderHeight, ClientSize.Height) : ClientSize.Height;
+            Draw.DrawRailEdge(g, new Rectangle(0, 0, ClientSize.Width, edgeHeight), dpi, true);
+            if (subRailVisible)
+                Draw.DrawRailEdge(g, new Rectangle(0, edgeHeight, ClientSize.Width, ClientSize.Height - edgeHeight), dpi, false);
 
             if (collapsed)
             {
@@ -207,14 +212,14 @@ namespace AppManager.Controls
                 Rectangle hotRect = hoverSegment == 0
                     ? new Rectangle(segRect.X + inset, segRect.Y + inset, segW - inset * 2, segRect.Height - inset * 2)
                     : new Rectangle(segRect.X + segW + inset, segRect.Y + inset, segRect.Width - segW - inset * 2, segRect.Height - inset * 2);
-                using (SolidBrush hover = new SolidBrush(pressedSegment == hoverSegment ? Theme.NavSegmentBg : Theme.NavHover))
+                using (SolidBrush hover = new SolidBrush(pressedSegment == hoverSegment ? Theme.NavDivider : Theme.SidebarSubBg))
                     Draw.FillRoundedRect(g, hover, hotRect, Dpi(Theme.RadiusControl));
             }
             string[] labels = { "软件", "资源" };
             for (int i = 0; i < 2; i++)
             {
                 Rectangle r = new Rectangle(segRect.X + i * segW, segRect.Y, segW, segRect.Height);
-                Color tc = (i == (int)mode) ? Theme.AccentText : Theme.TextSecondary;
+                Color tc = (i == (int)mode) ? Theme.AccentText : Theme.IconColor;
                 using (SolidBrush br = new SolidBrush(tc))
                     Draw.DrawStringCenter(g, labels[i], Font, br, r);
             }
@@ -301,8 +306,6 @@ namespace AppManager.Controls
                     Draw.DrawStringLeft(g, "分类", Theme.WindowTitleFont, text,
                         new Rectangle(Dpi(14), 0, Math.Max(0, CollapseRect.Left - Dpi(20)), CategoryHeaderHeight));
             }
-            using (Pen separator = new Pen(Theme.NavDivider, 1))
-                g.DrawLine(separator, 0, HeaderHeight - 1, ClientSize.Width, HeaderHeight - 1);
             if (hoverCollapse)
             {
                 using (SolidBrush hover = new SolidBrush(pressedCollapse ? Theme.NavSegmentBg : Theme.NavHover))

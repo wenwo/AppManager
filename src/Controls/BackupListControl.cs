@@ -40,7 +40,7 @@ namespace AppManager.Controls
 
         private static readonly Color TintGray = Theme.NeutralTint;
         private static readonly Color WarningText = Theme.WarningText;
-        private static readonly Color DangerText = Theme.DangerText;
+        private static readonly Color DangerText = Theme.RowDangerText;
 
         /// <summary>一份备份在列表里的一行。</summary>
         private sealed class Card

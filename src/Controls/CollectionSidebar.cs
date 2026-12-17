@@ -52,6 +52,7 @@ namespace AppManager.Controls
         private readonly List<Item> items = new List<Item>();
         private string activeKey = string.Empty;
         private int hoverIndex = -1;
+        private Point? rowPointer;
         private bool hoverFooter;
         private bool pressedFooter;             // 底部「新建集合」按下
         private bool pressedCollapse;           // 折叠按钮按下
@@ -193,6 +194,7 @@ namespace AppManager.Controls
                 else internalDragSourceKey = mappedSource;
             }
             RestoreScrollAnchor(anchorKey, anchorOffset, anchorChain);
+            SyncRowHover();
             Invalidate();
         }
 
@@ -432,6 +434,7 @@ namespace AppManager.Controls
         {
             base.OnSizeChanged(e);
             ClampScroll();
+            SyncRowHover();
         }
 
         /// <summary>滚轮滚动（供主窗体滚轮路由调用）：每次滚动一行，避免集合行高 38px × 系统行数造成跳动过大。</summary>
@@ -452,7 +455,10 @@ namespace AppManager.Controls
             int m = MaxScroll;
             if (offset < 0) offset = 0;
             if (offset > m) offset = m;
-            if (offset != scrollOffset) { scrollOffset = offset; Invalidate(); }
+            if (offset == scrollOffset) return;
+            scrollOffset = offset;
+            SyncRowHover();
+            Invalidate();
         }
 
         // ===== 绘制 =====
@@ -477,10 +483,11 @@ namespace AppManager.Controls
             // 集合行（裁剪到列表视口，随滚动位移）
             GraphicsState st = g.Save();
             g.SetClip(new Rectangle(0, ListTop, ClientSize.Width, ViewportHeight), CombineMode.Intersect);
-            for (int i = 0; i < items.Count; i++)
+            for (int i = scrollOffset / RowH; i < items.Count; i++)
             {
                 Rectangle r = ItemRect(i);
-                if (r.Bottom <= ListTop || r.Y >= ListBottom) continue;
+                if (r.Y >= ListBottom) break;
+                if (r.Bottom <= ListTop) continue;
                 PaintItem(g, items[i], i, r);
             }
             PaintInternalDrop(g);
@@ -518,6 +525,7 @@ namespace AppManager.Controls
         {
             if (IsInternalDragActive) CancelInternalDrag();
             collapsed = !collapsed;
+            rowPointer = null;
             hoverIndex = -1;
             hoverFooter = false;
             arrowHoverIndex = -1;
@@ -557,7 +565,7 @@ namespace AppManager.Controls
                 {
                     g.FillPath(cardBrush, cp);
                     GraphicsState cs = g.Save();
-                    g.SetClip(cp);
+                    g.SetClip(cp, CombineMode.Intersect);
                     if (item.Cover != null) DrawCoverFilled(g, item.Cover, cover);
                     else PaintCoverPlaceholder(g, cover);
                     g.Restore(cs);
@@ -794,6 +802,7 @@ namespace AppManager.Controls
 
         private void BeginInternalDrag()
         {
+            suppressClick = true;   // WinForms 在 MouseUp 前派发 Click/DoubleClick
             internalDragPending = false;
             internalDragging = true;
             internalDropEffect = DragDropEffects.None;
@@ -828,6 +837,7 @@ namespace AppManager.Controls
             if (Capture) Capture = false;
             if (active && suppressClickOnEnd) suppressClick = true;
             Cursor = Cursors.Default;
+            SyncRowHover();
             Invalidate();
         }
 
@@ -842,6 +852,7 @@ namespace AppManager.Controls
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            rowPointer = null;
 
             if (internalDragPending && (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left)
             {
@@ -908,20 +919,28 @@ namespace AppManager.Controls
             }
             if (hoverFooter) { hoverFooter = false; Invalidate(); }
 
-            int idx = IndexAt(e.Y);
-            int arrow = ArrowIndexAt(e.Location);
-            if (arrow != arrowHoverIndex) { arrowHoverIndex = arrow; Invalidate(); }
-            if (idx != hoverIndex)
-            {
-                hoverIndex = idx;
-                Invalidate();
-            }
+            rowPointer = e.Location;
+            if (SyncRowHover()) Invalidate();
+        }
+
+        // 滚动后即使鼠标未移动，行和展开箭头也必须与当前点击目标一致。
+        private bool SyncRowHover()
+        {
+            if (!rowPointer.HasValue || collapsed || scrollDragging || internalDragging) return false;
+            Point p = rowPointer.Value;
+            int idx = ClientRectangle.Contains(p) && !(MaxScroll > 0 && ScrollHitRect().Contains(p)) ? IndexAt(p.Y) : -1;
+            int arrow = IsArrowAt(p, idx) ? idx : -1;
             Cursor = arrow >= 0 ? Cursors.Hand : Cursors.Default;
+            if (idx == hoverIndex && arrow == arrowHoverIndex) return false;
+            hoverIndex = idx;
+            arrowHoverIndex = arrow;
+            return true;
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
+            rowPointer = null;
             bool dirty = hoverIndex != -1 || hoverFooter || hoverCollapse || scrollbarHot || arrowHoverIndex != -1;
             hoverIndex = -1;
             hoverFooter = false;
@@ -944,6 +963,8 @@ namespace AppManager.Controls
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            if (internalDragging || scrollDragging) return;
+            suppressClick = false;
             if (e.Button != MouseButtons.Left) return;
             if (CollapseRect.Contains(e.Location))
             {
@@ -955,6 +976,7 @@ namespace AppManager.Controls
             if (IndexAt(e.Y) >= 0) Focus();
             if (MaxScroll > 0 && ScrollHitRect().Contains(e.Location))
             {
+                suppressClick = true;
                 Rectangle thumb = ScrollThumbRect();
                 if (thumb.Contains(e.Location))
                 {
@@ -985,12 +1007,12 @@ namespace AppManager.Controls
             internalDragStart = e.Location;
             internalDropEffect = DragDropEffects.None;
             internalDropTargetKey = string.Empty;
-            suppressClick = false;
             Capture = true;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) { base.OnMouseUp(e); return; }
             handlingMouseUp = true;
             try
             {
@@ -1026,18 +1048,20 @@ namespace AppManager.Controls
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
-            if (!handlingMouseUp && !Capture && (internalDragPending || internalDragging))
-                EndInternalDrag(true);
+            if (handlingMouseUp || Capture) return;
+            ClearPressed();
+            if (scrollDragging)
+            {
+                scrollDragging = scrollbarHot = false;
+                Invalidate();
+            }
+            if (IsInternalDragActive) EndInternalDrag(true);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
+            if (suppressClick || internalDragging || scrollDragging) return;
             base.OnMouseClick(e);
-            if (suppressClick)
-            {
-                suppressClick = false;
-                return;
-            }
             if (CollapseRect.Contains(e.Location))
             {
                 if (e.Button == MouseButtons.Left) ToggleCollapsed();
@@ -1075,12 +1099,8 @@ namespace AppManager.Controls
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
+            if (suppressClick || internalDragging || scrollDragging) return;
             base.OnMouseDoubleClick(e);
-            if (suppressClick)
-            {
-                suppressClick = false;
-                return;
-            }
             if (e.Button != MouseButtons.Left) return;
             if (collapsed || CollapseRect.Contains(e.Location)) return;
             if (MaxScroll > 0 && ScrollHitRect().Contains(e.Location)) return;
@@ -1202,12 +1222,6 @@ namespace AppManager.Controls
             EnsureVisible(index);
             Action<string> handler = ItemSelected;
             if (handler != null) handler(item.Key);
-        }
-
-        private int ArrowIndexAt(Point p)
-        {
-            int index = IndexAt(p.Y);
-            return IsArrowAt(p, index) ? index : -1;
         }
 
         private bool IsArrowAt(Point p, int index)
