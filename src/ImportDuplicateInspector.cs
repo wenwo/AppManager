@@ -30,6 +30,7 @@ namespace AppManager
     internal sealed class ImportDuplicateReport
     {
         internal readonly List<ImportDuplicateFinding> Findings = new List<ImportDuplicateFinding>();
+        internal bool MoveKeptCredentials;
         internal readonly Dictionary<ImportItem, string> ExpectedHashes = new Dictionary<ImportItem, string>();
 
         internal int Count(ImportDuplicateKind kind) { return Findings.Count(f => f.Kind == kind); }
@@ -95,6 +96,7 @@ namespace AppManager
         internal readonly Dictionary<string, string> SkipHashes =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         internal readonly HashSet<string> ReviewedFindings = new HashSet<string>(StringComparer.Ordinal);
+        internal readonly HashSet<string> RetainedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         internal static ImportDuplicateDecision FromReport(ImportDuplicateReport report)
         {
@@ -103,6 +105,8 @@ namespace AppManager
             foreach (ImportDuplicateFinding finding in report.Findings)
             {
                 if (!string.IsNullOrEmpty(finding.Source)) decision.ReviewedFindings.Add(ReviewKey(finding));
+                if (!finding.Keep && finding.Item != null && finding.Kind != ImportDuplicateKind.Unchecked)
+                    decision.RetainedSources.Add(finding.Source);
                 if (finding.Keep && !string.IsNullOrEmpty(finding.Source))
                 {
                     decision.KeepSources.Add(finding.Source);
@@ -181,7 +185,10 @@ namespace AppManager
                 try
                 {
                     string full = Path.GetFullPath(path);
-                    batch.Items.Add(new ImportItem { Source = full, Origin = full, Folder = Directory.Exists(full) });
+                    bool folder = Directory.Exists(full);
+                    // 混合粘贴时，不让即将被跳过的文件占用同内容证件的首项位置。
+                    if (resource && category == "证件" && !MediaRules.FitsCategory(category, full, folder)) continue;
+                    batch.Items.Add(new ImportItem { Source = full, Origin = full, Folder = folder });
                 }
                 catch { }
             }
@@ -192,14 +199,41 @@ namespace AppManager
             bool resource, ImportDuplicateContext context, CancellationToken cancel)
         {
             ImportDuplicateReport report = InspectCore(batch, selectedPaths, category, resource, context, cancel);
-            ApplyDecisionKeep(report, context == null ? null : context.Decision);
+            ImportDuplicateDecision decision = context == null ? null : context.Decision;
+            ApplyDecisionKeep(report, decision);
+            report.MoveKeptCredentials = resource && category == "证件" && batch.Operation == ImportOperation.Move;
+            HashSet<ImportItem> approvedMoves = null;
             if (context != null && context.Confirm != null && NeedsConfirmation(report, context.Decision))
             {
                 ICollection<string> keep = context.Confirm(report);
                 if (keep == null) return false;
                 ApplyKeep(report, keep);
+                if (report.MoveKeptCredentials)
+                    approvedMoves = new HashSet<ImportItem>(report.Findings.Where(f => f.CanKeep && f.Keep).Select(f => f.Item));
+                // 最后一次弹窗期间两边都可能被换掉。复用项在落盘时复核，跳过项不会进入复制流程。
+                if (resource && category == "证件")
+                {
+                    foreach (ImportDuplicateFinding finding in report.Findings)
+                    {
+                        if (finding.Kind != ImportDuplicateKind.BatchContentDuplicate || finding.Keep) continue;
+                        FileState state; string reason;
+                        if (TryGetHashes(finding.Source, true, out state, out reason, cancel, true) && state.Full == finding.ExpectedHash
+                            && TryGetHashes(finding.MatchPath, true, out state, out reason, cancel, true) && state.Full == finding.ExpectedHash) continue;
+                        finding.Item.State = FileImport.Failed;
+                        finding.Item.Error = "确认期间证件已变化或无法核对，已保留原件。请重新导入。";
+                    }
+                }
             }
             Apply(batch, report);
+            // 预检承诺保留的原件，即使复核后不再重复，也不能静默改为移动。
+            if (report.MoveKeptCredentials && decision != null)
+                foreach (ImportItem item in batch.Items)
+                    if (item.State == FileImport.Waiting && !item.Reference && decision.RetainedSources.Contains(item.Origin ?? item.Source)
+                        && (approvedMoves == null || !approvedMoves.Contains(item)))
+                    {
+                        item.State = FileImport.Skipped;
+                        item.Error = "重复检查结果已变化，按之前的确认保留原件。需要移入时请重新导入。";
+                    }
             batch.DuplicateReport = report;
             return true;
         }
@@ -285,6 +319,7 @@ namespace AppManager
         {
             ImportDuplicateReport report = new ImportDuplicateReport();
             if (batch == null) return report;
+            bool credentials = resource && category == "证件";
             context = context ?? new ImportDuplicateContext();
             ImportDuplicateDecision decision = context.Decision ?? new ImportDuplicateDecision();
             List<string> selectedAll = NormalizeAll(selectedPaths);
@@ -324,7 +359,8 @@ namespace AppManager
                 FileState state = null;
                 string reason = null;
                 bool hashed = false;
-                if (decision.SkipSources.Contains(source) && !decision.KeepSources.Contains(source))
+                // 证件整批复核：即使后一个文件没变，前一个也可能在确认期间换成了新版。
+                if (!credentials && decision.SkipSources.Contains(source) && !decision.KeepSources.Contains(source))
                 {
                     string expected;
                     if (!decision.SkipHashes.TryGetValue(source, out expected) || string.IsNullOrEmpty(expected))
@@ -342,7 +378,7 @@ namespace AppManager
                     }
                     // 预检查后文件已变化：不再沿用旧的“跳过”决定，按当前内容重新判定。
                 }
-                if (!hashed && !TryGetHashes(item.Source, true, out state, out reason, cancel))
+                if (!hashed && !TryGetHashes(item.Source, true, out state, out reason, cancel, credentials))
                 {
                     report.Add(ImportDuplicateKind.Unchecked, item, source, null, reason, false, null);
                     continue;
@@ -352,7 +388,8 @@ namespace AppManager
 
             if (contentItems.Count == 0) return report;
             HashSet<long> lengths = new HashSet<long>(contentItems.Select(pair => pair.Value.Length));
-            List<string> candidatePaths = LoadCandidatePaths(context, lengths, resource, cancel);
+            IEnumerable<string> candidatePaths = credentials && !string.IsNullOrEmpty(context.DatabaseFile)
+                ? CredentialPaths(context.DatabaseFile, cancel) : LoadCandidatePaths(context, lengths, resource, cancel);
             HashSet<string> selectedSet = new HashSet<string>(selected, StringComparer.OrdinalIgnoreCase);
             foreach (ImportItem item in batch.Items)
             {
@@ -360,8 +397,12 @@ namespace AppManager
                 if (!string.IsNullOrEmpty(item.Source)) selectedSet.Add(item.Source);
                 if (!string.IsNullOrEmpty(item.Origin)) selectedSet.Add(item.Origin);
             }
+            // 已在库里的选中项不会再复制，仍可供同批外部证件按内容复用。
+            if (credentials) selectedSet.ExceptWith(report.Findings.Where(f => f.Kind == ImportDuplicateKind.ExistingPathCurrent
+                || f.Kind == ImportDuplicateKind.ExistingPathOther).Select(f => f.MatchPath));
             Dictionary<long, Dictionary<string, List<Candidate>>> candidates =
-                BuildCandidateIndex(candidatePaths, selectedSet, lengths, category, cancel);
+                BuildCandidateIndex(candidatePaths, selectedSet, lengths, category, cancel,
+                    credentials ? contentItems.Select(pair => pair.Value) : null);
             Dictionary<string, KeyValuePair<ImportItem, FileState>> batchHashes =
                 new Dictionary<string, KeyValuePair<ImportItem, FileState>>(StringComparer.Ordinal);
             Dictionary<ImportItem, List<Candidate>> matched = new Dictionary<ImportItem, List<Candidate>>();
@@ -389,9 +430,9 @@ namespace AppManager
                     cancel.ThrowIfCancellationRequested();
                     if (string.Equals(candidate.Path, sourcePath, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(candidate.Path, item.Source, StringComparison.OrdinalIgnoreCase)) continue;
-                    FileState target;
+                    FileState target = candidate.State;
                     string reason;
-                    if (!TryGetHashes(candidate.Path, true, out target, out reason, cancel)) continue;
+                    if (!credentials && !TryGetHashes(candidate.Path, true, out target, out reason, cancel)) continue;
                     if (target.Length != source.Length || target.Full != source.Full) continue;
                     List<Candidate> list;
                     if (!matched.TryGetValue(item, out list)) matched[item] = list = new List<Candidate>();
@@ -502,7 +543,7 @@ namespace AppManager
         {
             match = null; current = false;
             List<KnownEntry> entries = known.Matching(origin, resource).Concat(known.Matching(source, resource)).Distinct()
-                .Where(entry => entry.Folder == folder && CanReusePath(entry.Path, folder, category, resource))
+                .Where(entry => entry.Folder == folder && CanReusePath(entry.Path, origin, folder, category, resource))
                 .OrderBy(entry => entry.RecordId).ToList();
             if (entries.Count == 0) return false;
             match = entries.FirstOrDefault(entry => entry.Categories.Contains(category)) ?? entries[0];
@@ -511,9 +552,11 @@ namespace AppManager
         }
 
         // 旧来源映射可能指向改过名、换了类型或被联接点重定向的目标。
-        internal static bool CanReusePath(string path, bool folder, string category, bool resource)
+        internal static bool CanReusePath(string path, string origin, bool folder, string category, bool resource)
         {
             if (string.IsNullOrEmpty(path) || (resource && !MediaRules.FitsCategory(category, path, folder))) return false;
+            // 新旧证件常共用扫描路径。只有库内文件本身可直接引用，外部来源交给后续内容查重和入库前复核。
+            if (resource && category == "证件" && !folder && !string.Equals(path, origin, StringComparison.OrdinalIgnoreCase)) return false;
             try
             {
                 FileImport.EnsureNoLinks(path);
@@ -631,6 +674,24 @@ namespace AppManager
                 || (custom != null && custom.Contains(category));
         }
 
+        // 证件可能在库外改写，索引长度只能反映上次扫描。分批取实际路径，释放查询后再核对磁盘。
+        private static IEnumerable<string> CredentialPaths(string databaseFile, CancellationToken cancel)
+        {
+            using (Sqlite db = new Sqlite(databaseFile, true))
+            {
+                long last = 0, end = Convert.ToInt64(db.Scalar("SELECT max(id) FROM added_items"));
+                while (last < end)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    List<string[]> rows = db.Query("SELECT id,path FROM added_items WHERE id>? AND id<=?"
+                        + " AND resource=1 AND folder=0 ORDER BY id LIMIT 256", last, end);
+                    if (rows.Count == 0) yield break;
+                    foreach (string[] row in rows) yield return row[1];
+                    last = Convert.ToInt64(rows[rows.Count - 1][0]);
+                }
+            }
+        }
+
         private static List<string> LoadCandidatePaths(ImportDuplicateContext context, HashSet<long> lengths, bool resource,
             CancellationToken cancel)
         {
@@ -679,15 +740,18 @@ namespace AppManager
             if (!string.IsNullOrEmpty(value) && seen.Add(value)) list.Add(value);
         }
 
-        private static Dictionary<long, Dictionary<string, List<Candidate>>> BuildCandidateIndex(List<string> paths,
-            HashSet<string> selected, HashSet<long> lengths, string category, CancellationToken cancel)
+        private static Dictionary<long, Dictionary<string, List<Candidate>>> BuildCandidateIndex(IEnumerable<string> paths,
+            HashSet<string> selected, HashSet<long> lengths, string category, CancellationToken cancel, IEnumerable<FileState> credentials)
         {
             Dictionary<long, Dictionary<string, List<Candidate>>> result =
                 new Dictionary<long, Dictionary<string, List<Candidate>>>();
+            HashSet<string> quick = credentials == null ? null : new HashSet<string>(credentials.Select(s => s.Quick));
+            HashSet<string> full = credentials == null ? null : new HashSet<string>(credentials.Select(s => s.Full));
             foreach (string path in paths)
             {
                 cancel.ThrowIfCancellationRequested();
                 if (selected.Contains(path) || !MediaRules.FitsCategory(category, path, false)) continue;
+                if (credentials != null && IsNetworkPath(path)) continue;
                 try
                 {
                     FileInfo info = new FileInfo(path);
@@ -701,7 +765,8 @@ namespace AppManager
                 }
                 FileState state;
                 string reason;
-                if (!TryGetHashes(path, false, out state, out reason, cancel) || !lengths.Contains(state.Length)) continue;
+                if (!TryGetHashes(path, false, out state, out reason, cancel, credentials != null, quick) || !lengths.Contains(state.Length)) continue;
+                if (full != null && !full.Contains(state.Full)) continue;
                 Dictionary<string, List<Candidate>> byQuick;
                 if (!result.TryGetValue(state.Length, out byQuick))
                     result[state.Length] = byQuick = new Dictionary<string, List<Candidate>>(StringComparer.Ordinal);
@@ -711,7 +776,8 @@ namespace AppManager
             }
             return result;
         }
-        private static bool TryGetHashes(string path, bool includeFull, out FileState state, out string reason, CancellationToken cancel)
+        private static bool TryGetHashes(string path, bool includeFull, out FileState state, out string reason, CancellationToken cancel,
+            bool refresh = false, HashSet<string> wantedQuick = null)
         {
             state = null; reason = null;
             for (int attempt = 0; attempt < 2; attempt++)
@@ -719,9 +785,10 @@ namespace AppManager
                 cancel.ThrowIfCancellationRequested();
                 FileState before;
                 if (!TrySnapshot(path, out before, out reason)) return false;
-                string key = CacheKey(before);
+                string key = refresh ? null : CacheKey(before);
                 CachedHash cached = null;
-                lock (cacheLock) hashCache.TryGetValue(key, out cached);
+                // 扫描件可能等长覆盖且保留修改时间，证件的初筛和完整判重都不能沿用此前的哈希。
+                if (!refresh) lock (cacheLock) hashCache.TryGetValue(key, out cached);
                 string quick = cached == null ? null : cached.Quick;
                 string full = cached == null ? null : cached.Full;
                 try
@@ -729,12 +796,13 @@ namespace AppManager
                     if (quick == null)
                     {
                         quick = QuickHash(path, cancel);
-                        Remember(key, quick, full);
+                        if (!refresh) Remember(key, quick, full);
                     }
-                    if (includeFull && full == null)
+                    if (full == null && (includeFull || (wantedQuick != null && wantedQuick.Contains(quick))))
                     {
-                        full = FileImport.HashFile(path, cancel);
-                        Remember(key, quick, full);
+                        // 小文件的快速摘要已覆盖全部字节，命中初筛的候选也只读一次首尾。
+                        full = refresh && before.Length <= QuickBytes ? quick : FileImport.HashFile(path, cancel);
+                        if (!refresh) Remember(key, quick, full);
                     }
                 }
                 catch (OperationCanceledException) { throw; }
@@ -750,7 +818,7 @@ namespace AppManager
                 {
                     before.Quick = quick; before.Full = full; state = before; return true;
                 }
-                lock (cacheLock) hashCache.Remove(key);
+                if (!refresh) lock (cacheLock) hashCache.Remove(key);
                 reason = "文件在检查期间发生变化，未检查。";
             }
             return false;

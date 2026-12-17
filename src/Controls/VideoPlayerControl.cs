@@ -78,6 +78,10 @@ namespace AppManager.Controls
         private readonly Timer clickTimer = new Timer();
         private bool videoPress;
 
+        // 全屏播放：方角黑底 + 单条深色底栏，画面区铺满客户区
+        private bool fullscreen;
+        private Rectangle fullscreenBarRect;
+
         /// <summary>当前播放的视频；无内容时为 null。</summary>
         public string CurrentPath
         {
@@ -93,7 +97,22 @@ namespace AppManager.Controls
         private int ChromePad { get { return Dpi(16); } }       // 视频卡片与内容区之间的留白
         private int CardGap { get { return Dpi(12); } }         // 视频卡片 / 操作条 / 信息栏之间的间距
         private int InfoBarH { get { return Dpi(44); } }        // 底部信息栏高度（与侧边栏底栏一致）
+        private int FullscreenBarH { get { return Dpi(48); } }  // 全屏底栏高度（返回/进度/时间/音量合并为一条）
         private int VideoRadius { get { return Dpi(14); } }     // 视频卡片圆角
+
+        /// <summary>全屏播放模式；主窗体切换窗体状态时同步设置，退出全屏恢复卡片形态。</summary>
+        public bool Fullscreen
+        {
+            get { return fullscreen; }
+            set
+            {
+                if (fullscreen == value) return;
+                fullscreen = value;
+                CancelGesture();
+                if (host != null) { host.Bounds = VideoArea; ApplyHostRegion(); }
+                Invalidate();
+            }
+        }
 
         private int Dpi(int value)
         {
@@ -122,6 +141,8 @@ namespace AppManager.Controls
         {
             get
             {
+                if (fullscreen)
+                    return new Rectangle(0, 0, Math.Max(0, Width), Math.Max(0, Height - FullscreenBarH));
                 int bottom = Height - InfoBarH - CardGap - PillH - CardGap;
                 return new Rectangle(ChromePad, TopBarH, Math.Max(0, Width - ChromePad * 2),
                     Math.Max(0, bottom - TopBarH));
@@ -196,8 +217,10 @@ namespace AppManager.Controls
         {
             if (host == null || host.Width <= 0 || host.Height <= 0) return;
             Region old = host.Region;
-            using (GraphicsPath p = Draw.RoundedPath(new Rectangle(0, 0, host.Width, host.Height), VideoRadius))
-                host.Region = new Region(p);
+            if (fullscreen) host.Region = null;   // 全屏方角铺满，不再裁圆角
+            else
+                using (GraphicsPath p = Draw.RoundedPath(new Rectangle(0, 0, host.Width, host.Height), VideoRadius))
+                    host.Region = new Region(p);
             if (old != null) old.Dispose();
         }
 
@@ -241,6 +264,7 @@ namespace AppManager.Controls
             failText = text;
             pollTimer.Stop();
             CancelGesture();
+            volUntil = DateTime.MinValue;   // 失败后不再显示音量提示，避免停在画面上
             fileLoaded = false;
             position = duration = 0;
             playing = false;
@@ -310,10 +334,19 @@ namespace AppManager.Controls
             Invalidate();
         }
 
+        /// <summary>播放按钮/空格：加载失败时重试当前项，加载中忽略，已加载时切换播放暂停。</summary>
+        private void OnPlayCommand()
+        {
+            if (mpv == null) return;                    // 内核不可用：无法重试，保留占位提示
+            if (loadFailed) { LoadCurrent(); return; }  // 失败后原地重试，不必重建内核
+            if (!fileLoaded) return;                    // 正在加载：忽略重复命令
+            TogglePlay();
+        }
+
         private void TogglePlay()
         {
             MpvEngine p = mpv;
-            if (p == null || !fileLoaded || loadFailed) return;
+            if (p == null || !fileLoaded) return;
             if (eofReached)
             {
                 if (!p.Seek(0)) return;
@@ -366,6 +399,7 @@ namespace AppManager.Controls
         /// <summary>静音/取消静音；取消时音量为 0 则恢复到可听值，并显示提示条。</summary>
         private void ToggleMute()
         {
+            if (loadFailed) return;   // 失败占位下不调整音量，值留给下一项
             if (muted)
             {
                 muted = false;
@@ -381,6 +415,7 @@ namespace AppManager.Controls
         /// <summary>滚轮调节音量（±5，夹在 0-100），归零视为静音，并显示提示条。</summary>
         private void ChangeVolume(int delta)
         {
+            if (loadFailed) return;
             volume = Math.Max(0, Math.Min(100, volume + delta));
             muted = volume <= 0;
             MpvEngine p = mpv;
@@ -440,7 +475,7 @@ namespace AppManager.Controls
         {
             if (backRect.Contains(p)) return 3;
             if (paths.Count > 1 && prevRect.Contains(p)) return 0;
-            if (fileLoaded && !loadFailed && playRect.Contains(p)) return 1;
+            if (mpv != null && playRect.Contains(p)) return 1;
             if (paths.Count > 1 && nextRect.Contains(p)) return 2;
             if (volRect.Contains(p)) return 4;
             return -1;
@@ -481,6 +516,7 @@ namespace AppManager.Controls
             if (btn >= 0) { press = btn; Invalidate(); return; }
             if (HitVolumeSlider(e.Location))
             {
+                if (loadFailed) return;
                 volDrag = true;
                 SetVolumeByX(e.X);
                 return;
@@ -522,7 +558,7 @@ namespace AppManager.Controls
                     switch (btn)
                     {
                         case 0: Prev(); break;
-                        case 1: TogglePlay(); break;
+                        case 1: OnPlayCommand(); break;
                         case 2: Next(); break;
                         case 3: RequestClose(); break;
                         case 4: ToggleMute(); break;
@@ -562,6 +598,11 @@ namespace AppManager.Controls
             if (e.Button != MouseButtons.Left || !videoPress || loadFailed) return;
             if (!VideoArea.Contains(e.Location)) return;
             clickTimer.Stop();
+            RequestFullscreen();
+        }
+
+        private void RequestFullscreen()
+        {
             Action h = FullscreenRequested;
             if (h != null) h();
         }
@@ -588,9 +629,21 @@ namespace AppManager.Controls
                 // 快捷键优先于挂起的单击：先取消挂起，避免延迟再触发一次暂停/播放
                 case Keys.Left: clickTimer.Stop(); Prev(); return true;
                 case Keys.Right: clickTimer.Stop(); Next(); return true;
-                case Keys.Space: clickTimer.Stop(); TogglePlay(); return true;
+                case Keys.Space: clickTimer.Stop(); OnPlayCommand(); return true;
+                // 音量与静音：与滚轮/按钮同一套状态；失败占位下由各方法自身忽略
+                case Keys.Up: ChangeVolume(5); return true;
+                case Keys.Down: ChangeVolume(-5); return true;
+                case Keys.M: if (!IsKeyRepeat(msg)) ToggleMute(); return true;
+                // F 等同于双击画面切换全屏；长按不重复切换
+                case Keys.F: if (!IsKeyRepeat(msg) && !loadFailed) RequestFullscreen(); return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        /// <summary>按键是否来自长按重复（lParam 第 30 位），用于只触发一次的开关类操作。</summary>
+        private static bool IsKeyRepeat(Message msg)
+        {
+            return (msg.LParam.ToInt64() & (1L << 30)) != 0;
         }
 
         protected override void OnResize(EventArgs e)
@@ -656,9 +709,15 @@ namespace AppManager.Controls
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Bg);
+            g.Clear(fullscreen ? VideoBg : Bg);
 
             LayoutChrome();
+            if (fullscreen)
+            {
+                if (loadFailed) DrawFailureText(g, VideoArea);
+                DrawFullscreenBar(g);
+                return;
+            }
             DrawVideoCard(g);
             DrawTopBar(g);
             DrawPill(g);
@@ -667,6 +726,7 @@ namespace AppManager.Controls
 
         private void LayoutChrome()
         {
+            if (fullscreen) { LayoutFullscreenChrome(); return; }
             videoCardRect = VideoArea;
             // 顶栏：左侧返回，右侧为音量提示位（文件名/序号在底部信息栏）
             backRect = new Rectangle(ChromePad, Dpi(6), Dpi(76), TopBarH - Dpi(12));
@@ -715,6 +775,50 @@ namespace AppManager.Controls
             if ((volDrag && oldSlider != volSliderRect) || (seeking && oldSeek != seekRect)) CancelGesture();
         }
 
+        /// <summary>全屏布局：画面区铺满，底部一条深色底栏容纳返回、播放、进度、时间和音量。</summary>
+        private void LayoutFullscreenChrome()
+        {
+            int barH = FullscreenBarH;
+            int top = Math.Max(0, Height - barH);
+            fullscreenBarRect = new Rectangle(0, top, Width, barH);
+            videoCardRect = new Rectangle(0, 0, Math.Max(0, Width), top);
+
+            int button = Math.Min(Dpi(44), Math.Max(Dpi(24), barH - Dpi(8)));
+            int buttonY = top + (barH - button) / 2;
+            backRect = new Rectangle(Dpi(8), buttonY, button, button);
+            playRect = new Rectangle(backRect.Right + Dpi(2), buttonY, button, button);
+            prevRect = nextRect = Rectangle.Empty;   // 全屏收起前后切换，键盘左右仍可用
+
+            volRect = new Rectangle(Width - Dpi(8) - button, buttonY, button, button);
+            int sliderW = Math.Min(Dpi(96), Math.Max(0, (Width - Dpi(280)) / 4));
+            volSliderRect = sliderW >= Dpi(40)
+                ? new Rectangle(volRect.Left - Dpi(8) - sliderW, top + (barH - Dpi(20)) / 2, sliderW, Dpi(20))
+                : Rectangle.Empty;
+            hintRect = Rectangle.Empty;   // 全屏没有顶栏，音量靠滑块与图标反馈
+
+            int seekX = playRect.Right + Dpi(12);
+            int minSeek = Dpi(96);
+            int timeW = Math.Max(Dpi(duration >= 3600 ? 120 : 96),
+                TextRenderer.MeasureText(FmtTime(duration) + " / " + FmtTime(duration),
+                    Theme.CaptionFont, Size.Empty, TextFormatFlags.SingleLine).Width);
+            int rightEdge = volSliderRect.IsEmpty ? volRect.Left : volSliderRect.Left;
+            int room = rightEdge - Dpi(12) - seekX;
+            // 窄竖屏：先收起时间列，再把音量滑块也让出去，保证进度条仍可拖动
+            if (room - timeW - Dpi(12) < minSeek) timeW = 0;
+            if (room - timeW - Dpi(12) < minSeek && !volSliderRect.IsEmpty)
+            {
+                volSliderRect = Rectangle.Empty;
+                rightEdge = volRect.Left;
+                room = rightEdge - Dpi(12) - seekX;
+            }
+            timeRect = new Rectangle(rightEdge - Dpi(12) - timeW, top, timeW, barH);
+            seekRect = new Rectangle(seekX, top + (barH - Dpi(4)) / 2,
+                Math.Max(0, timeRect.Left - Dpi(12) - seekX), Dpi(4));
+            pillRect = fullscreenBarRect;   // 进度条命中沿用「操作条内」判定
+
+            if ((volDrag && volSliderRect.IsEmpty) || (seeking && seekRect.IsEmpty)) CancelGesture();
+        }
+
         /// <summary>音量滑块命中：纵向放宽便于按住拖动，横向不含两侧按钮。</summary>
         private bool HitVolumeSlider(Point p)
         {
@@ -732,19 +836,36 @@ namespace AppManager.Controls
             using (SolidBrush b = new SolidBrush(VideoBg))
                 Draw.FillRoundedRect(g, b, videoCardRect, VideoRadius);
             if (!loadFailed) return;
+            DrawFailureText(g, videoCardRect);
+        }
+
+        /// <summary>失败占位：原因一行，下一行说明可以原地重试（内核可用时）。</summary>
+        private void DrawFailureText(Graphics g, Rectangle area)
+        {
+            if (area.Width <= 0 || area.Height <= 0) return;
+            // 失败占位：原因一行，下一行说明可以原地重试（内核可用时）
+            Rectangle reason = new Rectangle(area.X, area.Y - Dpi(12), area.Width, area.Height);
             using (SolidBrush b = new SolidBrush(TextDim))
-                Draw.DrawStringCenter(g, failText, Theme.BodyFont, b, videoCardRect);
+                Draw.DrawStringCenter(g, failText, Theme.BodyFont, b, reason);
+            if (mpv == null) return;
+            Rectangle retry = new Rectangle(area.X, area.Y + Dpi(18), area.Width, area.Height);
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(120, 255, 255, 255)))
+                Draw.DrawStringCenter(g, "点播放或按空格重试", Theme.CaptionFont, b, retry);
         }
 
         private void DrawTopBar(Graphics g)
         {
             // 返回：与设置页、添加页同款的带框按钮
             Draw.DrawBackButton(g, backRect, hover == 3, press == 3, DpiHelper.ForControl(this));
+            DrawVolumeHint(g, hintRect, Theme.TextSecondary);
+        }
 
-            // 音量提示：原悬浮条上方的提示条会被视频宿主窗口遮挡，改在顶栏右侧短暂显示
+        /// <summary>音量提示：原悬浮条上方的提示条会被视频宿主窗口遮挡，改在顶栏右侧短暂显示。</summary>
+        private void DrawVolumeHint(Graphics g, Rectangle area, Color color)
+        {
             if (!muted && DateTime.UtcNow >= volUntil) return;
             string hint = muted ? "已静音" : "音量 " + volume + "%";
-            TextRenderer.DrawText(g, hint, Theme.CaptionFont, hintRect, Theme.TextSecondary,
+            TextRenderer.DrawText(g, hint, Theme.CaptionFont, area, color,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
 
@@ -789,26 +910,47 @@ namespace AppManager.Controls
             DrawVolumeBtn(g);
         }
 
+        /// <summary>全屏底栏：整条深色实底 + 返回箭头（白色）+ 播放控件；不画投影、圆角和文件信息。</summary>
+        private void DrawFullscreenBar(Graphics g)
+        {
+            if (fullscreenBarRect.Width <= 0 || fullscreenBarRect.Height <= 0) return;
+            using (SolidBrush b = new SolidBrush(Theme.TooltipBg))
+                g.FillRectangle(b, fullscreenBarRect);
+            if (hover == 3 || press == 3)
+            {
+                Color fill = press == 3 ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(34, 255, 255, 255);
+                using (SolidBrush b = new SolidBrush(fill))
+                    Draw.FillRoundedRect(g, b, backRect, Dpi(Theme.RadiusControl));
+            }
+            Draw.DrawIcon(g, UiIconKind.Back, backRect, TextWhite, DpiHelper.ForControl(this));
+            DrawPlayPause(g);
+            DrawSeek(g);
+            DrawTime(g);
+            DrawVolumeSlider(g);
+            DrawVolumeBtn(g);
+        }
+
         /// <summary>音量滑块：细轨道 + 当前音量填充 + 白色圆钮；静音时填充归零，拖动或滚轮后实时反映。</summary>
         private void DrawVolumeSlider(Graphics g)
         {
             Rectangle r = volSliderRect;
             if (r.Width <= 0 || r.Height <= 0) return;
+            Color knob = loadFailed ? Color.FromArgb(110, 255, 255, 255) : TextWhite;
             int cy = r.Y + r.Height / 2;
             int h = Dpi(3);
             Rectangle track = new Rectangle(r.X, cy - h / 2, r.Width, h);
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(70, 255, 255, 255)))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(90, 255, 255, 255)))
                 Draw.FillRoundedRect(g, b, track, h / 2);
             int lvl = muted ? 0 : Math.Max(0, Math.Min(100, volume));
             int w = (int)Math.Round(r.Width * lvl / 100.0);
             if (w > 0)
             {
                 Rectangle fill = new Rectangle(r.X, track.Y, w, h);
-                using (SolidBrush b = new SolidBrush(TextWhite))
+                using (SolidBrush b = new SolidBrush(knob))
                     Draw.FillRoundedRect(g, b, fill, h / 2);
             }
             int radius = Dpi(4);
-            using (SolidBrush b = new SolidBrush(TextWhite))
+            using (SolidBrush b = new SolidBrush(knob))
                 g.FillEllipse(b, r.X + w - radius, cy - radius, radius * 2, radius * 2);
         }
 
@@ -828,6 +970,7 @@ namespace AppManager.Controls
             DrawPillButtonBg(g, 4, volRect);
             GraphicsState state = BeginIcon(g, volRect);
             const float cx = -2, cy = 0;
+            Color vol = loadFailed ? Color.FromArgb(110, 255, 255, 255) : TextWhite;
             using (GraphicsPath sp = new GraphicsPath())
             {
                 sp.AddLine(cx - 8, cy - 2.5F, cx - 5, cy - 2.5F);
@@ -836,9 +979,9 @@ namespace AppManager.Controls
                 sp.AddLine(cx - 1, cy + 6, cx - 5, cy + 2.5F);
                 sp.AddLine(cx - 5, cy + 2.5F, cx - 8, cy + 2.5F);
                 sp.CloseFigure();
-                using (SolidBrush b = new SolidBrush(TextWhite)) g.FillPath(b, sp);
+                using (SolidBrush b = new SolidBrush(vol)) g.FillPath(b, sp);
             }
-            using (Pen pen = new Pen(TextWhite, 1.5F))
+            using (Pen pen = new Pen(vol, 1.5F))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -887,7 +1030,11 @@ namespace AppManager.Controls
             DrawPillButtonBg(g, 1, playRect);
             GraphicsState state = BeginIcon(g, playRect);
             const float cx = 0, cy = 0;
-            using (SolidBrush b = new SolidBrush(fileLoaded ? TextWhite : Color.FromArgb(90, 255, 255, 255)))
+            // 失败态仍可点亮播放键（用于重试）；内核不可用时弱化为禁用色。
+            Color icon = mpv == null ? Color.FromArgb(90, 255, 255, 255)
+                : loadFailed ? Color.FromArgb(190, 255, 255, 255)
+                : fileLoaded ? TextWhite : Color.FromArgb(90, 255, 255, 255);
+            using (SolidBrush b = new SolidBrush(icon))
             {
                 if (playing)
                 {
@@ -912,27 +1059,31 @@ namespace AppManager.Controls
         private void DrawSeek(Graphics g)
         {
             if (seekRect.Width <= 0) return;
-            using (SolidBrush track = new SolidBrush(Color.FromArgb(60, 255, 255, 255)))
+            // 深色底上用两级蓝区分已播/未播，未填轨抬高不透明度保证可见性
+            using (SolidBrush track = new SolidBrush(Color.FromArgb(90, 255, 255, 255)))
                 Draw.FillRoundedRect(g, track, seekRect, Dpi(2));
             if (duration > 0)
             {
                 int w = (int)Math.Round(seekRect.Width * (position / duration));
                 Rectangle fill = new Rectangle(seekRect.X, seekRect.Y, Math.Max(0, Math.Min(w, seekRect.Width)), seekRect.Height);
-                using (SolidBrush b = new SolidBrush(Theme.Accent))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(179, 222, 255)))
                     Draw.FillRoundedRect(g, b, fill, Dpi(2));
                 float kx = fill.Right;
                 float ky = seekRect.Y + seekRect.Height / 2F;
                 int radius = Dpi(5);
                 using (SolidBrush b = new SolidBrush(TextWhite))
                     g.FillEllipse(b, kx - radius, ky - radius, radius * 2, radius * 2);
+                using (Pen edge = new Pen(Color.FromArgb(70, 0, 0, 0), 1F))
+                    g.DrawEllipse(edge, kx - radius, ky - radius, radius * 2, radius * 2);
             }
         }
 
-        /// <summary>时间列：当前 / 总时长，右侧对齐。</summary>
+        /// <summary>时间列：加载中显示提示，失败留空，正常显示当前 / 总时长。</summary>
         private void DrawTime(Graphics g)
         {
             if (timeRect.Width <= 0) return;
-            string text = FmtTime(position) + " / " + FmtTime(duration);
+            if (loadFailed) return;
+            string text = !fileLoaded ? "加载中…" : FmtTime(position) + " / " + FmtTime(duration);
             TextRenderer.DrawText(g, text, Theme.CaptionFont, timeRect, TextWhite,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }

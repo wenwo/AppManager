@@ -47,6 +47,8 @@ namespace AppManager.Controls
 
         protected override void OnClick(EventArgs e)
         {
+            MouseEventArgs mouse = e as MouseEventArgs;
+            if (mouse != null && mouse.Button != MouseButtons.Left) return;
             Checked = !_checked;
             base.OnClick(e);
         }

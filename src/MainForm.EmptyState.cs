@@ -41,7 +41,9 @@ namespace AppManager
             }
             if (CanEditCategory(currentCategory))
             {
-                if (resource)
+                if (resource && currentCategory == "证件")
+                    grid.SetEmptyState("\uE779", "还没有证件", "点「添加」→「添加证件」，或拖入图片和文档。", "支持 JPG、PNG、PDF、OFD 等格式。");
+                else if (resource)
                     grid.SetEmptyState(EmptyGlyphFolder, "「" + currentCategory + "」里还没有内容", "点右上角的「添加」，或把文件直接拖进来。");
                 else
                     grid.SetEmptyState(EmptyGlyphApps, "「" + currentCategory + "」里还没有软件", "点右上角的「添加」，把软件加进这个分类。");

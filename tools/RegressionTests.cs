@@ -46,6 +46,10 @@ namespace AppManager
                 Run("collection thumbnails do not stay loading when the completion post is lost", CollectionThumbsLostPost);
                 Run("desktop copy mode keeps same-name files and rolls back failed save", DesktopCopySafety);
                 Run("desktop refresh preserves registered files with temporary-looking names", DesktopRefreshNames);
+                Run("desktop safety: unknown origin cannot leak to public desktop", DesktopUnknownOrigin);
+                Run("desktop safety: backup suffix does not identify the original shortcut", DesktopSuffixCollision);
+                Run("desktop safety: auto stash rolls back replacement and read-only copies", DesktopAutoRollback);
+                Run("desktop safety: non-left clicks and space repeats do not activate actions", DesktopActionInput);
                 Run("desktop launcher keeps foreign shortcuts and is idempotent", DesktopLauncherSafety);
                 Run("desktop move confirmation defaults to cancel and names both desktops", DesktopMoveConfirmation);
                 Run("desktop restore requires reconfirmation when the list changes", DesktopRestoreConfirmation);
@@ -167,6 +171,8 @@ namespace AppManager
                 Run("opening settings keeps the music playlist and position", SettingsKeepsMusicPlaylist);
                 Run("opening a video pauses music and keeps the playlist and position", VideoKeepsMusicPlaylist);
                 Run("fullscreen video keeps wheel and keyboard input above the sidebar", VideoFullscreenInput);
+                Run("multi-select video opens only the selected items", VideoMultiSelectSequence);
+                Run("fullscreen video toggles the player mode with the window state", VideoFullscreenToggle);
                 Run("video survives a pending search refresh", VideoSurvivesPendingSearchRefresh);
                 Run("image, text, archive and music viewers survive pending search refreshes", ViewersSurvivePendingSearchRefresh);
                 Run("opening video invalidates pending mini music loads", OpeningVideoInvalidatesMiniMusicLoads);
@@ -196,6 +202,7 @@ namespace AppManager
                 Run("viewer failed rename leaves edits saveable and failed save requires explicit discard", ViewerFailedEdit);
                 Run("viewer rename rejects a replacement during save confirmation", ViewerRenameReplacement);
                 Run("viewer multi-open limits document navigation to the selection", ViewerDocumentSelection);
+                Run("credential viewer keeps mixed image and PDF selection in both directions", CredentialViewerSelection);
                 Run("viewer cancelling import exit keeps the document saveable", ViewerCancelledImportExit);
                 Run("viewer delete cancel/failure and escape keep the viewer open", ViewerActionOutcomeKeepsViewer);
                 Run("viewer external deletion closes and removes the stale record", ViewerMissingResource);
@@ -239,6 +246,8 @@ namespace AppManager
                 Run("path picker checks paths, asks before creating or replacing and keeps failed validation in the window", PathPickerFlow);
                 Run("cover picker lists thumbnails, previews, blocks unreadable images, opens typed folders and remembers the last cover", CoverPickerFlow);
                 Run("add page lists by type, checks across folders, previews, takes drops and typed paths and drops vanished files", MediaAddPageFlow);
+                Run("credential picker clears stale previews, preserves choices and explains mixed formats", CredentialPicker);
+                Run("credential auto import reserves missing entries and stops when the same-volume target fails", CredentialImportTargets);
                 Run("add page for folders and software: checks folders, blocks drives, lists installed software with .exe files", MediaAddPageFolderAndSoftware);
                 Run("add page opens inside the main window, stays on top, follows resizes and restores the main content", MediaAddPageInMainWindow);
                 Run("embedded pages: cover page inside the main window keeps the edit, desktop backup list is a busy-aware settings section", EmbeddedPages);
@@ -2269,6 +2278,134 @@ namespace AppManager
             File.Delete(staging);
         }
 
+        private static void DesktopUnknownOrigin()
+        {
+            AppConfig cfg = RenameConfig("desktop-unknown");
+            DesktopOrganizer worker = new DesktopOrganizer(cfg);
+            string name = "personal-" + Guid.NewGuid().ToString("N") + ".txt";
+            string personal = Path.Combine(DesktopOrganizer.UserDesktop, name);
+            string shared = Path.Combine(DesktopOrganizer.PublicDesktop, name);
+            File.WriteAllText(personal, "private");
+            worker.Organize(new DesktopOrganizeOptions(false, false, true, false));
+            DesktopBackupEntry item = cfg.DesktopBackup.Single(e => e.OriginalPath == personal);
+            string error;
+            Check(worker.RemoveEntry(item, out error), error);
+            File.WriteAllText(shared, "shared");
+            worker.UpdateBackup();
+            cfg = AppConfig.Load();
+            item = cfg.DesktopBackup.Single(e => e.CurrentPath == item.CurrentPath);
+            worker = new DesktopOrganizer(cfg);
+            cfg.DesktopBackup.RemoveAll(e => e != item);
+            Check(worker.RestoreAll() == 0 && cfg.DesktopBackup.Contains(item) && string.IsNullOrEmpty(item.OriginalPath)
+                && File.ReadAllText(item.CurrentPath) == "private" && File.ReadAllText(shared) == "shared"
+                && Directory.GetFiles(DesktopOrganizer.PublicDesktop, Path.GetFileNameWithoutExtension(name) + "*").Length == 1,
+                "refresh inferred a public destination for a private file");
+            File.WriteAllText(personal, "unrelated");
+            string renamed = Path.Combine(DesktopOrganizer.UserDesktop, Path.GetFileNameWithoutExtension(name) + "_restored.txt");
+            Check(worker.RestoreUnknownToPersonalDesktop(item) && File.ReadAllText(personal) == "unrelated"
+                && File.ReadAllText(renamed) == "private" && File.ReadAllText(shared) == "shared", "explicit personal restore overwrote a file");
+            File.Delete(personal);
+            File.Delete(renamed);
+            File.Delete(shared);
+        }
+
+        private static void DesktopSuffixCollision()
+        {
+            AppConfig cfg = RenameConfig("desktop-suffix");
+            string slug = Guid.NewGuid().ToString("N");
+            string first = Path.Combine(DesktopOrganizer.PublicDesktop, slug + ".lnk");
+            string second = Path.Combine(DesktopOrganizer.UserDesktop, slug + ".lnk");
+            string third = Path.Combine(DesktopOrganizer.UserDesktop, slug + "_1.lnk");
+            string target = Path.Combine(root, "common.exe");
+            Scanner.SaveShortcut(first, target, "public");
+            Scanner.SaveShortcut(second, target, "user");
+            Scanner.SaveShortcut(third, target, "literal suffix");
+            int failed;
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { first, second }, out failed) == 2, "setup failed");
+            Scanner.SaveShortcut(second, target, "update");
+            byte[] updated = File.ReadAllBytes(second), literal = File.ReadAllBytes(third);
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { second, third }, out failed) == 2 && failed == 0
+                && cfg.DesktopBackup.Count == 3 && cfg.DesktopBackup.Any(e => e.OriginalPath == third), "suffix confused with a different original");
+            Check(new DesktopOrganizer(cfg).RestoreAll() == 3 && updated.SequenceEqual(File.ReadAllBytes(second))
+                && literal.SequenceEqual(File.ReadAllBytes(third)), "shortcut contents or names lost");
+        }
+
+        private static void DesktopAutoRollback()
+        {
+            AppConfig cfg = RenameConfig("desktop-rollback");
+            string name = Guid.NewGuid().ToString("N") + ".lnk";
+            string path = Path.Combine(DesktopOrganizer.UserDesktop, name), target = Path.Combine(root, "tool.exe");
+            List<string> files = new List<string> { path };
+            int failed;
+            Scanner.SaveShortcut(path, target, "before");
+            byte[] before = File.ReadAllBytes(path);
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, files, out failed) == 1, "setup failed");
+            string backup = cfg.DesktopBackup.Single().CurrentPath;
+            Scanner.SaveShortcut(path, target, "replacement");
+            byte[] after = File.ReadAllBytes(path);
+            using (Sqlite db = new Sqlite(cfg.Database.FilePath, false))
+            {
+                db.Execute("CREATE TRIGGER reject_replace BEFORE UPDATE ON records WHEN NEW.section='DesktopBackup' BEGIN SELECT RAISE(ABORT,'test'); END");
+                db.Execute("CREATE TRIGGER reject_new BEFORE INSERT ON records WHEN NEW.section='DesktopBackup' BEGIN SELECT RAISE(ABORT,'test'); END");
+                try
+                {
+                    foreach (FileAttributes attributes in new[] { FileAttributes.Normal, FileAttributes.ReadOnly })
+                    {
+                        File.SetAttributes(path, attributes);
+                        try
+                        {
+                            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                                Check(DesktopOrganizer.AutoStashShortcuts(cfg, files, out failed) == 0 && failed == 1, "update rejection ignored");
+                            Check(before.SequenceEqual(File.ReadAllBytes(backup)) && after.SequenceEqual(File.ReadAllBytes(path))
+                                && (File.GetAttributes(path) & FileAttributes.ReadOnly) == (attributes & FileAttributes.ReadOnly), "replacement lost old backup or changed source");
+                        }
+                        finally { File.SetAttributes(path, FileAttributes.Normal); }
+                    }
+                    string ro = Path.Combine(DesktopOrganizer.UserDesktop, "ro-" + name);
+                    Scanner.SaveShortcut(ro, target, "readonly");
+                    File.SetAttributes(ro, FileAttributes.ReadOnly);
+                    try
+                    {
+                        Check(DesktopOrganizer.AutoStashShortcuts(cfg, new List<string> { ro }, out failed) == 0 && failed == 1
+                            && File.Exists(ro) && !File.Exists(Path.Combine(Paths.DesktopBackupDir, Path.GetFileName(ro))), "read-only orphan");
+                    }
+                    finally { File.SetAttributes(ro, FileAttributes.Normal); }
+                }
+                finally { db.Execute("DROP TRIGGER reject_replace"); db.Execute("DROP TRIGGER reject_new"); }
+            }
+            Check(DesktopOrganizer.AutoStashShortcuts(cfg, files, out failed) == 1 && cfg.DesktopBackup.Count == 1
+                && after.SequenceEqual(File.ReadAllBytes(backup)), "retry failed");
+        }
+
+        private static void DesktopActionInput()
+        {
+            using (Controls.DesktopBackupPanel panel = new Controls.DesktopBackupPanel())
+            using (MenuWindow menu = new MenuWindow(new List<MenuWindow.MenuItem> { new MenuWindow.MenuItem { Text = "立即整理" } }, 164))
+            {
+                panel.Bind(new AppConfig { AutoScan = true, OrganizeCopy = false, OrganizeShortcut = true, OrganizeFile = true });
+                Control action = (Control)panel.GetType().GetField("organize", Private).GetValue(panel);
+                Control toggle = (Control)panel.GetType().GetField("automatic", Private).GetValue(panel);
+                Control label = (Control)panel.GetType().GetField("autoLabel", Private).GetValue(panel);
+                Control files = (Control)panel.GetType().GetField("files", Private).GetValue(panel);
+                int changes = 0, requests = 0;
+                panel.OrganizeRequested += delegate { requests++; };
+                panel.OptionsChanged += delegate { changes++; };
+                foreach (MouseButtons button in new MouseButtons[] { MouseButtons.Right, MouseButtons.Middle })
+                {
+                    object[] args = { new MouseEventArgs(button, 1, 10, 12, 0) };
+                    foreach (Control c in new Control[] { action, toggle, label }) typeof(Control).GetMethod("OnClick", Private).Invoke(c, args);
+                    typeof(MenuWindow).GetMethod("OnMouseClick", Private).Invoke(menu, args);
+                    Check(requests == 0 && changes == 0 && !menu.IsDisposed, "non-left click activated a desktop action");
+                }
+                PressAndRelease(action, Keys.Enter);
+                Check(requests == 1, "keyboard confirmation disabled");
+                MethodInfo down = typeof(Control).GetMethod("OnKeyDown", Private);
+                for (int i = 0; i < 3; i++) down.Invoke(files, new object[] { new KeyEventArgs(Keys.Space) });
+                typeof(Control).GetMethod("OnKeyUp", Private).Invoke(files, new object[] { new KeyEventArgs(Keys.Space) });
+                Check(changes == 1, "holding space saved scope more than once");
+            }
+        }
+
         private static void DesktopLauncherSafety()
         {
             string desk = DesktopOrganizer.UserDesktop;
@@ -2282,6 +2419,8 @@ namespace AppManager
             worker.TidyDesktop(self, files);
             worker.TidyDesktop(self, files);
             Check(File.ReadAllBytes(foreign).SequenceEqual(before), "existing unrelated shortcut overwritten");
+            File.Delete(foreign);
+            worker.TidyDesktop(self, files);
             Check(Directory.GetFiles(desk, "应用中心*.lnk").Count(DesktopOrganizer.IsSelfShortcut) == 1, "launcher duplicated or missing");
         }
 
@@ -2353,34 +2492,25 @@ namespace AppManager
             string name = "UpdateTool-" + Guid.NewGuid().ToString("N") + ".lnk";
             string targetA = Path.Combine(root, "update-a.exe"), targetB = Path.Combine(root, "update-b.exe");
             File.WriteAllText(targetA, "a"); File.WriteAllText(targetB, "b");
-            string[] sources = new string[3];
-            for (int i = 0; i < sources.Length; i++)
-            {
-                string dir = Path.Combine(root, "update-source-" + i);
-                Directory.CreateDirectory(dir);
-                sources[i] = Path.Combine(dir, name);
-            }
-            create.Invoke(null, new object[] { sources[0], targetA, "regression" });
-            create.Invoke(null, new object[] { sources[1], targetA, "regression" });
-            create.Invoke(null, new object[] { sources[2], targetB, "regression" });
+            string source = Path.Combine(DesktopOrganizer.UserDesktop, name);
+            create.Invoke(null, new object[] { source, targetA, "regression" });
             string backup = Path.Combine(Paths.DesktopBackupDir, name);
             string suffixed = Path.Combine(Paths.DesktopBackupDir, Path.GetFileNameWithoutExtension(name) + "_1.lnk");
             int failed;
-            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { sources[0] }, out failed) == 1 && failed == 0,
+            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { source }, out failed) == 1 && failed == 0,
                 "first matching backup fixture was not stashed");
-            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { sources[1] }, out failed) == 1 && failed == 0,
+            create.Invoke(null, new object[] { source, targetA, "updated" });
+            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { source }, out failed) == 1 && failed == 0,
                 "same target shortcut was not accepted");
             Check(File.Exists(backup) && !File.Exists(suffixed), "same target created a suffixed backup");
-            Check(!File.Exists(sources[1]) && config.DesktopBackup.Count == 1, "same target left a duplicate source or record");
+            Check(!File.Exists(source) && config.DesktopBackup.Count == 1, "same target left a duplicate source or record");
 
-            string lockedFirst = Path.Combine(root, "locked-first.lnk");
-            string lockedSecondDir = Path.Combine(root, "locked-second");
-            Directory.CreateDirectory(lockedSecondDir);
-            string lockedSecond = Path.Combine(lockedSecondDir, "locked-first.lnk");
+            string lockedFirst = Path.Combine(DesktopOrganizer.UserDesktop, "locked-first.lnk");
+            string lockedSecond = lockedFirst;
             create.Invoke(null, new object[] { lockedFirst, targetA, "regression" });
-            create.Invoke(null, new object[] { lockedSecond, targetA, "regression" });
             Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { lockedFirst }, out failed) == 1 && failed == 0,
                 "locked-source fixture was not stashed");
+            create.Invoke(null, new object[] { lockedSecond, targetA, "updated" });
             string lockedBackup = Path.Combine(Paths.DesktopBackupDir, "locked-first.lnk");
             DesktopBackupEntry lockedEntry = config.DesktopBackup.Single(entry => entry.CurrentPath == lockedBackup);
             using (new FileStream(lockedSecond, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -2394,7 +2524,8 @@ namespace AppManager
             }
 
             int recordsBeforeDifferentTarget = config.DesktopBackup.Count;
-            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { sources[2] }, out failed) == 1 && failed == 0,
+            create.Invoke(null, new object[] { source, targetB, "regression" });
+            Check(DesktopOrganizer.AutoStashShortcuts(config, new List<string> { source }, out failed) == 1 && failed == 0,
                 "different target shortcut was not stashed");
             Check(File.Exists(suffixed) && config.DesktopBackup.Count == recordsBeforeDifferentTarget + 1,
                 "different targets did not keep distinct backups");
@@ -3421,7 +3552,8 @@ namespace AppManager
         {
             AppConfig config = RenameConfig("desktop-confirm");
             config.AutoScan = false;
-            config.DesktopBackup.Add(new DesktopBackupEntry { CurrentPath = Path.Combine(Paths.DesktopBackupDir, "first.txt") });
+            config.DesktopBackup.Add(new DesktopBackupEntry { CurrentPath = Path.Combine(Paths.DesktopBackupDir, "first.txt"),
+                OriginalPath = Path.Combine(DesktopOrganizer.UserDesktop, "first.txt") });
             using (MainForm form = CategoryForm(config))
             using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 20 })
             {
@@ -4172,6 +4304,85 @@ namespace AppManager
                 Check(form.PreFilterMessage(ref wheel), "windowed sidebar no longer receives the wheel");
                 playerKey.Invoke(video, new object[] { new Message(), Keys.Escape });
                 Check(!video.Visible, "second Escape did not exit the player");
+            }
+        }
+
+        private static void VideoMultiSelectSequence()
+        {
+            string dir = Path.Combine(root, "video-multi");
+            Directory.CreateDirectory(dir);
+            string a = Path.Combine(dir, "a.mp4"), b = Path.Combine(dir, "b.mp4"), c = Path.Combine(dir, "c.mp4");
+            File.WriteAllBytes(a, new byte[16]);
+            File.WriteAllBytes(b, new byte[16]);
+            File.WriteAllBytes(c, new byte[16]);
+            using (MainForm form = MusicStateForm())
+            {
+                AppInfo aa = new AppInfo { Key = "add:" + a, TargetPath = a, Name = "a", Category = "视频", IsFile = true, Source = "Added" };
+                AppInfo bb = new AppInfo { Key = "add:" + b, TargetPath = b, Name = "b", Category = "视频", IsFile = true, Source = "Added" };
+                AppInfo cc = new AppInfo { Key = "add:" + c, TargetPath = c, Name = "c", Category = "视频", IsFile = true, Source = "Added" };
+                typeof(MainForm).GetField("contentMode", Private).SetValue(form, Controls.SidebarControl.ContentMode.Website);
+                typeof(MainForm).GetField("currentCategory", Private).SetValue(form, "视频");
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { aa, bb, cc });
+
+                Controls.VideoPlayerControl player = (Controls.VideoPlayerControl)typeof(MainForm)
+                    .GetField("videoPlayer", Private).GetValue(form);
+
+                // 只选 A、C 打开 A：序列只含选中项，未选中的 B 不参与左右切换
+                Invoke(form, "OpenItems", new List<AppInfo> { aa, cc }, aa);
+                List<string> sequence = (List<string>)typeof(Controls.VideoPlayerControl)
+                    .GetField("paths", Private).GetValue(player);
+                Check(player.Visible && sequence.Count == 2 && sequence[0] == a && sequence[1] == c && player.CurrentPath == a,
+                    "multi-select sequence kept the unselected video: " + sequence.Count);
+                Invoke(form, "HideVideoPlayer");
+
+                // 右键 C 打开：从 C 开始，仍在 A/C 之间循环
+                Invoke(form, "OpenItems", new List<AppInfo> { aa, cc }, cc);
+                sequence = (List<string>)typeof(Controls.VideoPlayerControl)
+                    .GetField("paths", Private).GetValue(player);
+                Check(sequence.Count == 2 && player.CurrentPath == c, "right-clicked item was not the start");
+                Invoke(form, "HideVideoPlayer");
+            }
+        }
+
+        private static void VideoFullscreenToggle()
+        {
+            string dir = Path.Combine(root, "video-fullscreen-toggle");
+            Directory.CreateDirectory(dir);
+            string clip = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(clip, new byte[16]);
+            using (MainForm form = new MainForm(new AppConfig()))
+            {
+                typeof(MainForm).GetField("scanRunning", Private).SetValue(form, true);
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3000, -3000);
+                form.Size = new Size(1200, 700);
+                // 进入全屏会把窗体铺到整块屏幕：测试期间保持完全透明，避免测试窗口闪到桌面上。
+                form.Opacity = 0;
+                form.Show();
+                Application.DoEvents();
+
+                Type t = typeof(MainForm);
+                Controls.VideoPlayerControl player = (Controls.VideoPlayerControl)t.GetField("videoPlayer", Private).GetValue(form);
+                AppInfo item = new AppInfo { Key = "add:" + clip, TargetPath = clip, Name = "clip", Category = "视频", IsFile = true, Source = "Added" };
+                typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo> { item });
+                Invoke(form, "ShowVideoPlayer", item);
+
+                Rectangle before = form.Bounds;
+                Invoke(form, "ToggleVideoFullscreen");
+                Check((bool)t.GetField("playerFullscreen", Private).GetValue(form), "Enter did not set the fullscreen flag");
+                Check(player.Fullscreen, "player mode was not synced on Enter");
+                Check(player.Size == form.ClientSize, "player did not fill the client area");
+                Check(form.Bounds == Screen.FromControl(form).Bounds, "window did not cover the screen");
+                Rectangle area = (Rectangle)typeof(Controls.VideoPlayerControl)
+                    .GetProperty("VideoArea", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(player, null);
+                Check(area.Height == player.Height - DpiHelper.Scale(48, player.DeviceDpi), "picture area kept the card chrome");
+
+                Invoke(form, "ToggleVideoFullscreen");
+                Check(!(bool)t.GetField("playerFullscreen", Private).GetValue(form), "Exit did not clear the fullscreen flag");
+                Check(!player.Fullscreen, "player mode was not restored on Exit");
+                Check(form.Bounds == before, "window bounds were not restored");
+                Invoke(form, "HideVideoPlayer");
             }
         }
 
@@ -6344,6 +6555,46 @@ namespace AppManager
             }
         }
 
+        private static void CredentialViewerSelection()
+        {
+            AppConfig config = RenameConfig("viewer-credentials");
+            config.AutoScan = false;
+            string dir = Path.Combine(config.ResourceStorePath, "证件");
+            AppInfo photo = AddEntry(config, "证件", Path.Combine(dir, "one.png"), false, true, "one");
+            AppInfo hidden = AddEntry(config, "证件", Path.Combine(dir, "two.jpg"), false, true, "two");
+            AppInfo pdf = AddEntry(config, "证件", Path.Combine(dir, "three.pdf"), false, true, "three");
+            using (MainForm form = ResourceForm(config, "证件", photo, hidden, pdf))
+            {
+                ShowMain(form);
+                SelectForTest(form, photo, hidden, pdf);
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                Controls.ImageViewerControl viewer = (Controls.ImageViewerControl)ReadField(form, "imageViewer");
+                grid.ClearSelection();
+                MethodInfo toggle = grid.GetType().GetMethod("ToggleSelected", Private);
+                foreach (int index in new[] { 0, 2 }) toggle.Invoke(grid, new object[] { index });
+                Message key = Message.Create(grid.Handle, 0x0100, (IntPtr)Keys.Return, IntPtr.Zero);
+                string[] expected = { photo.TargetPath, pdf.TargetPath };
+                Check(grid.PreProcessMessage(ref key) && viewer.CurrentPath == photo.TargetPath
+                    && ((List<string>)ReadField(viewer, "paths")).SequenceEqual(expected), "Enter included an unselected credential");
+                Invoke(form, "HideImageViewer");
+                Invoke(form, "OpenItems", grid.SelectedApps, pdf);
+                Check(viewer.CurrentPath == pdf.TargetPath && ((List<string>)ReadField(viewer, "paths")).SequenceEqual(expected), "PDF-first selection");
+                Invoke(form, "HideImageViewer");
+                grid.GetType().GetMethod("SelectSingle", Private).Invoke(grid, new object[] { 0 });
+                grid.GetType().GetMethod("SelectRange", Private).Invoke(grid, new object[] { 1 });
+                Rectangle bounds = (Rectangle)grid.GetType().GetMethod((bool)ReadField(grid, "grid") ? "GridRect" : "ListRowRect", Private)
+                    .Invoke(grid, new object[] { 1 });
+                grid.GetType().GetMethod("OnMouseDoubleClick", Private).Invoke(grid, new object[] {
+                    new MouseEventArgs(MouseButtons.Left, 2, bounds.Left + bounds.Width / 3, bounds.Top + bounds.Height / 2, 0) });
+                Check(viewer.CurrentPath == hidden.TargetPath && ((List<string>)ReadField(viewer, "paths")).SequenceEqual(new[] { photo.TargetPath, hidden.TargetPath }),
+                    "double-click lost the credential selection or its starting point");
+                Invoke(form, "HideImageViewer");
+                Invoke(form, "OpenItems", new List<AppInfo> { photo }, photo);
+                Check(((List<string>)ReadField(viewer, "paths")).Contains(hidden.TargetPath), "single open lost normal navigation");
+                Invoke(form, "HideImageViewer");
+            }
+        }
+
         private static void ViewerCancelledImportExit()
         {
             AppConfig config = RenameConfig("viewer-cancel-import-exit");
@@ -6962,6 +7213,7 @@ namespace AppManager
             Check(Controls.DesktopBackupListControl.DisplayName(folder) == "项目", "folder name wrong: " + Controls.DesktopBackupListControl.DisplayName(folder));
             Check(Controls.DesktopBackupListControl.DisplayName(odd).EndsWith("name.txt"), "invalid path characters threw or lost the name");
             Check(Controls.DesktopBackupListControl.OriginText(odd) == "原位置未知", "missing origin not explained");
+            Check(Controls.DesktopBackupListControl.SummaryText(odd).Contains("逐项还原到个人桌面"), "unknown restore action not explained");
             Check(Controls.DesktopBackupListControl.SummaryText(folder) == "搬家 · 原位置  C:\\Users\\me\\Desktop\\项目"
                 && Controls.DesktopBackupListControl.SummaryText(new DesktopBackupEntry { CurrentPath = "D:\\stash\\a.txt", IsCopy = true }) == "副本 · 原位置未知",
                 "summary line does not say move/copy and the origin");
@@ -6970,6 +7222,15 @@ namespace AppManager
             {
                 list.Size = new Size(500, 300);
                 IntPtr handle = list.Handle;
+                string longName = new string('W', 100) + ".txt";
+                list.SetItems(new[] { new DesktopBackupEntry { CurrentPath = longName, OriginalPath = "C:\\Desktop\\" + longName } });
+                Point hover = list.ActionRect(0, Controls.DesktopBackupListControl.RowAction.Restore).Location;
+                hover.Offset(-25, 8);
+                typeof(Control).GetMethod("OnMouseMove", Private).Invoke(list, new object[] { new MouseEventArgs(MouseButtons.None, 0, hover.X, hover.Y, 0) });
+                ToolTip tip = (ToolTip)list.GetType().GetField("detailTip", Private).GetValue(list);
+                Check(tip.GetToolTip(list).Contains("C:\\Desktop\\" + longName), "truncated path is unavailable");
+                typeof(Control).GetMethod("OnMouseLeave", Private).Invoke(list, new object[] { EventArgs.Empty });
+                Check(tip.GetToolTip(list).Length == 0, "stale path tooltip after leave");
                 List<DesktopBackupEntry> removed = new List<DesktopBackupEntry>();
                 list.RemoveRequested += delegate(DesktopBackupEntry e) { removed.Add(e); };
                 list.SetItems(new DesktopBackupEntry[] { folder, odd, null });
@@ -9404,6 +9665,146 @@ namespace AppManager
             }
         }
 
+        private static void CredentialImportTargets()
+        {
+            string input = Path.Combine(root, "credential-second-choice");
+            Directory.CreateDirectory(input);
+            string[] paths = new[] { "first.pdf", "other.pdf", "last.pdf" }.Select(name => Path.Combine(input, name)).ToArray();
+            File.WriteAllText(paths[0], "v1"); File.WriteAllText(paths[1], "v2"); File.WriteAllText(paths[2], "v1");
+            ImportDuplicateContext review = new ImportDuplicateContext();
+            review.Decision = ImportDuplicateDecision.FromReport(ImportDuplicateInspector.InspectPaths(paths, "证件", true, review, CancellationToken.None));
+            Check(review.Decision.SkipSources.Contains(paths[2]), "initial duplicate not skipped");
+            File.WriteAllText(paths[2], "v2");
+            int prompts = 0;
+            review.Confirm = report => { prompts++; return new[] { paths[2] }; };
+            ImportBatch batch = new ImportBatch { Category = "证件", Resource = true, Operation = ImportOperation.Move };
+            foreach (string path in paths) batch.Items.Add(new ImportItem { Source = path, Origin = path });
+            Check(ImportDuplicateInspector.InspectAndApply(batch, paths, "证件", true, review, CancellationToken.None)
+                && prompts == 1 && batch.Items.Last().State == FileImport.Waiting && !batch.Items.Last().Reference
+                && !string.IsNullOrEmpty(batch.Items.Last().ExpectedHash), "confirmed keep did not supersede prior skip");
+
+            foreach (bool blocked in new[] { false, true })
+            {
+                AppConfig config = RenameConfig(blocked ? "credential-store-blocked" : "credential-store-occupied");
+                config.AutoScan = false;
+                Directory.CreateDirectory(config.ResourceStorePath);
+                string targetDir = ResourceStore.CategoryDirectory(config.ResourceStorePath, "证件");
+                string original = Path.Combine(targetDir, "front.pdf");
+                string source = Path.Combine(config.ManageRootPath, "front.pdf");
+                Directory.CreateDirectory(config.ManageRootPath);
+                File.WriteAllText(source, "new card");
+                if (blocked) File.WriteAllText(targetDir, "occupied");
+                else
+                {
+                    config.AddedItems.Add(new AddedEntry { Path = original, Category = "证件", IsResource = true });
+                    config.Collections.Add(new ResourceCollection { Parent = "证件", Name = "原集合" });
+                    CollectionOps.AddMember(config, "add:" + original, CollectionKeys.Make("证件", "原集合"));
+                }
+                using (MainForm form = ResourceForm(config, "证件"))
+                {
+                    IntPtr handle = form.Handle;
+                    ImportBatch result = null;
+                    typeof(MainForm).GetMethod("QueueImport", Private).Invoke(form, new object[] { new[] { source }, ImportOperation.Auto,
+                        "证件", null, true, (uint)0, new Action<ImportBatch>(b => result = b), 0, false, false, null, false });
+                    PumpUntil(() => result != null && !(bool)ReadField(form, "importRunning"), 15000);
+                    Check(result != null && result.SameVolumeMoveOnly, "automatic credential import lost the volume constraint");
+                    ImportItem item = result.Items.Single();
+                    if (blocked)
+                        Check(item.State == FileImport.Failed && item.Error.Contains("同盘") && File.Exists(source), "unavailable storage moved the source");
+                    else
+                    {
+                        string next = Path.Combine(targetDir, "front_1.pdf");
+                        Check(item.State == FileImport.Moved && item.Target == next && File.ReadAllText(next) == "new card" && !File.Exists(original)
+                            && config.AddedItems.Count == 2 && config.ItemCategories.ContainsKey("add:" + original)
+                            && !config.ItemCategories.ContainsKey("add:" + next), "new credential inherited a missing entry");
+                    }
+                }
+            }
+        }
+
+        private static void CredentialPicker()
+        {
+            string dir = Path.Combine(root, "credentials"), empty = Path.Combine(dir, "empty");
+            Directory.CreateDirectory(empty);
+            string image = Path.Combine(dir, "scan.PNG"), pdf = Path.Combine(dir, "license.pdf"), bad = Path.Combine(dir, "bad.bat");
+            using (Bitmap bitmap = new Bitmap(40, 26)) bitmap.Save(image, System.Drawing.Imaging.ImageFormat.Png);
+            File.WriteAllText(pdf, "test"); File.WriteAllText(bad, "test");
+            string[] formats = MediaRules.ResourceCategoryExt("证件");
+            int omitted; string listError;
+            List<FileInfo> first = PathPickerDialog.ListFileInfos(dir, formats, 1, null, out omitted, out listError);
+            Check(listError == null && omitted == 1 && first.Single().FullName == pdf, "credential list limit or ordering");
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ClientSize = new Size(1100, 670) })
+            {
+                Controls.MediaAddPage page = new Controls.MediaAddPage("测试", "证件", formats, dir);
+                host.Controls.Add(page); page.Dock = DockStyle.Fill; host.Show();
+                PumpUntil(delegate { return !page.Loading; }, 10000);
+                Check(page.ListedFiles.Count == 2 && page.ListedFiles.Contains(image) && page.ListedFiles.Contains(pdf), "credential list filter");
+                page.DropMany(new[] { pdf, bad, pdf, Path.Combine(empty, "..", "license.pdf"), image + "\\", image + "/" });
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(page.CheckedFiles.SequenceEqual(new[] { pdf }) && page.StatusText.Contains("跳过"), "mixed drop: " + page.StatusText);
+                page.ShowChecked();
+                page.DropMany(new[] { image, pdf });
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(page.ListedFiles.SequenceEqual(new[] { pdf, image }), "newly dropped credential missing from checked view");
+                page.ToggleAllListed();
+                Check(page.CheckedFiles.Count == 0 && page.ListedFiles.Count == 2, "checked view did not uncheck all visible items");
+                page.DropMany(new[] { pdf });
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(page.CheckedFiles.SequenceEqual(new[] { pdf }) && page.ListedFiles.Contains(image), "dropped file removed a recheckable row");
+                page.Navigate(dir);
+                PumpUntil(delegate { return !page.Loading; }, 10000);
+                page.StartPreview(image);
+                PumpUntil(delegate { return !page.PreviewLoading; }, 10000);
+                Check(page.PreviewText.Contains("40 × 26"), "credential photo not decoded");
+                page.Navigate(empty);
+                PumpUntil(delegate { return !page.Loading; }, 10000);
+                Control check = (Control)typeof(Controls.MediaAddPage).GetField("checkButton", Private).GetValue(page);
+                Check(page.PreviewPath == null && page.PreviewText.Length == 0 && !check.Enabled, "previous credential still visible or checkable");
+                page.StartPreview(image); page.ShowChecked();
+                PumpUntil(delegate { return !page.PreviewLoading; }, 10000);
+                Check(page.PreviewPath == null && page.ListedFiles.SequenceEqual(new[] { pdf }), "stale checked-view preview");
+                page.StartPreview(pdf);
+                PumpUntil(delegate { return !page.PreviewLoading; }, 10000);
+                Check(page.PreviewPath == pdf && !page.PreviewFailed && page.PreviewText.Contains("大小"), "document information missing");
+                page.ToggleAllListed();
+                Check(page.CheckedFiles.Count == 0 && page.ListedFiles.Count == 1, "unchecking should keep the row for rechecking");
+                page.ToggleAllListed();
+                Check(page.CheckedFiles.SequenceEqual(new[] { pdf }), "recheck failed");
+                string hint = MediaRules.CategoryTypeHint("证件");
+                string error = PathPickerDialog.CheckPath(PathPickerMode.OpenFile, bad, formats, false, null, null).Error;
+                Check(hint.Contains("图片") && hint.Contains("文档") && error.Contains("PDF") && error.Contains("OFD"), "missing credential formats: " + error);
+                string formatsText = MediaRules.CategorySupportedFormats("证件");
+                Check(formatsText.Contains("图片：") && formatsText.Contains("\n文档：") && formats.All(formatsText.Contains), "incomplete supported formats");
+                page.Navigate(empty);
+                PumpUntil(delegate { return !page.Loading; }, 10000);
+                List<string> listed = (List<string>)ReadField(page, "listedFiles");
+                for (int i = 0; i <= PathPickerDialog.MaxCheckedFiles; i++) listed.Add(Path.Combine(empty, i + ".jpg"));
+                page.ToggleAllListed();
+                Check(page.CheckedFiles.Count == PathPickerDialog.MaxCheckedFiles && ((Control)ReadField(page, "allButton")).Text == "取消全选", "selection limit stuck");
+                page.ToggleAllListed();
+                Check(page.CheckedFiles.SequenceEqual(new[] { pdf }), "clearing at the limit lost another folder's selection");
+                string missing = Path.Combine(dir, "gone.pdf");
+                page.ToggleFile(missing);
+                page.ShowChecked();
+                List<string> result = null;
+                page.Confirmed += paths => result = paths;
+                TextBox box = (TextBox)ReadField(page, "pathBox");
+                box.Text = image;
+                Control button = (Control)ReadField(page, "confirmButton");
+                Check(button.Text == "检查路径" && !string.IsNullOrEmpty(button.AccessibleDescription), "path or import action was not explained");
+                page.Confirm();
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(result == null && page.StatusText.Contains("已不存在") && page.ListedFiles.SequenceEqual(new[] { pdf, image })
+                    && page.CheckedFiles.SequenceEqual(page.ListedFiles), "retry list differs from checked files");
+                page.ToggleFile(image); box.Text = image; page.Confirm();
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(result == null && button.Text == "添加 2 个" && page.CheckedFiles.SequenceEqual(new[] { pdf, image }), "typed file submitted without review");
+                page.Confirm();
+                PumpUntil(delegate { return !page.Checking; }, 10000);
+                Check(result != null && result.SequenceEqual(new[] { pdf, image }), "wrong credential submission");
+            }
+        }
+
         private static void MediaAddPageFolderAndSoftware()
         {
             Type pageType = typeof(AppManager.Controls.MediaAddPage);
@@ -10630,6 +11031,28 @@ namespace AppManager
                 foreach (Controls.SidebarControl.ContentMode mode in new[] { Controls.SidebarControl.ContentMode.Software, Controls.SidebarControl.ContentMode.Website })
                 {
                     Invoke(form, "OnModeChanged", mode);
+                    // 高缩放时工作区会压低窗口最小宽度，透明标签也会挡住下面按钮的点击。
+                    Size normalMin = form.MinimumSize;
+                    form.MinimumSize = Size.Empty;
+                    search.Text = "x";
+                    Invoke(form, "FlushPendingSearch");
+                    foreach (int width in new[] { 640, 600, 720 })
+                    {
+                        form.Width = DpiHelper.Scale(width, dpi);
+                        count.Text = "扫描失败，已保留当前列表";
+                        foreach (Control button in new[] { settings, (Control)ReadField(form, "minBtn"), toggle })
+                        {
+                            Point center = new Point(button.Left + button.Width / 2, button.Top + button.Height / 2);
+                            Check(form.GetChildAtPoint(center) == button, button.AccessibleName + " covered at " + width + " in " + mode);
+                        }
+                        Check(count.Right < settings.Left && search.Right < toggle.Left && !mini.Visible,
+                            "toolbar overlaps at " + width + ": " + count.Bounds + " / " + search.Bounds);
+                        Check(!search.Visible || ((Control)ReadField(search, "box")).Right <= ((Control)ReadField(search, "clearButton")).Left,
+                            "clear button overlaps input in narrow toolbar");
+                    }
+                    form.MinimumSize = normalMin;
+                    Check(search.Visible && search.Text == "x", "resizing lost the search field or its text");
+                    search.Text = string.Empty;
                     foreach (int width in new[] { 960, 1072, 2400 })
                     {
                         form.Width = DpiHelper.Scale(width, dpi);
@@ -12888,7 +13311,37 @@ namespace AppManager
                     Check((int)ReadField(menu, "hover") == 1, "menu did not wrap");
                     press(Keys.Up);
                     Check((int)ReadField(menu, "hover") == 3 && selected == 0, "Up executed an action or failed to wrap");
-                    press(Keys.Enter);
+                    // 按住回车不能提前弹出下一层确认框，让重复按键落到默认按钮上。
+                    Action<int, int> enter = delegate(int message, int flags) {
+                        Check(PostMessage(menu.Handle, message, (IntPtr)Keys.Enter, (IntPtr)flags), "could not post menu key");
+                        Application.DoEvents();
+                    };
+                    enter(0x100, 0x40000001);
+                    enter(0x101, unchecked((int)0xC0000001));
+                    Check(!menu.IsDisposed && selected == 0, "orphaned repeat armed a new menu");
+                    enter(0x100, 1);
+                    int clickY = (int)typeof(MenuWindow).GetMethod("ItemTop", Private).Invoke(menu, new object[] { 3 }) + 4;
+                    typeof(MenuWindow).GetMethod("OnMouseClick", Private).Invoke(menu,
+                        new object[] { new MouseEventArgs(MouseButtons.Left, 1, 12, clickY, 0) });
+                    Check(!menu.IsDisposed && selected == 0, "mouse click ran an action while Enter was held");
+                    enter(0x101, unchecked((int)0xC0000001));
+                    Check(!menu.IsDisposed && selected == 0, "mixed mouse and keyboard input activated a menu command");
+                    enter(0x100, 1);
+                    Check(!menu.IsDisposed && selected == 0, "Enter ran the menu command before release");
+                    enter(0x100, 0x40000001);
+                    Check(!menu.IsDisposed && selected == 0, "repeated Enter activated the menu command");
+                    press(Keys.Down);
+                    enter(0x100, 0x40000001);
+                    enter(0x101, unchecked((int)0xC0000001));
+                    Check(!menu.IsDisposed && selected == 0, "held Enter followed a changed selection");
+                    press(Keys.Up);
+                    enter(0x100, 1);
+                    typeof(MenuWindow).GetMethod("OnLostFocus", Private).Invoke(menu, new object[] { EventArgs.Empty });
+                    enter(0x101, unchecked((int)0xC0000001));
+                    Check(!menu.IsDisposed && selected == 0, "menu ran a command after losing focus");
+                    enter(0x100, 1);
+                    enter(0x100, 0x40000001);
+                    enter(0x101, unchecked((int)0xC0000001));
                     Check(menu.IsDisposed && selected == 1, "Enter did not execute the menu item exactly once");
                 }
             }

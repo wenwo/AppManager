@@ -1119,8 +1119,27 @@ namespace AppManager
             AppConfig c = Fixture("export-failure");
             string target = Path.Combine(root, "export.ambak");
             Check(c.ExportTo(target) && AppConfig.ImportFrom(target) != null, "valid export failed");
-            using (FileStream locked = new FileStream(target + ".tmp", FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+
+            // 导出只碰自己创建的临时文件：与目标同名的 .tmp / .previous 旁文件内容必须原样保留。
+            string staleTmp = target + ".tmp", stalePrevious = target + ".previous";
+            File.WriteAllText(staleTmp, "sentinel tmp");
+            File.WriteAllText(stalePrevious, "sentinel previous");
+            Check(c.ExportTo(target), "export with unrelated side files failed");
+            Check(File.Exists(staleTmp) && File.ReadAllText(staleTmp) == "sentinel tmp"
+                && File.Exists(stalePrevious) && File.ReadAllText(stalePrevious) == "sentinel previous",
+                "export overwrote an unrelated side file");
+
+            // 目标被独占：导出失败，目标与旁文件都保持原状。
+            string before = File.ReadAllText(target);
+            using (FileStream locked = new FileStream(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 Check(!c.ExportTo(target), "failed export reported success");
+            Check(File.ReadAllText(target) == before, "failed export damaged the previous backup");
+            Check(File.Exists(staleTmp) && File.ReadAllText(staleTmp) == "sentinel tmp"
+                && File.Exists(stalePrevious) && File.ReadAllText(stalePrevious) == "sentinel previous",
+                "failed export removed an unrelated side file");
+            Check(Directory.GetFiles(Path.GetDirectoryName(target), ".*.tmp").Length == 0
+                && Directory.GetFiles(Path.GetDirectoryName(target), ".*.previous").Length == 0,
+                "failed export left its own temporary file behind");
             Check(AppConfig.ImportFrom(target) != null, "failed export damaged previous backup");
         }
         private static void Corruption()

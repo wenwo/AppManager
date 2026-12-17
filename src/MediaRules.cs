@@ -222,6 +222,7 @@ namespace AppManager
         /// <summary>类型不符时的统一提示：「照片」只接收照片类型的文件。</summary>
         public static string CategoryTypeHint(string category)
         {
+            if (category == "证件") return "「证件」只接收图片或文档，如 JPG、PNG、PDF、OFD";
             return "「" + category + "」只接收" + ResourceCategoryTypeName(category) + "类型的文件";
         }
 
@@ -230,6 +231,7 @@ namespace AppManager
         {
             string[] exts = ResourceCategoryExt(category);
             if (exts == null) return "所有文件";
+            if (category == "证件") return "图片：" + string.Join("、", PhotoCategoryExt) + "\n文档：" + string.Join("、", DocCategoryExt);
             return string.Join("、", exts);
         }
 

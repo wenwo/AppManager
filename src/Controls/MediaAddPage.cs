@@ -175,6 +175,8 @@ namespace AppManager.Controls
                 ? "左侧选位置，单击文件夹进入；点文件夹前的勾选框勾选，右侧可以勾选当前所在的文件夹。可以一次选几个，也可以把文件夹拖进来。"
                 : kind == MediaAddKind.Software
                 ? "先在「已安装的软件」里勾选；便携程序到下面的位置里找 .exe 勾选，两边勾的一起添加。只登记，不移动程序文件。"
+                : typeName == "证件"
+                ? "支持 JPG、PNG、PDF、OFD 等图片和文档。同盘移入，跨盘复制。若同盘移入失败，保留原件并提示。"
                 : "左侧选位置，单击文件夹进入；单击文件在右侧预览，点勾选框或双击勾选。也可以把文件拖进来，或在下方粘贴路径。";
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.ResizeRedraw, true);
@@ -249,6 +251,7 @@ namespace AppManager.Controls
             Controls.Add(pathBox);
 
             confirmButton.Text = "添加";
+            if (typeName == "证件") confirmButton.AccessibleDescription = hintText;
             confirmButton.Accent = true;
             confirmButton.Click += delegate { Confirm(); };
             Controls.Add(confirmButton);
@@ -564,6 +567,7 @@ namespace AppManager.Controls
 
         private void LoadFolder()
         {
+            if (kind == MediaAddKind.Files && previewPath != null) ClearPreview();
             string folder = currentFolder;
             int gen = ++loadGen;
             folderSummary = string.Empty;
@@ -644,26 +648,73 @@ namespace AppManager.Controls
         /// <summary>中栏改为显示所有勾选的项（来自哪个文件夹都在一起），可以在这里取消勾选。</summary>
         internal void ShowChecked()
         {
+            RefreshCheckedView(false);
+        }
+
+        private void RefreshCheckedView(bool append)
+        {
+            // 仍在已选清单时只补新增行，避免重建列表打断当前滚动、选中和预览。
+            if (append && typeName == "证件" && listedFiles.Count > 0 && fileList.Items.Count == listedFiles.Count)
+            {
+                HashSet<string> existing = new HashSet<string>(listedFiles, StringComparer.OrdinalIgnoreCase);
+                List<string> extra = checkedFiles.FindAll(path => !existing.Contains(path));
+                if (listedFiles.Count + extra.Count > PathPickerDialog.MaxCheckedFiles)
+                {
+                    int top = fileList.TopIndex;
+                    fileList.BeginUpdate();
+                    try
+                    {
+                        for (int i = listedFiles.Count - 1; i >= 0; i--)
+                        {
+                            if (checkedSet.Contains(listedFiles[i])) continue;
+                            listedFiles.RemoveAt(i);
+                            fileList.Items.RemoveAt(i);
+                            if (i < top) top--;
+                        }
+                        if (listedFiles.Count > 0) fileList.TopIndex = Math.Min(top, listedFiles.Count - 1);
+                    }
+                    finally { fileList.EndUpdate(); }
+                }
+                listedFiles.AddRange(extra);
+                if (extra.Count > 0) fileList.Items.AddRange(extra.ConvertAll(CheckedFileRow).ToArray());
+                return;
+            }
+            if (kind == MediaAddKind.Files && previewPath != null) ClearPreview();
             loadGen++;   // 还在读的文件夹作废
             loading = false;
             showingChecked = true;
             showingApps = false;
             pendingSelect = null;
             SyncHeaderControls();
-            listedFiles.Clear();
-            listedFiles.AddRange(checkedFiles);
+            if (append)
+            {
+                // 拖入时保留刚取消勾选的行，超过上限才收起未选项。
+                HashSet<string> visible = new HashSet<string>(listedFiles, StringComparer.OrdinalIgnoreCase);
+                foreach (string path in checkedFiles) if (visible.Add(path)) listedFiles.Add(path);
+                if (listedFiles.Count > PathPickerDialog.MaxCheckedFiles)
+                    listedFiles.RemoveAll(delegate(string path) { return !checkedSet.Contains(path); });
+            }
+            else
+            {
+                listedFiles.Clear();
+                listedFiles.AddRange(checkedFiles);
+            }
             listedApps.Clear();
             listedApps.AddRange(checkedApps);
             List<FileRow> rows = new List<FileRow>();
             foreach (AppInfo app in checkedApps) rows.Add(AppRow(app));
-            FileKind pathKind = kind == MediaAddKind.Folders ? FileKind.Folder : FileKind.File;
-            foreach (string path in checkedFiles)
-                rows.Add(new FileRow { Kind = pathKind, Path = path, Name = FolderTitle(path), Detail = SafeDirectory(path) });
+            foreach (string path in listedFiles) rows.Add(CheckedFileRow(path));
             SetBrowseItems(null, rows, "还没有勾选" + ItemNoun + "。" + (kind == MediaAddKind.Folders
                 ? "从左侧选位置，点文件夹前的勾选框就能勾上。" : "从左侧选位置，点勾选框或双击就能勾上。"));
-            folderSummary = TotalChecked > 0 ? "共 " + TotalChecked + " 个" : string.Empty;
+            folderSummary = CheckedSummary();
             placeList.Invalidate();
             RefreshState();
+        }
+
+        private FileRow CheckedFileRow(string path)
+        {
+            return new FileRow { Kind = kind == MediaAddKind.Folders ? FileKind.Folder : FileKind.File,
+                Path = path, Name = FolderTitle(path), Detail = SafeDirectory(path) };
         }
 
         /// <summary>把一批文件夹和文件放进中栏（照片用网格，其它用列表）；两者都为空时显示 empty。</summary>
@@ -837,6 +888,7 @@ namespace AppManager.Controls
             FileRow row = ListRow(fileList.SelectedIndex);
             if (row != null && row.Kind == FileKind.File) StartPreview(row.Path);
             else if (row != null && row.Kind == FileKind.App) StartAppPreview(row.App);
+            else if (kind == MediaAddKind.Files && previewPath != null) ClearPreview();
         }
 
         /// <summary>中栏里当前选中的文件夹（回车进入它）；没有时返回 null。</summary>
@@ -897,12 +949,14 @@ namespace AppManager.Controls
             }
             foreach (string file in listedFiles)
             {
-                if (all) { RemoveChecked(file); changed++; continue; }
+                if (all) { if (checkedSet.Remove(file)) changed++; continue; }
                 if (checkedSet.Contains(file)) continue;
                 if (TotalChecked >= PathPickerDialog.MaxCheckedFiles) { over++; continue; }
                 AddChecked(file);
                 changed++;
             }
+            // 只扫一遍勾选顺序表，保留其它文件夹中的选择和顺序。
+            if (all && listedFiles.Count > 0) checkedFiles.RemoveAll(delegate(string path) { return !checkedSet.Contains(path); });
             CheckedChanged();
             if (over > 0) SetNotice("一次最多选 " + PathPickerDialog.MaxCheckedFiles + " 个" + ItemNoun + "，有 " + over + " 个没有勾上。", true);
             else SetNotice((all ? "已取消勾选这里列出的 " : "已勾选这里列出的 ") + changed + " 个" + ItemNoun + "；共选 " + TotalChecked + " 个。", false);
@@ -911,6 +965,8 @@ namespace AppManager.Controls
         private bool AllListedChecked()
         {
             if (listedFiles.Count + listedApps.Count == 0) return false;
+            // 超过上限的目录无法全部选中，达到上限后允许直接取消本页的勾选。
+            if (typeName == "证件" && TotalChecked >= PathPickerDialog.MaxCheckedFiles) return listedFiles.Exists(checkedSet.Contains);
             foreach (string file in listedFiles) if (!checkedSet.Contains(file)) return false;
             foreach (AppInfo app in listedApps) if (!checkedAppSet.Contains(app)) return false;
             return true;
@@ -927,9 +983,15 @@ namespace AppManager.Controls
             checkedFiles.RemoveAll(delegate(string value) { return string.Equals(value, path, StringComparison.OrdinalIgnoreCase); });
         }
 
+        private string CheckedSummary()
+        {
+            return TotalChecked > 0 ? "已选 " + TotalChecked + " 个" : string.Empty;
+        }
+
         /// <summary>勾选变化后：重画中栏和左栏的数量（「已选的文件」里取消的项留在原处，可以再勾回来）。</summary>
         private void CheckedChanged()
         {
+            if (showingChecked) folderSummary = CheckedSummary();
             HashSet<string> folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string path in checkedFiles) folders.Add(SafeDirectory(path) ?? string.Empty);
             checkedFolderCount = folders.Count;
@@ -962,6 +1024,9 @@ namespace AppManager.Controls
                 {
                     if (version != Volatile.Read(ref checkVersion)) return;   // 页面已关闭
                     if (Directory.Exists(item)) folders.Add(item);   // 不抛异常：路径非法或无权访问时返回 false，按文件处理
+                    // 末尾分隔符表示目录。不存在的目录不能去掉斜杠后当成同名文件勾选。
+                    else if (typeName == "证件" && !item.EndsWith("\\", StringComparison.Ordinal) && !item.EndsWith("/", StringComparison.Ordinal))
+                        files.Add(LocalScanScope.NormalizePath(item) ?? item);
                     else files.Add(item);
                 }
                 Post(delegate { if (version == checkVersion) FinishDrop(folders, files); });
@@ -987,10 +1052,13 @@ namespace AppManager.Controls
                 AddChecked(item);
                 added++;
             }
+            if (showingChecked && added > 0 && kind == MediaAddKind.Files) RefreshCheckedView(true);
             CheckedChanged();
             string folderNote = folders.Count == 0 ? string.Empty : "；" + folders.Count + " 个文件夹没有添加"
                 + (kind == MediaAddKind.Software ? "（这里只添加 .exe 程序）" : "（整个文件夹请用「添加文件夹…」）");
             if (over > 0) SetNotice("一次最多选 " + PathPickerDialog.MaxCheckedFiles + " 个" + ItemNoun + "，有 " + over + " 个没有添加" + folderNote + "。", true);
+            else if (skipped > 0 && typeName == "证件")
+                SetNotice("已勾选 " + added + " 个，跳过 " + skipped + " 个不支持的文件。" + MediaRules.CategoryTypeHint(typeName) + folderNote + "。", added == 0);
             else if (skipped > 0)
                 SetNotice("已勾选 " + added + " 个；" + skipped + " 项不是" + TypeText() + "文件，已跳过" + folderNote + "。", false);
             else SetNotice("已勾选拖进来的 " + added + " 个" + ItemNoun + folderNote + "。左侧「已选的" + ItemNoun + "」里可以查看。", false);
@@ -1078,6 +1146,7 @@ namespace AppManager.Controls
             bool audio = !exe && PathPickerDialog.HasExtension(path, MediaRules.AudioExt);
             ThreadPool.QueueUserWorkItem(delegate
             {
+                if (gen != Volatile.Read(ref previewGen)) return;
                 Bitmap bmp = null;
                 string failure = null;
                 List<KeyValuePair<string, string>> info = new List<KeyValuePair<string, string>>();
@@ -1295,7 +1364,9 @@ namespace AppManager.Controls
         {
             int total = TotalChecked;
             bool ready = !checking && (total > 0 || pathBox.Text.Trim().Length > 0);
-            confirmButton.Text = checking ? "正在检查…" : total > 0 ? "添加 " + total + " 个" : "添加";
+            if (typeName == "证件") pathBox.ReadOnly = checking;
+            confirmButton.Text = checking ? "正在检查…" : typeName == "证件" && pathBox.Text.Trim().Length > 0 ? "检查路径"
+                : total > 0 ? "添加 " + total + " 个" : "添加";
             confirmButton.Enabled = ready;
             confirmButton.Accent = ready;
             upButton.Enabled = !checking && !showingChecked && !showingApps && ParentFolder(currentFolder) != null;
@@ -1382,15 +1453,16 @@ namespace AppManager.Controls
         private void FinishCheck(PathPickerCheck typed, bool folder, List<string> gone, bool finish)
         {
             checking = false;
+            bool reviewTyped = typeName == "证件" && typed != null && finish;
             if (typed != null)
             {
                 if (typed.Error != null) { SetNotice(typed.Error, true); return; }
                 // 添加文件夹时点「添加」：输入的文件夹直接勾上，和勾选的一起加入；回车或别的用途是打开它
                 bool addTypedFolder = folder && finish && kind == MediaAddKind.Folders;
                 if (addTypedFolder && IsDriveRoot(typed.Path)) { SetNotice("不能添加整个磁盘，请输入其中的文件夹。", true); return; }
-                SetPathText(string.Empty);
                 if (folder && !addTypedFolder)
                 {
+                    SetPathText(string.Empty);
                     Navigate(typed.Path);
                     SetNotice(finish ? "已打开输入的文件夹；勾选好后再点「添加」。" : "已打开输入的文件夹。", false);
                     return;
@@ -1400,6 +1472,7 @@ namespace AppManager.Controls
                     SetNotice("一次最多选 " + PathPickerDialog.MaxCheckedFiles + " 个" + ItemNoun + "，输入的没有添加。", true);
                     return;
                 }
+                SetPathText(string.Empty);
                 AddChecked(typed.Path);
                 CheckedChanged();
                 if (!finish)
@@ -1419,10 +1492,29 @@ namespace AppManager.Controls
             if (gone.Count > 0)
             {
                 foreach (string path in gone) RemoveChecked(path);
+                if (typeName == "证件")
+                {
+                    HashSet<string> missing = new HashSet<string>(gone, StringComparer.OrdinalIgnoreCase);
+                    if (missing.Contains(previewPath)) ClearPreview();
+                    if (showingChecked)
+                    {
+                        listedFiles.RemoveAll(missing.Contains);
+                        RefreshCheckedView(true);
+                    }
+                    else if (reviewTyped) ShowChecked();
+                    if (reviewTyped) SelectInBrowse(typed.Path);
+                }
                 CheckedChanged();
                 SetNotice(gone.Count + " 个已选的" + ItemNoun + "已不存在或" + (kind == MediaAddKind.Folders ? "不是文件夹" : "不是文件")
                     + "（" + FolderTitle(gone[0]) + (gone.Count > 1 ? " 等" : string.Empty)
                     + "），已取消勾选" + (TotalChecked > 0 ? "；确认剩下的 " + TotalChecked + " 个请再点一次「添加」。" : "。"), true);
+                return;
+            }
+            if (reviewTyped)
+            {
+                if (showingChecked) RefreshCheckedView(true); else ShowChecked();
+                SelectInBrowse(typed.Path);
+                SetNotice("已勾选「" + SafeFileName(typed.Path) + "」，请核对清单后点「添加」。", false);
                 return;
             }
             if (!finish) { RefreshState(); return; }
@@ -1651,7 +1743,7 @@ namespace AppManager.Controls
             PaintBrowseHeader(g);
             PaintPreview(g, previewFrame);
 
-            Color statusColor = notice != null ? (noticeIsError ? Theme.DeleteRed : Theme.WarningText)
+            Color statusColor = notice != null ? (noticeIsError ? (typeName == "证件" ? Theme.DangerText : Theme.DeleteRed) : Theme.WarningText)
                 : TotalChecked > 0 ? Theme.AccentText : Theme.TextSecondary;
             TextRenderer.DrawText(g, StatusText, Theme.CaptionFont, statusRect, statusColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
@@ -1701,6 +1793,8 @@ namespace AppManager.Controls
             int inner = Dpi(14);
             int mediaW = Math.Max(0, frame.Width - inner * 2);
             int mediaH = Math.Max(0, Math.Min(mediaW * 3 / 4, frame.Height / 2));
+            // 证件页在最小窗口仍给文件名、勾选状态和两行信息或错误留出空间。
+            if (typeName == "证件") mediaH = Math.Min(mediaH, Math.Max(0, checkButton.Top - frame.Y - inner - Dpi(136)));
             Rectangle media = new Rectangle(frame.X + inner, frame.Y + inner, mediaW, mediaH);
             if (media.Width > 0 && media.Height > 0)
                 using (GraphicsPath clip = Draw.RoundedPath(media, Dpi(6)))
@@ -1713,6 +1807,18 @@ namespace AppManager.Controls
                         if (previewIsIcon) DrawIconCentered(g, previewImage, media);
                         else DrawContain(g, previewImage, media);
                         g.Restore(state);
+                    }
+                    else if (typeName == "证件" && previewPath == null)
+                    {
+                        int size = Dpi(54);
+                        CategoryIcons.DrawIcon(g, CategoryIconKind.IdCard,
+                            new Rectangle(media.X + (media.Width - size) / 2, media.Y + (media.Height - size) / 2, size, size), Theme.Accent);
+                    }
+                    else if (typeName == "证件" && !previewFailed && !previewLoading)
+                    {
+                        string format = Path.GetExtension(previewPath).TrimStart('.').ToUpperInvariant();
+                        using (SolidBrush brush = new SolidBrush(Theme.AccentText))
+                            Draw.DrawStringCenter(g, format, Theme.FontOf(18F, FontStyle.Bold), brush, media);
                     }
                     else
                     {
@@ -1731,6 +1837,7 @@ namespace AppManager.Controls
             {
                 string placeholder = kind == MediaAddKind.Folders ? "进入一个文件夹，这里会显示它的信息。"
                     : kind == MediaAddKind.Software ? "单击中间的软件或程序，这里会显示图标和信息。"
+                    : typeName == "证件" ? "单击文件查看证件照或文件信息。\n文档可在添加后打开。"
                     : "单击中间的文件，这里会显示预览和文件信息。";
                 TextRenderer.DrawText(g, placeholder, Theme.CaptionFont,
                     new Rectangle(textX, y, textW, Math.Max(0, bottom - y)), Theme.TextTertiary,
@@ -1751,7 +1858,7 @@ namespace AppManager.Controls
             if (previewLoading || previewFailed)
             {
                 TextRenderer.DrawText(g, previewLoading ? "正在读取…" : previewError, Theme.CaptionFont,
-                    new Rectangle(textX, y, textW, Dpi(40)), previewFailed ? Theme.DeleteRed : Theme.TextSecondary,
+                    new Rectangle(textX, y, textW, Dpi(40)), previewFailed ? (typeName == "证件" ? Theme.DangerText : Theme.DeleteRed) : Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                 y += Dpi(44);
             }
@@ -1837,6 +1944,11 @@ namespace AppManager.Controls
                 int iconSize = Dpi(item.Kind == FileKind.App ? AppIconPx : 18);
                 Rectangle icon = new Rectangle(x, row.Y + (row.Height - iconSize) / 2, iconSize, iconSize);
                 if (item.Kind == FileKind.App) DrawAppIcon(g, item.App, icon);
+                else if (isFile && typeName == "证件")
+                {
+                    bool photo = MediaRules.MatchCategoryExt("照片", item.Path);
+                    Draw.DrawGlyph(g, photo ? GlyphPicture : GlyphFile, icon, photo ? Theme.Accent : Theme.IconColor);
+                }
                 else Draw.DrawGlyph(g, isFile ? GlyphFor(item.Path) : GlyphFolder, icon, isFile ? Theme.IconColor : Theme.FolderTint);
                 int textX = icon.Right + Dpi(10);
                 int right = row.Right - Dpi(12);

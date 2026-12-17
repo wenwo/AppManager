@@ -68,6 +68,9 @@ namespace AppManager
                 Run("video player previews a seek while dragging and commits it once", VideoSeekCommitsOnce);
                 Run("video controls keep separate hit areas at 96 to 192 DPI", VideoLayout);
                 Run("video clicks stay separate from slider and button gestures", VideoGestures);
+                Run("video failure placeholder can retry in place after the file is fixed", VideoFailureRetry);
+                Run("video fullscreen uses a single dark bar and returns the picture area", VideoFullscreenChrome);
+                Run("video keyboard shortcuts cover volume, mute and fullscreen", VideoKeyboard);
                 Run("music stops on a missing track and the hidden mini player pauses", MusicSilencedWhenUnreachable);
                 Run("music mode changes during loading and failure keep the requested track", MusicModeDuringLoad);
                 Run("mini player cancels cross-button presses and stale seek gestures", MiniMusicGestures);
@@ -750,6 +753,111 @@ namespace AppManager
                     Check(seeks == 1 && volume == (int)Field(video, "volume") && !video.Capture,
                         "layout change while dragging submitted a stale " + part);
                 }
+            }
+        }
+
+        private static void VideoFailureRetry()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            string bad = Path.Combine(root, "retry-in-place.mp4");
+            File.WriteAllText(bad, "not a video");
+            using (Form host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-2000, -2000) })
+            using (VideoPlayerControl video = new VideoPlayerControl { Dock = DockStyle.Fill })
+            {
+                host.Controls.Add(video);
+                host.Show();
+                int starts = 0;
+                video.PlaybackStarting += delegate { starts++; };
+                video.Open(new List<string> { bad }, 0);
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000), "bad video did not fail");
+                object engine = Field(video, "mpv");
+                Check(engine != null, "engine was released after a plain decode failure");
+                // 重试仍失败：复用同一内核，不重建、不通知开播
+                Call(video, "OnPlayCommand");
+                Check(PumpUntil(delegate { return (bool)Field(video, "loadFailed"); }, 15000), "retry did not fail again");
+                Check(object.ReferenceEquals(Field(video, "mpv"), engine) && starts == 0,
+                    "failed retry rebuilt the engine or announced playback");
+                // 同一路径换成有效文件：点播放原地恢复
+                File.Copy(WriteSilence("retry-good.wav", 6), bad, true);
+                Call(video, "OnPlayCommand");
+                Check(PumpUntil(delegate { return (bool)Field(video, "fileLoaded") && !(bool)Field(video, "loadFailed"); }, 15000),
+                    "retry did not recover after the file was replaced");
+                Check((bool)Field(video, "playing") && starts == 1, "recovered video did not start exactly once");
+                Check(object.ReferenceEquals(Field(video, "mpv"), engine), "recovery rebuilt the engine");
+                Check(((Control)Field(video, "host")).Visible, "render host stayed hidden after recovery");
+            }
+        }
+
+        private static void VideoFullscreenChrome()
+        {
+            using (DpiAwareForm form = new DpiAwareForm())
+            using (VideoPlayerControl video = new VideoPlayerControl())
+            {
+                form.Controls.Add(video);
+                SetTestDpi(form, 96, new Rectangle(10, 10, 1920, 1080));
+                video.Size = new Size(1920, 1080);
+                video.Fullscreen = true;
+                Call(video, "LayoutChrome");
+                Rectangle bar = (Rectangle)Field(video, "fullscreenBarRect");
+                Rectangle area = (Rectangle)typeof(VideoPlayerControl)
+                    .GetProperty("VideoArea", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(video, null);
+                Check(area.Height == 1080 - DpiHelper.Scale(48, 96), "fullscreen picture height " + area.Height);
+                Check(bar.Top == area.Bottom && bar.Height == DpiHelper.Scale(48, 96) && bar.Width == 1920,
+                    "fullscreen bar is not the single bottom strip");
+                Rectangle seek = (Rectangle)Field(video, "seekRect");
+                Check(seek.Width > 1000, "fullscreen seek stayed narrow: " + seek.Width);
+                Check(((Rectangle)Field(video, "prevRect")).IsEmpty && ((Rectangle)Field(video, "nextRect")).IsEmpty,
+                    "fullscreen bar kept the old previous/next buttons");
+
+                // 竖屏窄宽：时间列和滑块依次让位，进度条仍保留可拖动宽度
+                SetTestDpi(form, 192, new Rectangle(10, 10, 1920, 1080));
+                Set(video, "duration", 45270.0);
+                foreach (int width in new[] { 300, 360, 384, 512 })
+                {
+                    video.Size = new Size(DpiHelper.Scale(width, 192), DpiHelper.Scale(640, 192));
+                    Call(video, "LayoutChrome");
+                    Rectangle narrow = (Rectangle)Field(video, "seekRect");
+                    Check(narrow.Width >= DpiHelper.Scale(96, 192), "narrow fullscreen seek " + width + " -> " + narrow.Width);
+                }
+
+                video.Fullscreen = false;
+                SetTestDpi(form, 96, new Rectangle(10, 10, 1920, 1080));
+                Set(video, "duration", 0.0);
+                video.Size = new Size(1920, 1080);
+                Call(video, "LayoutChrome");
+                area = (Rectangle)typeof(VideoPlayerControl)
+                    .GetProperty("VideoArea", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(video, null);
+                Check(area.Height < 1080 - DpiHelper.Scale(150, 96), "card mode did not restore its chrome");
+                Check(((Rectangle)Field(video, "prevRect")).Width > 0, "card mode lost the previous button");
+            }
+        }
+
+        private static void VideoKeyboard()
+        {
+            using (VideoPlayerControl video = new VideoPlayerControl { Size = new Size(800, 480) })
+            {
+                Set(video, "fileLoaded", true);
+                MethodInfo key = typeof(VideoPlayerControl).GetMethod("ProcessCmdKey",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                int volume = (int)Field(video, "volume");
+                Check((bool)key.Invoke(video, new object[] { new Message(), Keys.Up }) && (int)Field(video, "volume") == volume + 5,
+                    "Up did not raise the volume");
+                Check((bool)key.Invoke(video, new object[] { new Message(), Keys.Down }) && (int)Field(video, "volume") == volume,
+                    "Down did not lower the volume");
+                Check((bool)key.Invoke(video, new object[] { new Message(), Keys.M }) && (bool)Field(video, "muted"),
+                    "M did not mute");
+                Check((bool)key.Invoke(video, new object[] { new Message(), Keys.M }) && !(bool)Field(video, "muted"),
+                    "M did not unmute");
+                int fullscreen = 0;
+                video.FullscreenRequested += delegate { fullscreen++; };
+                Check((bool)key.Invoke(video, new object[] { new Message(), Keys.F }) && fullscreen == 1,
+                    "F did not request fullscreen");
+                // 长按重复只切换一次（lParam 第 30 位置位）
+                Message held = new Message { LParam = (IntPtr)(1 << 30) };
+                Check((bool)key.Invoke(video, new object[] { held, Keys.F }) && fullscreen == 1,
+                    "held F toggled fullscreen repeatedly");
             }
         }
 

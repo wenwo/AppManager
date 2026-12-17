@@ -220,10 +220,11 @@ namespace AppManager
                         break;
                     case CategoryIconKind.IdCard:
                         graphics.DrawRoundedRectangle(pen, -9F, -6F, 18F, 12F, 2F);
-                        graphics.DrawEllipse(pen, -6F, -3F, 5F, 5F);
                         graphics.DrawLine(pen, 2F, -2F, 6F, -2F);
                         graphics.DrawLine(pen, 2F, 2F, 6F, 2F);
-                        graphics.DrawArc(pen, -7F, 1F, 7F, 5F, 180F, 180F);
+                        pen.Width = 1.4F;
+                        graphics.DrawEllipse(pen, -5.5F, -3.8F, 4F, 4F);
+                        graphics.DrawArc(pen, -6.5F, 2.5F, 6F, 3F, 180F, 180F);
                         break;
                     case CategoryIconKind.Archive:
                         graphics.DrawRectangle(pen, -7F, -5F, 14F, 12F);

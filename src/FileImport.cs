@@ -73,6 +73,7 @@ namespace AppManager
         [XmlIgnore] public string JournalDirectory;
         [XmlIgnore] public uint ClipboardSequence;
         [XmlIgnore] internal Func<ImportItem, string> ResolveTarget;
+        [XmlIgnore] internal bool SameVolumeMoveOnly;
         internal int SavedAt;
         internal int SaveCost;   // 上次整批落盘耗时（毫秒），决定逐项进度的落盘间隔
     }

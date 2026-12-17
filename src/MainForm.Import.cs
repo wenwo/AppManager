@@ -461,10 +461,11 @@ namespace AppManager
                 EnqueueImport(delegate
                 {
                     bool inspected;
+                    List<AddedEntry> snapshot;
                     try
                     {
                         // 无数据库会话的批次可能连续排队：在真正执行时重新取快照，才能看见前一批刚提交的条目。
-                        List<AddedEntry> snapshot = (List<AddedEntry>)Invoke(new Func<List<AddedEntry>>(SnapshotAddedEntriesForImport));
+                        snapshot = (List<AddedEntry>)Invoke(new Func<List<AddedEntry>>(SnapshotAddedEntriesForImport));
                         inspected = InspectPreparedImport(prepared, paths, null, snapshot, duplicateDecision, promptDuplicates, cancel);
                     }
                     catch (OperationCanceledException)
@@ -482,7 +483,7 @@ namespace AppManager
                         RunOnUi(delegate { if (completed != null) completed(prepared); ShowNotice("已取消本次导入。"); });
                         return;
                     }
-                    RunPreparedImport(prepared, activeRoots, completed, cancel);
+                    RunPreparedImport(prepared, activeRoots, completed, cancel, null, snapshot);
                 });
                 return;
             }
@@ -538,7 +539,7 @@ namespace AppManager
                     return;
                 }
                 if (prepared.Items.Count == 0) { RunOnUi(delegate { if (completed != null) completed(prepared); }); return; }
-                RunPreparedImport(prepared, activeRoots, completed, cancel);
+                RunPreparedImport(prepared, activeRoots, completed, cancel, databaseFile, null);
             });
         }
 
@@ -668,8 +669,11 @@ namespace AppManager
             uint sequence, string folderDir, string fileDir, Func<List<string>, Dictionary<string, string>> registeredPaths,
             Func<string, bool> hasEntriesUnder, List<string> knownRoots)
         {
+            // 添加页预判同卷时才传 Auto。显式剪切、Shift 拖入仍按用户指定的移动处理。
+            bool sameVolumeOnly = resource && category == "证件" && operation == ImportOperation.Auto;
+            if (sameVolumeOnly) operation = ImportOperation.Move;
             ImportBatch batch = new ImportBatch { Category = category, Collection = collection, Resource = resource,
-                Operation = operation, ClipboardSequence = sequence, JournalDirectory = ImportJournal };
+                Operation = operation, SameVolumeMoveOnly = sameVolumeOnly, ClipboardSequence = sequence, JournalDirectory = ImportJournal };
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<string> lookupPaths = new List<string>();
             HashSet<string> lookupSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -693,7 +697,7 @@ namespace AppManager
                     bool folder = Directory.Exists(origin);
                     string registered;
                     bool known = knownPaths.TryGetValue(origin, out registered)
-                        && ImportDuplicateInspector.CanReusePath(registered, folder, category, resource);
+                        && ImportDuplicateInspector.CanReusePath(registered, origin, folder, category, resource);
                     if (known) source = registered;
                     string dir = folder ? folderDir : fileDir;
                     bool reference = (!resource && !folder && IsSoftwareFile(source)) || known
@@ -727,7 +731,8 @@ namespace AppManager
         }
 
         /// <summary>每个文件/文件夹在真正复制前选盘；磁盘满换盘时也用这个入口，文件夹不会被拆开。</summary>
-        private Func<ImportItem, string> CreateResourceTargetResolver(ImportBatch batch, List<string> roots, CancellationToken cancel)
+        private Func<ImportItem, string> CreateResourceTargetResolver(ImportBatch batch, List<string> roots, CancellationToken cancel,
+            Func<string, bool> registered)
         {
             Dictionary<ImportItem, HashSet<string>> triedByItem = new Dictionary<ImportItem, HashSet<string>>();
             HashSet<string> reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -749,6 +754,11 @@ namespace AppManager
                     root = ResourceStore.ChooseRoot(roots, item.Source, item.Folder, batch.Category,
                         batch.Operation, long.MaxValue, tried, out dir, out error);
 
+                if (batch.SameVolumeMoveOnly && (root == null || !FileImport.SameVolume(item.Source, dir)))
+                {
+                    item.Error = "同盘存储位置不可用，未移动原件。请检查存储位置，或复制文件后粘贴到「证件」。";
+                    return null;
+                }
                 if (root == null)
                 {
                     if (!item.SizeKnown)
@@ -775,8 +785,11 @@ namespace AppManager
                 string name = Path.GetFileName(item.Source.TrimEnd('\\', '/'));
                 string target = Path.Combine(dir, name);
                 int suffix = 1;
-                while (reserved.Contains(target) || File.Exists(target) || Directory.Exists(target))
+                while (reserved.Contains(target) || File.Exists(target) || Directory.Exists(target) || (registered != null && registered(target)))
+                {
+                    cancel.ThrowIfCancellationRequested();
                     target = Path.Combine(dir, Path.GetFileNameWithoutExtension(name) + "_" + suffix++ + Path.GetExtension(name));
+                }
                 reserved.Add(target);
                 item.Error = null;
                 return target;
@@ -784,12 +797,25 @@ namespace AppManager
         }
 
         /// <summary>在导入队列（后台线程）中执行已生成的批次：预留目标名、复制/移动、提交入库，结束后回到界面线程收尾。</summary>
-        private void RunPreparedImport(ImportBatch batch, List<string> resourceRoots, Action<ImportBatch> completed, CancellationToken cancel)
+        private void RunPreparedImport(ImportBatch batch, List<string> resourceRoots, Action<ImportBatch> completed, CancellationToken cancel,
+            string databaseFile, List<AddedEntry> snapshot)
         {
+            Sqlite db = null;
             try
             {
+                Func<string, bool> registered = null;
+                if (batch.Resource && batch.Category == "证件")
+                {
+                    // 失效记录仍拥有旧路径和集合关系。查实际目标路径，不把历史来源当作占用。
+                    if (databaseFile != null)
+                    {
+                        db = new Sqlite(databaseFile, true);
+                        registered = path => db.Scalar("SELECT 1 FROM added_items WHERE path_key=? LIMIT 1", path.ToUpperInvariant()) != null;
+                    }
+                    else registered = new HashSet<string>(snapshot.Select(e => e.Path), StringComparer.OrdinalIgnoreCase).Contains;
+                }
                 if (batch.Resource)
-                    batch.ResolveTarget = CreateResourceTargetResolver(batch, resourceRoots, cancel);
+                    batch.ResolveTarget = CreateResourceTargetResolver(batch, resourceRoots, cancel, registered);
                 // 文件名在串行任务开始时预留，避免排队任务使用过期的同名判断。
                 HashSet<string> reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (ImportItem item in batch.Items.Where(i => i.State != FileImport.Failed && i.State != FileImport.Skipped && !i.Reference
@@ -813,6 +839,8 @@ namespace AppManager
             }
             finally
             {
+                if (db != null) db.Dispose();
+                batch.ResolveTarget = null;
                 RunOnUi(delegate
                 {
                     if (completed != null) completed(batch);
@@ -842,7 +870,14 @@ namespace AppManager
                 batch.Error = "入库目标的文件类型不符合目标分类。";
                 return false;
             }
-            Dictionary<string, List<AddedEntry>> knownTargets = AddedIndexLookups(committed.Select(i => i.Target));
+            bool credentials = batch.Resource && batch.Category == "证件";
+            Dictionary<string, List<AddedEntry>> knownTargets = credentials ? config.AddedItems.LookupMany(committed.Select(i => i.Target))
+                : AddedIndexLookups(committed.Select(i => i.Target));
+            if (credentials && committed.Any(i => !i.Reference && i.State == FileImport.Copied && knownTargets[i.Target].Count > 0))
+            {
+                batch.Error = "证件目标已被登记，请重新导入。";
+                return false;
+            }
             foreach (ImportItem item in committed)
             {
                 if (!batch.PreserveCategoryExclusions

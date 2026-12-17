@@ -937,7 +937,15 @@ namespace AppManager
 
             grid = new AppGridControl();
             dragGhost = new DragGhostController(this);
-            grid.LaunchRequested += OnLaunch;
+            grid.LaunchRequested += delegate(AppInfo app)
+            {
+                if (currentCategory == "证件" && contentMode == SidebarControl.ContentMode.Website)
+                {
+                    List<AppInfo> selection = grid.SelectedApps;
+                    if (selection.Count > 1 && selection.Contains(app) && TryOpenSelectedDocuments(selection, app, true)) return;
+                }
+                OnLaunch(app);
+            };
             grid.TryOpenSelection = delegate(List<AppInfo> items) { return TryOpenSelectedDocuments(items, items[0], true); };
             grid.MenuRequested += OnContextMenu;
             grid.RenameRequested += RenameAddedEntry;
@@ -1083,7 +1091,7 @@ namespace AppManager
             miniMusic.ExpandRequested += ExpandMiniMusicPlayer;
             Controls.Add(miniMusic);
 
-            countLabel = new Label();
+            countLabel = new SingleLineLabel();
             countLabel.AutoSize = false;
             countLabel.BackColor = Color.Transparent;
             countLabel.Font = Theme.CaptionFont;
@@ -1296,9 +1304,11 @@ namespace AppManager
             minBtn.Location = new Point(maxBtn.Left - minBtn.Width, (row1 - minBtn.Height) / 2);
             settingsBtn.Location = new Point(minBtn.Left - settingsBtn.Width, (row1 - settingsBtn.Height) / 2);
             SyncMaximizeButton();
-            // 计数和扫描提示独占标题旁的一行，避开顶边缩放区；位数变化不再挤压播放器或触发整窗排版。
-            countLabel.SetBounds(sb + Dpi(16 + 84), Dpi(8), Dpi(240), row1 - Dpi(16));
-            countLabel.Visible = !settingsOpen && !OverlayPageOpen;
+            // 高缩放下工作区可能小于最小窗口。透明计数区也会拦截点击，右缘必须让开设置按钮。
+            int countLeft = sb + Dpi(16 + 84);
+            int countWidth = Math.Max(0, Math.Min(Dpi(240), settingsBtn.Left - Dpi(8) - countLeft));
+            countLabel.SetBounds(countLeft, Dpi(8), countWidth, row1 - Dpi(16));
+            countLabel.Visible = !settingsOpen && !OverlayPageOpen && countWidth > 0;
 
             // 行2（工具行）：搜索靠左；操作按钮自右缘向左排布，与行1右缘对齐
             search.Location = new Point(sb + Dpi(16), row1 + (row2 - Dpi(34)) / 2);
@@ -1316,10 +1326,13 @@ namespace AppManager
             int contentWidth = Math.Max(0, ClientSize.Width - sb);
             int miniMin = Dpi(190);
             int miniRight = viewToggle.Left - Dpi(12);
-            int searchAvailable = miniRight - Dpi(12) - miniMin - search.Left;
-            // 搜索框通常取内容宽的 26%（200~480），窄窗可收至 160，给播放按钮留出空间。
+            int room = Math.Max(0, miniRight - search.Left);
+            int withPlayer = room - Dpi(12) - miniMin;
+            // 搜索框与播放器共用开关左边的空间。放不下两者时收起播放器，搜索框仍不能盖住开关。
             int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), (int)(contentWidth * 0.26)));
-            search.Size = new Size(Math.Min(searchWidth, Math.Max(Dpi(160), searchAvailable)), Dpi(34));
+            searchWidth = Math.Min(searchWidth, withPlayer >= Dpi(160) ? withPlayer : room);
+            search.Size = new Size(searchWidth, Dpi(34));
+            search.Visible = !settingsOpen && !OverlayPageOpen && searchWidth >= Dpi(80);
             int miniLeft = search.Right + Dpi(12);
             int miniWidth = Math.Min(Dpi(960), Math.Max(0, miniRight - miniLeft));
             miniMusic.Location = new Point(miniLeft, row1 + (row2 - Dpi(34)) / 2);
@@ -4662,22 +4675,29 @@ namespace AppManager
         {
             if (contentMode != SidebarControl.ContentMode.Website || !IsLocalViewerFile(first) || !first.IsFile) return false;
             bool text = MediaRules.IsText(first.TargetPath);
-            if (!text && !MediaRules.IsPdf(first.TargetPath)) return false;
+            bool image = !text && (MediaRules.IsPdf(first.TargetPath)
+                || (currentCategory == "证件" && MediaRules.IsImage(first.TargetPath)));
+            bool video = !text && !image && MediaRules.IsVideo(first.TargetPath);
+            if (!text && !image && !video) return false;
             FlushPendingSearch();
             List<string> selected = new List<string>();
             int skipped = 0;
             foreach (AppInfo item in apps)
             {
                 bool embedded = IsEmbeddedViewerItem(item);
-                if (embedded && (text ? MediaRules.IsText(item.TargetPath) : MediaRules.IsImageDocument(item.TargetPath)))
+                bool matches = video ? MediaRules.IsVideo(item.TargetPath)
+                    : text ? MediaRules.IsText(item.TargetPath)
+                    : MediaRules.IsImageDocument(item.TargetPath);
+                if (embedded && matches)
                     selected.Add(item.TargetPath);
                 else if (keyboard || embedded) skipped++;
             }
-            if (text) OpenTextSequence(first, selected);
+            if (video) OpenVideoSequence(first, selected);
+            else if (text) OpenTextSequence(first, selected);
             else OpenImageSequence(first, selected);
             if (skipped > 0)
                 importTip.Show("另有 " + skipped + " 个项目使用其他查看器，请单独打开。",
-                    text ? (Control)textViewer : imageViewer, Dpi(16), Dpi(44), 5000);
+                    video ? (Control)videoPlayer : text ? (Control)textViewer : imageViewer, Dpi(16), Dpi(44), 5000);
             return true;
         }
 
@@ -4778,10 +4798,21 @@ namespace AppManager
         /// <summary>双击视频：在当前列表的视频序列中打开内置播放器。</summary>
         private void ShowVideoPlayer(AppInfo app)
         {
+            OpenVideoSequence(app, null);
+        }
+
+        /// <summary>
+        /// 打开内置播放器：selected 非空时只在该多选序列内浏览，否则用当前页全部视频
+        /// （单开一项或双击时保持原有整页切换行为）。
+        /// </summary>
+        private void OpenVideoSequence(AppInfo app, List<string> selected)
+        {
             FlushPendingSearch();
             miniMusicLoadGeneration++;   // 作废旧迷你列表查询，防止回调开播音乐并关闭视频
             // 当前文件由 OnLaunch 和播放器各自校验；其它条目不在 UI 线程逐个探测，慢速网络路径也不能卡住打开
-            List<string> vids = MediaSequence(MediaRules.IsVideo, false);
+            List<string> vids = selected != null && selected.Count > 0
+                ? new List<string>(selected)
+                : MediaSequence(MediaRules.IsVideo, false);
             int idx = vids.FindIndex(delegate(string p) { return string.Equals(p, app.TargetPath, StringComparison.OrdinalIgnoreCase); });
             if (idx < 0)
             {
@@ -5222,6 +5253,7 @@ namespace AppManager
             prePlayerBounds = Bounds;
             prePlayerMaximized = IsFormMaximized;
             playerFullscreen = true;
+            videoPlayer.Fullscreen = true;   // 先切模式：随后改尺寸时按全屏布局计算画面区
             formMaximized = false;
             WindowState = FormWindowState.Normal;
             Bounds = Screen.FromControl(this).Bounds;
@@ -5233,6 +5265,7 @@ namespace AppManager
         private void ExitVideoFullscreen()
         {
             playerFullscreen = false;
+            videoPlayer.Fullscreen = false;
             WindowState = FormWindowState.Normal;
             formMaximized = prePlayerMaximized;
             Bounds = prePlayerBounds;
@@ -6341,7 +6374,9 @@ namespace AppManager
             ImportDuplicateDecision duplicateDecision = PrecheckImportDuplicates(paths, category, resource,
                 resource ? "添加文件" : "添加软件");
             if (duplicateDecision == null) { ShowNotice("已取消本次导入，源文件未改动。"); return; }
-            QueueImport(paths, crossVolume ? ImportOperation.Copy : ImportOperation.Move, category, collectionKey, resource, 0,
+            ImportOperation operation = crossVolume ? ImportOperation.Copy
+                : resource && category == "证件" ? ImportOperation.Auto : ImportOperation.Move;
+            QueueImport(paths, operation, category, collectionKey, resource, 0,
                 duplicateDecision: duplicateDecision, promptDuplicates: true);
         }
 

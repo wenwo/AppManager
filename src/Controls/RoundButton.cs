@@ -54,6 +54,13 @@ namespace AppManager.Controls
         [Category("外观")]
         public UiIconKind? Icon { get { return _icon; } set { _icon = value; Invalidate(); } }
 
+        protected override void OnClick(EventArgs e)
+        {
+            MouseEventArgs mouse = e as MouseEventArgs;
+            if (mouse != null && mouse.Button != MouseButtons.Left) return;
+            base.OnClick(e);
+        }
+
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e)

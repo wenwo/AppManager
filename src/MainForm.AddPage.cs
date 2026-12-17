@@ -17,7 +17,8 @@ namespace AppManager
             string category = currentCategory;
             string collectionKey = ActiveCollectionKey;   // 集合视图内：入库后自动加入集合
             string typeName = MediaRules.ResourceCategoryTypeName(category);
-            OpenAddPage(new MediaAddPage("添加" + typeName + "到「" + category + "」", typeName,
+            string title = category == "证件" ? "添加证件" : "添加" + typeName + "到「" + category + "」";
+            OpenAddPage(new MediaAddPage(title, typeName,
                 MediaRules.ResourceCategoryExt(category) ?? new string[0], null),
                 delegate(List<string> picked, List<AppInfo> apps) { AddPaths(picked.ToArray(), category, collectionKey); });
         }

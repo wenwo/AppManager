@@ -6,6 +6,16 @@ using AppManager;
 
 namespace AppManager.Controls
 {
+    /// <summary>搜索占位文案和顶栏计数固定单行居中，避免原生 Label 折行后首行贴到上沿。</summary>
+    internal sealed class SingleLineLabel : Label
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.Left
+                | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
     /// <summary>
     /// 搜索框：中性灰圆角底 + 放大镜图标 + 占位文本；内嵌无框 TextBox 复用输入能力。
     /// 有输入时在尾部显示一键清空按钮。
@@ -13,7 +23,7 @@ namespace AppManager.Controls
     public class SearchField : UserControl
     {
         private readonly TextBox box = new TextBox();
-        private readonly Label placeholderLabel = new PlaceholderLabel();
+        private readonly Label placeholderLabel = new SingleLineLabel();
         private readonly ClearButton clearButton = new ClearButton();
         private string placeholder = "搜索应用…";
 
@@ -42,7 +52,7 @@ namespace AppManager.Controls
             placeholderLabel.BackColor = Color.Transparent;
             placeholderLabel.ForeColor = Theme.TextSecondary;
             placeholderLabel.Font = box.Font;
-            // 显式关闭自动尺寸：占位文案须撑满输入框高度，才能在 PlaceholderLabel 中垂直居中。
+            // 显式关闭自动尺寸：占位文案须撑满输入框高度，才能垂直居中。
             placeholderLabel.AutoSize = false;
             placeholderLabel.Text = placeholder;
             placeholderLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -126,21 +136,6 @@ namespace AppManager.Controls
             // 放大镜在输入框左边留出的图标区里（见 OnResize），位置和大小都随 DPI 换算
             Rectangle iconArea = new Rectangle(DpiHelper.Scale(6, dpi), 0, DpiHelper.Scale(20, dpi), Height);
             Draw.DrawIcon(g, UiIconKind.Search, iconArea, Theme.IconColor, dpi);
-        }
-
-        /// <summary>
-        /// 占位文案：固定单行绘制，放不下时尾部省略。
-        /// 原生 Label 总是按词折行，搜索框较窄时长文案会折成两行，第二行被隐藏、首行被挤到上沿。
-        /// </summary>
-        private sealed class PlaceholderLabel : Label
-        {
-            private const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter
-                | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, Flags);
-            }
         }
 
         private sealed class ClearButton : Control

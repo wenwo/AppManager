@@ -1503,25 +1503,38 @@ namespace AppManager
 
         private bool SaveToLocked(string filePath)
         {
+            string tmp = null;
             try
             {
                 string dir = Path.GetDirectoryName(filePath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string tmp = filePath + ".tmp";
+                // 临时文件用同目录唯一名并以 CreateNew 独占创建：不能覆盖用户或别的程序已有的同名旁文件。
+                tmp = UniqueSibling(filePath, ".tmp");
                 XmlWriterSettings s = new XmlWriterSettings();
                 s.Indent = true;
                 s.Encoding = new System.Text.UTF8Encoding(false);
-                using (XmlWriter w = XmlWriter.Create(tmp, s))
+                using (FileStream stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (XmlWriter w = XmlWriter.Create(stream, s))
                 {
                     WriteXml(w);
                 }
                 ReplaceAtomic(tmp, filePath);
+                tmp = null;   // 已被移动到目标位置，不再需要清理
                 return true;
             }
             catch (Exception ex)
             {
                 Paths.LogError(new IOException("配置保存失败: " + filePath, ex));
                 return false;
+            }
+            finally
+            {
+                // 只清理本次创建、还没换上去的临时文件
+                if (tmp != null)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); }
+                    catch (Exception ex) { Paths.LogError(new IOException("清理保存临时文件失败: " + tmp, ex)); }
+                }
             }
         }
 
@@ -1683,6 +1696,15 @@ namespace AppManager
             return string.Empty;
         }
 
+        /// <summary>在目标同目录生成一个本次独有的旁文件路径（不预先创建，调用方用 CreateNew 或 Move 占位）。</summary>
+        private static string UniqueSibling(string target, string suffix)
+        {
+            string dir = Path.GetDirectoryName(target);
+            string name = Path.GetFileName(target);
+            return Path.Combine(string.IsNullOrEmpty(dir) ? "." : dir,
+                "." + name + "." + Guid.NewGuid().ToString("N") + suffix);
+        }
+
         private static void ReplaceAtomic(string tmp, string target)
         {
             if (!File.Exists(target))
@@ -1697,19 +1719,20 @@ namespace AppManager
             }
             catch { }
 
-            string previous = target + ".previous";
-            if (File.Exists(previous)) File.Delete(previous);
+            // File.Replace 不可用时的退路：目标先移到本次独有的备份名，不会动到别人的同名文件。
+            string previous = UniqueSibling(target, ".previous");
             File.Move(target, previous);
             try
             {
                 File.Move(tmp, target);
-                File.Delete(previous);
             }
             catch
             {
                 if (!File.Exists(target) && File.Exists(previous)) File.Move(previous, target);
                 throw;
             }
+            try { File.Delete(previous); }
+            catch (Exception ex) { Paths.LogError(new IOException("清理保存备份失败: " + previous, ex)); }
         }
 
         /// <summary>导出为备份包（.ambak，仅记录与设置，不含物理文件）。</summary>

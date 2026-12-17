@@ -101,8 +101,11 @@ namespace AppManager
             if (panel == null || panel.Busy || DesktopWorkBlocked(panel) || !config.DesktopBackup.Contains(e)) return;
             long revision = config.DatabaseRevision;
             int count = config.DesktopBackup.Count;
-            if (!ConfirmDialog.Show("还原条目", "还原「" + DesktopBackupListControl.DisplayName(e) + "」？\n" +
-                (e.IsCopy ? "原件相同时仅将备份副本放入回收站；原件缺失则移回，内容不同时保留副本。" : "会把收纳的条目移回桌面。"), "还原", "取消")) return;
+            bool unknown = string.IsNullOrEmpty(e.OriginalPath);
+            string detail = unknown ? "原位置未知。将移到你的个人桌面，同名时自动改名，不覆盖已有文件。"
+                : e.IsCopy ? "原件相同时仅将备份副本放入回收站；原件缺失则移回，内容不同时保留副本。" : "将移回：" + e.OriginalPath;
+            if (!ConfirmDialog.Show("还原条目", "还原「" + DesktopBackupListControl.DisplayName(e) + "」？\n" + detail,
+                unknown ? "移到个人桌面" : "还原", "取消")) return;
             if (!BeginDesktopPanelWork(panel, revision, count)) return;
             panel.SetStatus("正在还原条目…", false);
             AppConfig cfg = config;
@@ -117,7 +120,7 @@ namespace AppManager
                 AppConfig.BeginSaveBatch();
                 try
                 {
-                    restored = worker.RestoreOne(e);
+                    restored = unknown ? worker.RestoreUnknownToPersonalDesktop(e) : worker.RestoreOne(e);
                     if (!restored) restoreError = worker.LastRestoreError;
                     if (restored && !worker.RemoveEntry(e, out error))
                         error = "文件已还原，但清单记录未能保存：" + (error ?? cfg.DatabaseError);
@@ -187,9 +190,15 @@ namespace AppManager
             if (panel == null || panel.Busy || DesktopWorkBlocked(panel) || config.DesktopBackup.Count == 0) return;
             long revision = config.DatabaseRevision;
             int total = config.DesktopBackup.Count;
-            if (!ConfirmDialog.Show("全部还原", "还原清单中的 " + total + " 项？\n搬家项移回桌面；副本项核对原件后清理，原件缺失则移回。内容不同时保留副本和记录。", "全部还原", "取消")) return;
+            int unknown = 0;
+            foreach (DesktopBackupEntry entry in config.DesktopBackup)
+                if (entry == null || string.IsNullOrEmpty(entry.OriginalPath)) unknown++;
+            int planned = total - unknown;
+            if (planned == 0) { panel.SetStatus("原位置未知，请逐项确认后移到个人桌面。", true); return; }
+            string skipped = unknown == 0 ? "" : "\n另有 " + unknown + " 项原位置未知，将跳过，请逐项还原。";
+            if (!ConfirmDialog.Show("全部还原", "还原清单中的 " + planned + " 项？\n搬家项移回原位置（可能包括公共桌面）；副本项核对原件后清理，原件缺失则移回。内容不同时保留副本和记录。" + skipped, "全部还原", "取消")) return;
             if (!BeginDesktopPanelWork(panel, revision, total)) return;
-            panel.SetStatus("正在还原 " + total + " 项…", false);
+            panel.SetStatus("正在还原 " + planned + " 项…", false);
             AppConfig cfg = config;
             DesktopOrganizer worker = organizer;
             ThreadPool.QueueUserWorkItem(delegate
@@ -210,7 +219,8 @@ namespace AppManager
                     if (failure != null)
                         MessageDialog.Show(this, "还原失败：" + failure.Message, "全部还原", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     else if (saveError == null)
-                        panel.SetStatus("已处理 " + n + " 项。" + (n < total ? "未还原的记录已保留，可重试。" : ""), n < total);
+                        panel.SetStatus("已处理 " + n + " 项。" + (n < planned ? "未还原的记录已保留。" : "")
+                            + (unknown > 0 ? unknown + " 项原位置未知，请逐项还原。" : ""), n < total);
                 });
             });
         }

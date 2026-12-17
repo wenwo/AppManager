@@ -137,6 +137,9 @@ namespace AppManager
                 string note = (anyKeepable ? "勾选的项目会再添加一份；没勾选的跳过或复用库里已有的那份，" : "这些项目会跳过或复用库里已有的那份，")
                     + "它们的原文件不会被删除。\n文件夹只比对路径，不检查里面的内容。"
                     + (report.Findings.Count > rows.Count ? "这里只列出前 " + rows.Count + " 项，其余按默认方式处理。" : string.Empty);
+                if (report.MoveKeptCredentials && anyKeepable)
+                    note = "勾选「仍然添加」会移入资源库，成功后原位置不再保留文件。未勾选的重复件保留原件。\n文件夹只比对路径。"
+                        + (report.Findings.Count > rows.Count ? "只列出前 " + rows.Count + " 项，其余按默认方式处理。" : string.Empty);
                 Label noteLabel = AddLabel(note, Theme.CaptionFont, Theme.TextSecondary, new Rectangle(Pad, 470, inner, 38));
                 noteLabel.AutoEllipsis = false;
 

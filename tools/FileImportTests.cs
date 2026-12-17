@@ -1138,6 +1138,145 @@ namespace AppManager
                     Check(nested.BatchPathOverlap == 1 && nested.SameCategoryContent == 0,
                         "nested selection was inspected as a separate content item");
                 });
+                Test("credential precheck ignores rejected files before comparing mixed selections", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "wrong.bat", "scan.PDF", "copy.ofd");
+                    string[] paths = batch.Items.Select(i => i.Source).ToArray();
+                    foreach (string path in paths) File.WriteAllText(path, "same sample");
+                    ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(paths, "证件", true,
+                        new ImportDuplicateContext(), CancellationToken.None);
+                    Check(report.BatchContentDuplicate == 1 && report.Findings.Single().Source == paths[2]
+                        && report.Findings.Single().MatchPath == paths[1], "invalid file displaced the first valid credential");
+                    batch.Resource = true; batch.Category = "证件";
+                    batch.Items[0].State = FileImport.Skipped;
+                    Check(ImportDuplicateInspector.InspectAndApply(batch, paths, "证件", true,
+                        new ImportDuplicateContext { Decision = ImportDuplicateDecision.FromReport(report) }, CancellationToken.None), "cancelled");
+                    Run(batch);
+                    Check(batch.Items[1].State == FileImport.Copied && batch.Items[2].State == FileImport.Skipped
+                        && paths.All(File.Exists), "mixed credential import lost the valid file or a source");
+                });
+                Test("credential origin reuse requires matching content and a final hash check", delegate
+                {
+                    ImportBatch fixture = Batch(ImportOperation.Copy, "scan.pdf", "stored.pdf");
+                    string source = fixture.Items[0].Source, stored = fixture.Items[1].Source;
+                    string store = Path.GetDirectoryName(fixture.Items[0].Target);
+                    File.WriteAllText(source, "new scan"); File.WriteAllText(stored, "old scan");
+                    DateTime storedTime = File.GetLastWriteTimeUtc(stored);
+                    ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = new[] {
+                        new AddedEntry { Path = stored, OriginPath = source, Category = "证件", IsResource = true } } };
+                    Func<List<string>, Dictionary<string, string>> lookup = delegate { return new Dictionary<string, string> { { source, stored } }; };
+                    using (MainForm form = new MainForm(new AppConfig { ResourceStorePath = store, ManageRootPath = store }))
+                    {
+                        ImportBatch prepared = (ImportBatch)typeof(MainForm).GetMethod("PrepareImportBatchMultiStore",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(form,
+                            new object[] { new[] { source }, ImportOperation.Copy, "证件", null, true, (uint)0, store, store,
+                                lookup, new Func<string, bool>(delegate { return false; }), new List<string> { store } });
+                        Check(!prepared.Items.Single().Reference && prepared.Items[0].Source == source, "old version substituted during preparation");
+                    }
+                    Check(!ImportDuplicateInspector.InspectPaths(new[] { source }, "证件", true, context, CancellationToken.None).NeedsPrompt,
+                        "different contents at an old origin treated as a duplicate");
+                    Check(ImportDuplicateInspector.InspectPaths(new[] { stored }, "证件", true, context, CancellationToken.None).ExistingPathCurrent == 1,
+                        "direct path reuse missing");
+                    File.WriteAllText(stored, "new scan");
+                    File.SetLastWriteTimeUtc(stored, storedTime);
+                    fixture.Items.RemoveAt(1); fixture.Resource = true; fixture.Category = "证件";
+                    Check(ImportDuplicateInspector.InspectAndApply(fixture, new[] { source }, "证件", true, context, CancellationToken.None)
+                        && fixture.Items[0].Reference && fixture.Items[0].Source == stored && !string.IsNullOrEmpty(fixture.Items[0].ExpectedHash),
+                        "matching credentials were not reused with a hash");
+                    File.WriteAllText(stored, "another scan"); Run(fixture);
+                    Check(fixture.Items[0].State == FileImport.Failed && File.ReadAllText(source) == "new scan"
+                        && File.ReadAllText(stored) == "another scan", "changed target linked or overwritten");
+                });
+                Test("credential selection including the stored file can still reuse it", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "scan.pdf", "stored.pdf");
+                    string[] paths = batch.Items.Select(i => i.Source).ToArray();
+                    File.WriteAllText(paths[1], File.ReadAllText(paths[0]));
+                    ImportDuplicateContext context = new ImportDuplicateContext { MemoryEntries = new[] {
+                        new AddedEntry { Path = paths[1], OriginPath = paths[0], Category = "证件", IsResource = true } } };
+                    ImportDuplicateReport report = ImportDuplicateInspector.InspectPaths(paths, "证件", true, context, CancellationToken.None);
+                    Check(report.ExistingPathCurrent == 1 && report.SameCategoryContent == 1, "stored selection displaced the matching candidate");
+                });
+                Test("credential final check reconsiders changed first file even with identical size and timestamp", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "first.pdf", "second.pdf");
+                    batch.Resource = true; batch.Category = "证件";
+                    string[] paths = batch.Items.Select(i => i.Source).ToArray();
+                    foreach (string path in paths) File.WriteAllText(path, "old");
+                    DateTime time = File.GetLastWriteTimeUtc(paths[0]);
+                    ImportDuplicateContext context = new ImportDuplicateContext();
+                    context.Decision = ImportDuplicateDecision.FromReport(ImportDuplicateInspector.InspectPaths(paths, "证件", true, context, CancellationToken.None));
+                    Check(context.Decision.SkipSources.Contains(paths[1]), "precheck did not identify duplicate");
+                    File.WriteAllText(paths[0], "new"); File.SetLastWriteTimeUtc(paths[0], time);
+                    Check(ImportDuplicateInspector.InspectAndApply(batch, paths, "证件", true, context, CancellationToken.None), "cancelled");
+                    Run(batch);
+                    Check(batch.Items.All(i => i.State == FileImport.Copied) && File.ReadAllText(batch.Items[0].Target) == "new"
+                        && File.ReadAllText(batch.Items[1].Target) == "old" && paths.All(File.Exists), "changed batch lost a version");
+                });
+                Test("credential move preserves a reviewed duplicate if either side becomes different", delegate
+                {
+                    foreach (bool inLibrary in new[] { false, true })
+                    {
+                        ImportBatch batch = Batch(ImportOperation.Move, "first.pdf", "second.pdf");
+                        batch.Resource = true; batch.Category = "证件";
+                        string a = batch.Items[0].Source, b = batch.Items[1].Source;
+                        File.WriteAllText(a, "old"); File.WriteAllText(b, "old");
+                        ImportDuplicateContext context = new ImportDuplicateContext();
+                        if (inLibrary)
+                        {
+                            batch.Items.RemoveAt(0);
+                            context.MemoryEntries = new[] { new AddedEntry { Path = a, Category = "证件", IsResource = true } };
+                        }
+                        string[] paths = batch.Items.Select(i => i.Source).ToArray();
+                        ImportDuplicateReport first = ImportDuplicateInspector.InspectPaths(paths, "证件", true, context, CancellationToken.None);
+                        Check(first.DuplicateCount == 1, "expected duplicate");
+                        context.Decision = ImportDuplicateDecision.FromReport(first);
+                        File.WriteAllText(a, "changed");
+                        Check(ImportDuplicateInspector.InspectAndApply(batch, paths, "证件", true, context, CancellationToken.None), "inspection");
+                        Run(batch);
+                        Check(File.Exists(b) && File.ReadAllText(b) == "old" && batch.Items.Last().State == FileImport.Skipped
+                            && batch.Items.Last().Error.Contains("重新"), "previously skipped credential moved without approval");
+                    }
+                });
+                Test("credential duplicate changed during the last prompt is not silently skipped", delegate
+                {
+                    ImportBatch batch = Batch(ImportOperation.Copy, "a.pdf", "b.pdf");
+                    batch.Resource = true; batch.Category = "证件";
+                    string[] paths = batch.Items.Select(i => i.Source).ToArray();
+                    foreach (string path in paths) File.WriteAllText(path, "old");
+                    ImportDuplicateContext context = new ImportDuplicateContext { Confirm = delegate
+                    {
+                        File.WriteAllText(paths[1], "new"); return new string[0];
+                    } };
+                    Check(ImportDuplicateInspector.InspectAndApply(batch, paths, "证件", true, context, CancellationToken.None), "inspection");
+                    Run(batch);
+                    Check(batch.Items[1].State == FileImport.Failed && batch.Items[1].Error.Contains("重新")
+                        && File.ReadAllText(paths[1]) == "new", "change during confirmation went unnoticed");
+                });
+                Test("credential origin is checked on disk despite a stale catalog length", delegate
+                {
+                    ImportBatch fixture = Batch(ImportOperation.Copy, "scan.pdf", "old.pdf");
+                    string source = fixture.Items[0].Source, stored = fixture.Items[1].Source;
+                    AppConfig config = ConfigDatabase.Load(Path.Combine(Path.GetDirectoryName(fixture.JournalDirectory), "config.xml"));
+                    config.AddedItems.Add(new AddedEntry { Path = stored, OriginPath = source, Category = "证件", IsResource = true });
+                    Check(config.Save(), "credential fixture save failed");
+                    config.Database.PublishCatalog(config, new List<AppInfo> { new AppInfo { Key = "add:" + stored, TargetPath = stored,
+                        Category = "证件", Name = "old.pdf", IsFile = true, Source = "Added" } });
+                    using (Sqlite db = new Sqlite(config.Database.FilePath, false))
+                    {
+                        db.Execute("UPDATE catalog SET size=?", new FileInfo(stored).Length);
+                        Check(db.Scalar("SELECT count(*) FROM catalog") == "1", "expected one catalog item");
+                    }
+                    ImportDuplicateContext context = new ImportDuplicateContext { DatabaseFile = config.Database.FilePath };
+                    Check(!ImportDuplicateInspector.InspectPaths(new[] { source }, "证件", true, context, CancellationToken.None).NeedsPrompt, "stale source reused");
+                    File.WriteAllText(stored, File.ReadAllText(source));
+                    Check(ImportDuplicateInspector.InspectPaths(new[] { source }, "证件", true, context, CancellationToken.None).SameCategoryContent == 1,
+                        "old catalog length hid the matching credential");
+                    string other = Path.Combine(Path.GetDirectoryName(source), "other.pdf");
+                    File.Copy(source, other);
+                    Check(ImportDuplicateInspector.InspectPaths(new[] { other }, "证件", true, context, CancellationToken.None).SameCategoryContent == 1,
+                        "old catalog length hid a matching credential with a different origin");
+                });
                 Test("document duplicate filters incompatible origin, content and hard link before reuse", delegate
                 {
                     ImportBatch batch = Batch(ImportOperation.Copy, "incoming.txt");

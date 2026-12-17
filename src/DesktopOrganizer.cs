@@ -168,80 +168,64 @@ namespace AppManager
                     if (!IsShortcutFile(path) || !IsSoftwareShortcut(path)) continue;
                     string dest = null;   // 仅在复制或替换成功后登记，不能回滚未经本次操作的目标。
                     bool sourceRemoved = false;
-                    bool reused = false;
-                    DesktopBackupEntry added = null;
+                    string previousFile = null;
+                    DesktopBackupEntry entry = null;
+                    bool oldCopy = false;
                     try
                     {
                         if (!Directory.Exists(ShortcutDestDir)) Directory.CreateDirectory(ShortcutDestDir);
                         string candidate = Path.Combine(ShortcutDestDir, Path.GetFileName(path));
-                        // 个人与公共桌面的同名入口必须分别保留，不能用同一份备份还原两处。
-                        DesktopBackupEntry previous = cfg.DesktopBackup.Find(delegate(DesktopBackupEntry value)
+                        bool reserved = false;
+                        // _1 等后缀是备份名，实际桌面也可能有这个名字。只复用相同来源和启动目标。
+                        foreach (DesktopBackupEntry existing in cfg.DesktopBackup)
                         {
-                            return value != null && string.Equals(value.CurrentPath, candidate, StringComparison.OrdinalIgnoreCase);
-                        });
-                        if (previous != null && File.Exists(candidate) && IsPublicItem(previous.OriginalPath) == IsPublicItem(path)
-                            && SameShortcutLaunch(candidate, path))
-                        {
-                            reused = TryReplaceShortcut(path, candidate);
+                            if (existing == null) continue;
+                            if (string.Equals(existing.CurrentPath, candidate, StringComparison.OrdinalIgnoreCase))
+                            {
+                                reserved = true;
+                                if (File.Exists(candidate) && !string.IsNullOrEmpty(existing.OriginalPath)
+                                    && existing.OriginalPath.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+                                    throw new IOException("同名收纳记录的原路径无效，请先核对清单。");
+                            }
+                            if (!existing.IsShortcut || existing.IsDir || !string.Equals(existing.OriginalPath, path, StringComparison.OrdinalIgnoreCase)
+                                || !IsManagedBackupPath(existing.CurrentPath) || !IsShortcutFile(existing.CurrentPath)
+                                || !string.Equals(Path.GetDirectoryName(existing.CurrentPath), ShortcutDestDir, StringComparison.OrdinalIgnoreCase)
+                                || !File.Exists(existing.CurrentPath)
+                                || !SameShortcutLaunch(existing.CurrentPath, path)) continue;
+                            entry = existing;
+                            oldCopy = entry.IsCopy;
+                            break;
                         }
-                        if (!reused)
-                        {
-                            if (previous != null || File.Exists(candidate) || Directory.Exists(candidate))
-                                candidate = UniquePath(ShortcutDestDir, Path.GetFileName(path), false, cfg.DesktopBackup);
-                            File.Copy(path, candidate, false);
-                        }
+                        if (entry != null) candidate = entry.CurrentPath;
+                        else if (reserved || File.Exists(candidate) || Directory.Exists(candidate))
+                            candidate = UniquePath(ShortcutDestDir, Path.GetFileName(path), false, cfg.DesktopBackup);
+                        previousFile = InstallShortcut(path, candidate, entry != null);
                         dest = candidate;
                         try { File.Delete(path); sourceRemoved = true; }
                         catch (Exception ex) { Paths.LogError(new IOException("自动收纳已复制但源快捷方式未删除: " + path, ex)); }
 
-                        DesktopBackupEntry entry = reused ? previous : null;
                         if (entry == null)
                         {
-                            entry = new DesktopBackupEntry();
-                            entry.OriginalPath = path;
-                            entry.CurrentPath = dest;
-                            entry.IsShortcut = true;
-                            entry.IsDir = false;
-                            entry.IsCopy = !sourceRemoved;
+                            entry = new DesktopBackupEntry { OriginalPath = path, CurrentPath = dest, IsShortcut = true };
                             cfg.DesktopBackup.Add(entry);
-                            added = entry;
-                            if (!cfg.Save("physical.desktop.autostash"))
-                            {
-                                cfg.DesktopBackup.Remove(entry);
-                                RestoreAutoStashSource(path, dest, sourceRemoved, reused);
-                                failed++;
-                                continue;
-                            }
                         }
-                        else if (entry.IsCopy == sourceRemoved)
-                        {
-                            bool oldCopy = entry.IsCopy;
-                            entry.IsCopy = !sourceRemoved;
-                            if (!cfg.Save("physical.desktop.autostash"))
-                            {
-                                entry.IsCopy = oldCopy;
-                                RestoreAutoStashSource(path, dest, sourceRemoved, reused);
-                                failed++;
-                                continue;
-                            }
-                        }
+                        entry.IsCopy = !sourceRemoved;
+                        if (!cfg.Save("physical.desktop.autostash")) throw new IOException("自动收纳清单保存失败：" + cfg.DatabaseError);
+                        if (previousFile != null) CleanupShortcutTemp(previousFile);
                         moved++;
                     }
                     catch (Exception ex)
                     {
                         Paths.LogError(ex);
                         failed++;
-                        if (added != null) cfg.DesktopBackup.Remove(added);
-                        if (dest != null) RestoreAutoStashSource(path, dest, sourceRemoved, reused);
+                        if (dest == null) continue;
+                        if (previousFile == null) cfg.DesktopBackup.Remove(entry);
+                        else entry.IsCopy = oldCopy;
+                        RestoreAutoStashSource(path, dest, sourceRemoved, previousFile);
                     }
                 }
                 return moved;
             }
-        }
-
-        private static bool IsPublicItem(string path)
-        {
-            return string.Equals(Path.GetDirectoryName(path), NormalizeRoot(PublicDesktop), StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool SameShortcutLaunch(string left, string right)
@@ -251,33 +235,42 @@ namespace AppManager
             return first != null && second != null && Scanner.SameLaunchIdentity(first, second);
         }
 
-        private static bool TryReplaceShortcut(string source, string dest)
+        private static string InstallShortcut(string source, string dest, bool replace)
         {
-            string temp = Path.Combine(Path.GetDirectoryName(dest), "." + Path.GetFileNameWithoutExtension(dest) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            string temp = Path.Combine(Path.GetDirectoryName(dest), "." + Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
                 File.Copy(source, temp, false);
-                if (!SameShortcutLaunch(temp, source)) return false;
-                File.Replace(temp, dest, null, true);
-                return true;
+                if (!SameFileContent(source, temp)) throw new IOException("自动收纳快捷方式校验失败。");
+                // 仅调整收纳副本。只读目标会阻止后续替换和失败时回滚旧版。
+                FileAttributes attributes = File.GetAttributes(temp);
+                if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(temp, attributes & ~FileAttributes.ReadOnly);
+                if (!replace) { File.Move(temp, dest); return null; }
+                string previous = temp + ".old.tmp";
+                File.Replace(temp, dest, previous, true);
+                return previous;
             }
-            catch (Exception ex)
-            {
-                Paths.LogError(new IOException("自动收纳替换同目标快捷方式失败: " + dest, ex));
-                return false;
-            }
-            finally
-            {
-                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-            }
+            finally { CleanupShortcutTemp(temp); }
         }
 
-        private static void RestoreAutoStashSource(string source, string dest, bool sourceRemoved, bool reused)
+        private static void CleanupShortcutTemp(string path)
+        {
+            try { if (File.Exists(path)) DeleteBackupCopy(path); }
+            catch (Exception ex) { Paths.LogError(new IOException("自动收纳临时文件未能清理：" + path, ex)); }
+        }
+
+        private static void RestoreAutoStashSource(string source, string dest, bool sourceRemoved, string previous)
         {
             try
             {
-                if (sourceRemoved && !File.Exists(source) && File.Exists(dest)) File.Copy(dest, source, false);
-                if (!reused && File.Exists(dest)) File.Delete(dest);
+                if (sourceRemoved)
+                {
+                    SuppressAutoStash(source);
+                    File.Copy(dest, source, false);
+                }
+                if (!SameFileContent(source, dest)) throw new IOException("桌面文件已变化，保留收纳副本。");
+                if (previous == null) DeleteBackupCopy(dest);
+                else File.Replace(previous, dest, null, true);
             }
             catch (Exception ex) { Paths.LogError(new IOException("自动收纳失败后恢复源快捷方式失败: " + source, ex)); }
         }
@@ -391,11 +384,10 @@ namespace AppManager
             string desk = UserDesktop;
             if (string.IsNullOrEmpty(desk)) return;
             string lnk = Path.Combine(desk, "应用中心.lnk");
-            for (int i = 1; File.Exists(lnk) || Directory.Exists(lnk); i++)
-            {
-                if (IsSelfShortcut(lnk)) return;
-                lnk = Path.Combine(desk, "应用中心_" + i + ".lnk");
-            }
+            if (File.Exists(lnk) && IsSelfShortcut(lnk)) return;
+            foreach (string other in Directory.EnumerateFiles(desk, "应用中心_*.lnk"))
+                if (IsSelfShortcut(other)) return;
+            if (File.Exists(lnk) || Directory.Exists(lnk)) lnk = UniquePath(desk, "应用中心.lnk", false);
             CreateShortcut(lnk, exePath, "应用中心");
         }
 
@@ -740,6 +732,7 @@ namespace AppManager
                     List<DesktopBackupEntry> snapshot = new List<DesktopBackupEntry>(config.DesktopBackup);
                     foreach (DesktopBackupEntry e in snapshot)
                     {
+                        if (e == null || string.IsNullOrEmpty(e.OriginalPath)) continue;   // 补登项仅允许逐项确认后送到个人桌面
                         if (!RestoreOne(e)) continue;   // 失败项保留，避免丢失还原线索
                         count++;
                         config.DesktopBackup.Remove(e);
@@ -756,6 +749,19 @@ namespace AppManager
                 finally { EndRestore(); }
                 return count;
             }
+        }
+
+        internal bool RestoreUnknownToPersonalDesktop(DesktopBackupEntry entry)
+        {
+            string desk = UserDesktop;
+            if (!string.IsNullOrEmpty(entry.OriginalPath) || string.IsNullOrEmpty(desk) || !IsManagedBackupPath(entry.CurrentPath))
+            {
+                LastRestoreError = "请检查个人桌面和收纳文件的位置。";
+                return false;
+            }
+            // 不回填猜测的路径。还原失败时仍需用户重新确认，且不能把唯一备份当成副本清理。
+            return RestoreOne(new DesktopBackupEntry { CurrentPath = entry.CurrentPath, IsDir = entry.IsDir,
+                OriginalPath = Path.Combine(desk, Path.GetFileName(entry.CurrentPath)), IsShortcut = entry.IsShortcut });
         }
 
         /// <summary>
@@ -1075,7 +1081,7 @@ namespace AppManager
             catch { return new string[0]; }
         }
 
-        /// <summary>优先复用已有记录；否则按「桌面\文件名」推断原路径新建，模式和当前配置一致。</summary>
+        /// <summary>优先复用已有记录；补登项保留未知来源，不能凭同名项推断属于公共桌面。</summary>
         private DesktopBackupEntry MatchOrNew(
             Dictionary<string, DesktopBackupEntry> existing, string path, bool isShortcut, bool isDir)
         {
@@ -1086,11 +1092,6 @@ namespace AppManager
             ne.IsShortcut = isShortcut;
             ne.IsDir = isDir;
             ne.IsCopy = false;   // 补登的历史条目按搬家处理，避免“还原”误删唯一副本
-            // 原路径只能靠猜：公共桌面存在同名项时优先猜公共桌面，否则猜用户桌面
-            string name = Path.GetFileName(path);
-            string userGuess = Path.Combine(UserDesktop, name);
-            string pubGuess = Path.Combine(PublicDesktop, name);
-            ne.OriginalPath = (File.Exists(pubGuess) || Directory.Exists(pubGuess)) ? pubGuess : userGuess;
             return ne;
         }
     }

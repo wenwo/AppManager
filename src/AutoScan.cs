@@ -22,7 +22,7 @@ namespace AppManager
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly Timer _debounce;
         private readonly Timer _poll;
-        private readonly List<string> _newDesktopFiles = new List<string>();
+        private readonly HashSet<string> _newDesktopFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _ignoredDeletions =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly object _ignoreLock = new object();
@@ -150,9 +150,10 @@ namespace AppManager
         {
             bool desktop = IsDesktopWatcher(sender);
             if (desktop && !DesktopOrganizer.IsShortcutFile(e.FullPath)) return;   // 桌面临时下载文件等变化不触发全量重扫
-            if (desktop && IsDesktopShortcut(e.FullPath))
+            bool candidate = desktop && IsDesktopShortcut(e.FullPath);
+            if (candidate)
                 lock (_knownLock) { _knownDesktopShortcuts.Add(e.FullPath); }
-            Post(e.FullPath, true);
+            Post(e.FullPath, candidate);
         }
 
         private void OnChanged(object sender, FileSystemEventArgs e)
@@ -167,15 +168,15 @@ namespace AppManager
             bool oldShortcut = DesktopOrganizer.IsShortcutFile(e.OldFullPath);
             bool newShortcut = DesktopOrganizer.IsShortcutFile(e.FullPath);
             if (desktop && !oldShortcut && !newShortcut) return;
+            bool candidate = desktop && newShortcut && IsDesktopShortcut(e.FullPath);
             bool wasKnown;
             lock (_knownLock)
             {
                 wasKnown = oldShortcut && _knownDesktopShortcuts.Remove(e.OldFullPath);
-                if (newShortcut && IsDesktopShortcut(e.FullPath)) _knownDesktopShortcuts.Add(e.FullPath);
+                if (candidate) _knownDesktopShortcuts.Add(e.FullPath);
             }
             // 重命名一个监听前已存在的桌面快捷方式 ≠ 新出现：不搬运，只触发重扫
-            if (wasKnown) Post(string.Empty, false);
-            else Post(newShortcut ? e.FullPath : string.Empty, newShortcut);
+            Post(e.FullPath, candidate && !wasKnown);
         }
 
         private void OnDeleted(object sender, FileSystemEventArgs e)
@@ -226,10 +227,8 @@ namespace AppManager
             if (_disposed) { return; }
             try
             {
-                if (maybeDesktopShortcut && IsDesktopShortcut(path))
-                {
-                    if (!_newDesktopFiles.Contains(path)) { _newDesktopFiles.Add(path); }
-                }
+                // 监听线程已分类，实际收纳前后台会再次核对。界面线程只负责入队。
+                if (maybeDesktopShortcut) _newDesktopFiles.Add(path);
                 if (_paused) { _dirtyWhilePaused = true; return; }
                 _debounce.Stop();
                 _debounce.Start();

@@ -13,6 +13,7 @@ namespace AppManager.Controls
     internal sealed class DesktopBackupPanel : Control, ISettingsPanel
     {
         private const int ToolbarH = 34;
+        private static readonly Color WarningInk = Color.FromArgb(169, 84, 0);
         private const int Shadow = 8;   // 与设置页约定：左右各多留 8px 放卡片阴影，按钮和文字向内缩进同样距离
         private const int CardTop = 4;     // 设置区卡片上方留白（容纳阴影）
         private const int CardInset = 4;   // 装控件的容器比卡片向内缩的距离（让出卡片的圆角）
@@ -65,7 +66,10 @@ namespace AppManager.Controls
             files.CheckedChanged += delegate { ChangeOptions(); };
             folders.CheckedChanged += delegate { ChangeOptions(); };
             automatic.CheckedChanged += delegate { ChangeOptions(); };
-            autoLabel.Click += delegate { if (automatic.Enabled) automatic.Checked = !automatic.Checked; };
+            autoLabel.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left && automatic.Enabled) automatic.Checked = !automatic.Checked;
+            };
             organize.Click += delegate { if (organize.Enabled && OrganizeRequested != null) OrganizeRequested(); };
             update.Click += delegate { if (update.Enabled && UpdateRequested != null) UpdateRequested(); };
 
@@ -144,7 +148,7 @@ namespace AppManager.Controls
             string blocked = Options.AutoDisabledReason(scan);
             automatic.Enabled = blocked == null;
             reason.Text = blocked ?? (automatic.Checked ? "已开启" : "已关闭");
-            reason.ForeColor = blocked == null ? Theme.TextSecondary : Theme.WarningText;
+            reason.ForeColor = blocked == null ? Theme.TextSecondary : WarningInk;
             shortcuts.Enabled = !shortcuts.Checked || files.Checked || folders.Checked;
             files.Enabled = !files.Checked || shortcuts.Checked || folders.Checked;
             folders.Enabled = !folders.Checked || shortcuts.Checked || files.Checked;
@@ -239,7 +243,7 @@ namespace AppManager.Controls
             Draw.DrawListCard(e.Graphics, SettingsCard(), Dpi(Theme.RadiusCard), 0, Height);
             Rectangle rect = new Rectangle(Dpi(Shadow), organize.Bottom, Math.Max(0, Width - Dpi(Shadow) * 2), Dpi(32));
             bool hasStatus = status.Length > 0;
-            Color color = !hasStatus ? Theme.TextSecondary : statusWarning ? Theme.WarningText : busy ? Theme.AccentText : Theme.SuccessText;
+            Color color = !hasStatus ? Theme.TextSecondary : statusWarning ? WarningInk : busy ? Theme.AccentText : Theme.SuccessText;
             using (SolidBrush brush = new SolidBrush(color))
                 Draw.DrawStringLeft(e.Graphics, hasStatus ? status : "共 " + count + " 项", Theme.CaptionFont, brush, rect);
         }

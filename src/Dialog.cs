@@ -35,6 +35,8 @@ namespace AppManager
 
         private readonly List<MenuItem> items;
         private int hover = -1;
+        private bool enterHeld;
+        private int enterIndex = -1;
         internal bool KeyboardNavigation { get; set; }   // 顶栏的单层菜单启用，级联菜单沿用原有行为
         private const int ItemH = 32;
         private const int PadX = 14;
@@ -227,13 +229,14 @@ namespace AppManager
             if (IsDisposed) return;
             CancelClose();
             int idx = IndexAt(e.Y);
-            if (idx != hover) { hover = idx; Invalidate(); }
+            if (idx != hover) { enterIndex = -1; hover = idx; Invalidate(); }
             UpdateChild(idx);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             if (IsDisposed) return;
+            enterIndex = -1;
             // 子菜单展开时保持父项高亮，避免光标移向子菜单时父项高亮闪断
             hover = (child != null) ? childIndex : -1;
             Invalidate();
@@ -243,7 +246,9 @@ namespace AppManager
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || e.Button != MouseButtons.Left) return;
+            // 回车还没松开时，鼠标也不能提前打开下一层确认框。
+            if (enterHeld) { enterIndex = -1; return; }
             ActivateItem(IndexAt(e.Y));
         }
 
@@ -272,7 +277,7 @@ namespace AppManager
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || e.Button != MouseButtons.Left) return;
             int idx = IndexAt(e.Y);
             if (idx < 0 || idx >= items.Count) return;
             MenuItem it = items[idx];
@@ -284,6 +289,8 @@ namespace AppManager
 
         protected override void OnDeactivate(EventArgs e)
         {
+            enterHeld = false;
+            enterIndex = -1;
             // 子菜单不抢焦点，故只有根菜单会因失焦而需要关闭整条链；
             // suppressDeactivate 期间（子菜单 Show 中）不关闭，避免释放正在显示的窗口。
             if (!isSubmenu && !suppressDeactivate) CloseChain();
@@ -307,6 +314,7 @@ namespace AppManager
             if (keyData == Keys.Escape) { CloseChain(); return true; }
             if (KeyboardNavigation && (keyData == Keys.Down || keyData == Keys.Up))
             {
+                enterIndex = -1;
                 int step = keyData == Keys.Down ? 1 : -1;
                 int index = hover < 0 && step < 0 ? 0 : hover;
                 for (int i = 0; i < items.Count; i++)
@@ -319,12 +327,32 @@ namespace AppManager
                 }
                 return true;
             }
-            if (KeyboardNavigation && keyData == Keys.Enter && hover >= 0)
+            if (KeyboardNavigation && keyData == Keys.Enter)
             {
-                ActivateItem(hover);
+                // 只在首次按下时记住目标，松开才执行，避免长按产生的重复回车落进新打开的确认框。
+                enterHeld = true;
+                if ((msg.LParam.ToInt64() & 0x40000000L) == 0) enterIndex = hover;
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            base.OnKeyUp(e);
+            if (e.KeyCode != Keys.Enter || !enterHeld) return;
+            int index = enterIndex;
+            enterHeld = false;
+            enterIndex = -1;
+            e.Handled = true;
+            if (!IsDisposed && e.Modifiers == Keys.None && index >= 0 && index == hover) ActivateItem(index);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            enterHeld = false;
+            enterIndex = -1;
+            base.OnLostFocus(e);
         }
 
         /// <summary>按当前悬停项联动：父项展开对应子菜单，其余情况收起子菜单。</summary>

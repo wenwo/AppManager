@@ -515,6 +515,8 @@ namespace AppManager
             omitted = 0;
             error = null;
             List<FileInfo> found = new List<FileInfo>();
+            // 证件目录混收照片与文档。超出显示上限后，只保留自然排序最靠前的 max 项。
+            SortedSet<FileInfo> first = null;
             try
             {
                 foreach (FileInfo file in new DirectoryInfo(folder).EnumerateFiles())
@@ -522,13 +524,28 @@ namespace AppManager
                     if (cancelled != null && cancelled()) return found;
                     if ((file.Attributes & FileAttributes.Hidden) != 0) continue;
                     if (!HasExtension(file.Name, extensions)) continue;
-                    found.Add(file);
+                    if (first == null && max > 0 && found.Count == max && extensions == MediaRules.ResourceCategoryExt("证件"))
+                    {
+                        first = new SortedSet<FileInfo>(found, Comparer<FileInfo>.Create(delegate(FileInfo a, FileInfo b)
+                        {
+                            int order = StrCmpLogicalW(a.Name, b.Name);
+                            return order != 0 ? order : string.CompareOrdinal(a.Name, b.Name);
+                        }));
+                        found.Clear();
+                    }
+                    if (first == null) { found.Add(file); continue; }
+                    omitted++;
+                    FileInfo last = first.Max;
+                    if (first.Comparer.Compare(file, last) >= 0) continue;
+                    first.Remove(last);
+                    first.Add(file);
                 }
             }
             catch (IOException ex) { error = ex.Message; }
             catch (UnauthorizedAccessException ex) { error = ex.Message; }
             catch (System.Security.SecurityException ex) { error = ex.Message; }
             catch (ArgumentException ex) { error = ex.Message; }
+            if (first != null) return new List<FileInfo>(first);
             try { found.Sort(delegate(FileInfo a, FileInfo b) { return StrCmpLogicalW(a.Name, b.Name); }); }
             catch (InvalidOperationException) { found.Sort(delegate(FileInfo a, FileInfo b) { return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name); }); }
             if (found.Count > max)
@@ -838,6 +855,7 @@ namespace AppManager
         internal static string DescribeExtensions(string[] extensions)
         {
             if (extensions == null || extensions.Length == 0) return string.Empty;
+            if (extensions == MediaRules.ResourceCategoryExt("证件")) return "JPG、PNG、PDF、OFD 等 " + extensions.Length + " 种";
             if (extensions.Length <= 4) return string.Join(" / ", extensions);
             return string.Join(" / ", extensions, 0, 3) + " 等 " + extensions.Length + " 种";
         }

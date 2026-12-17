@@ -32,6 +32,7 @@ namespace AppManager.Controls
         private const string GlyphLink = "";
 
         private readonly List<DesktopBackupEntry> items = new List<DesktopBackupEntry>();
+        private readonly ThemedToolTip detailTip = new ThemedToolTip();
         private int hoverCard = -1;
         private int selected = -1;
         // 选中行是否画出底色和按钮：用键盘选中时才画；左键点过的行不留底色，只有指针所在的行变浅灰
@@ -49,6 +50,12 @@ namespace AppManager.Controls
         public DesktopBackupListControl()
         {
             BackColor = Theme.Background;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) detailTip.Dispose();
+            base.Dispose(disposing);
         }
 
         private static Font TitleFont { get { return Theme.FontOf(10F); } }
@@ -102,6 +109,7 @@ namespace AppManager.Controls
         /// <summary>名称下面的一行说明：搬家还是副本，后面接原位置。</summary>
         internal static string SummaryText(DesktopBackupEntry entry)
         {
+            if (!entry.IsCopy && string.IsNullOrEmpty(entry.OriginalPath)) return "原位置未知 · 请逐项还原到个人桌面";
             return (entry.IsCopy ? "副本" : "搬家") + " · " + OriginText(entry);
         }
 
@@ -159,6 +167,7 @@ namespace AppManager.Controls
 
         private void UpdateHover()
         {
+            detailTip.SetToolTip(this, string.Empty);
             if (!IsHandleCreated || !Visible || OnScrollBar)
             {
                 hoverCard = -1;
@@ -168,6 +177,21 @@ namespace AppManager.Controls
             Point p = PointToClient(Cursor.Position);
             hoverCard = CardAt(p);
             hoverAction = ActionAt(p, hoverCard);
+            UpdateDetailTip();
+        }
+
+        private void UpdateDetailTip()
+        {
+            string text = string.Empty;
+            if (hoverCard >= 0 && hoverAction < 0 && !busy)
+            {
+                DesktopBackupEntry entry = items[hoverCard];
+                int room = ActionBounds(hoverCard, 0).Left - Dpi(16) - (CardBounds(hoverCard).Left + Dpi(16) + Dpi(IconTile) + Dpi(14));
+                string title = DisplayName(entry), summary = SummaryText(entry);
+                if (TextRenderer.MeasureText(title, TitleFont).Width > room || TextRenderer.MeasureText(summary, Theme.CaptionFont).Width > room)
+                    text = title + Environment.NewLine + summary;
+            }
+            detailTip.SetToolTip(this, text);
         }
 
         protected override void OnScrolled()
@@ -298,6 +322,7 @@ namespace AppManager.Controls
             if (card == hoverCard && action == hoverAction) return;
             hoverCard = card;
             hoverAction = action;
+            UpdateDetailTip();
             Invalidate();
         }
 
@@ -307,6 +332,7 @@ namespace AppManager.Controls
             {
                 hoverCard = -1;
                 hoverAction = -1;
+                detailTip.SetToolTip(this, string.Empty);
                 Invalidate();
             }
             base.OnMouseLeave(e);
