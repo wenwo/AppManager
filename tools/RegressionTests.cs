@@ -280,7 +280,7 @@ namespace AppManager
             for (int attempt = 0; ; attempt++)
             {
                 try { Directory.Delete(path, true); return; }
-                catch (DirectoryNotFoundException) { return; }
+                catch (DirectoryNotFoundException) { if (Directory.Exists(path)) throw; return; }
                 catch (IOException ex)
                 {
                     // 文件共享冲突、字节锁或目录仍非空：给刚退出的预览任务有限的释放时间。
@@ -11166,6 +11166,13 @@ namespace AppManager
                 toggle.Checked = true;
                 Check(grid.GridMode && caption.Text == "网格" && !header.Visible && AppConfig.Load().CategoryViewMode["常用"],
                     "view change could not be retried");
+                AppConfig other = AppConfig.Load();
+                other.CategoryViewMode["常用"] = false;
+                Check(other.Save(), "could not change view from another session");
+                Check(AnswerMessageDialog("保存失败", 1, delegate { toggle.Checked = false; Application.DoEvents(); })
+                    && !grid.GridMode && !toggle.Checked && caption.Text == "列表" && header.Visible,
+                    "conflicting writer changed the view but left an old caption");
+                toggle.Checked = true;
                 config.LoadFailed = true;
                 toggle.Checked = false;
                 Check(toggle.Checked && grid.GridMode && config.CategoryViewMode["常用"], "read-only view preference changed");
@@ -11731,13 +11738,19 @@ namespace AppManager
             AppConfig config = RenameConfig("search-cancel");
             config.AutoScan = false;
             AppInfo file = AddEntry(config, "文档", Path.Combine(config.ResourceStorePath, "alpha.txt"), false, true, "alpha");
-            using (MainForm form = ResourceForm(config, "文档", file))
+            string keyName = CollectionKeys.Make("文档", "资料");
+            config.Collections.Add(new ResourceCollection { Parent = "文档", Name = "资料" });
+            CollectionOps.AddMember(config, file.Key, keyName);
+            using (MainForm form = SearchForm(config, Controls.SidebarControl.ContentMode.Website, "文档", file))
             {
                 ShowMain(form);
+                typeof(MainForm).GetField("currentCollection", Private).SetValue(form, keyName);
+                typeof(MainForm).GetField("collectionEntered", Private).SetValue(form, false);
                 Controls.SearchField search = (Controls.SearchField)ReadField(form, "search");
                 System.Windows.Forms.Timer timer = (System.Windows.Forms.Timer)ReadField(form, "searchDebounce");
                 search.Text = " Alpha ";
                 Invoke(form, "FlushPendingSearch");
+                Check(((List<AppInfo>)ReadField(form, "shownApps")).Count == 1, "collection search fixture has no results");
                 Controls.TextViewerControl viewer = OpenTextViewer(form, file, file);
                 MakeTextDirty(viewer);
                 string draft = ((Control)ReadField(viewer, "textBox")).Text;
@@ -11745,17 +11758,32 @@ namespace AppManager
                 {
                     search.FocusInput();
                     bool extra;
+                    if (key == Keys.Enter || key == Keys.Escape) form.BeginInvoke((Action)delegate {
+                        // 保存确认框自己也会泵消息，模拟此时到达的静默扫描回调。
+                        Invoke(form, "RefreshGrid", true);
+                    });
                     bool answered = AnswerMessageDialog("文本", 2, delegate {
                         if (key != Keys.Escape) search.Text = "no-match";
+                        if (key == Keys.Down) Invoke(form, "RefreshGrid", true);
                         if (key == Keys.None) PumpUntil(delegate { return !timer.Enabled; }, 1500);
                         else typeof(MainForm).GetMethod("ProcessCmdKey", Private).Invoke(form, new object[] { new Message(), key });
                     }, out extra);
                     Check(answered && !extra && !timer.Enabled && search.Text == " Alpha " && viewer.Visible && (bool)ReadField(viewer, "dirty")
-                        && ((Control)ReadField(viewer, "textBox")).Text == draft && ((List<AppInfo>)ReadField(form, "shownApps")).Single().Key == file.Key,
+                        && !((Control)ReadField(form, "collectionInfo")).Visible
+                        && ((Control)ReadField(viewer, "textBox")).Text == draft && ((List<AppInfo>)ReadField(form, "shownApps")).Any(a => a.Key == file.Key),
                         "cancel changed the draft or result list: " + key);
                 }
                 Check(AnswerMessageDialog("文本", 7, delegate { search.Text = ""; }) && !viewer.Visible && !timer.Enabled,
                     "explicit discard did not apply the cleared query");
+                search.Text = "alpha";
+                Invoke(form, "FlushPendingSearch");
+                viewer = OpenTextViewer(form, file, file);
+                MakeTextDirty(viewer);
+                search.FocusInput();
+                form.BeginInvoke((Action)delegate { typeof(MainForm).GetField("shownApps", Private).SetValue(form, new List<AppInfo>()); });
+                Check(AnswerMessageDialog("文本", 7, delegate {
+                    typeof(MainForm).GetMethod("ProcessCmdKey", Private).Invoke(form, new object[] { new Message(), Keys.Enter });
+                }) && !viewer.Visible && search.ContainsFocus, "Enter launched a stale result after confirming the edit");
             }
         }
 

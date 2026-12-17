@@ -1108,7 +1108,7 @@ namespace AppManager
             viewToggle.TabIndex = 2;
             viewToggle.CheckedChanged += delegate
             {
-                if (restoringViewToggle) { UpdateToggleLabel(); return; }
+                if (restoringViewToggle) return;
                 if (!SaveCategoryGridMode(currentCategory, viewToggle.Checked))
                 {
                     RestoreViewToggle(GetCategoryGridMode(currentCategory));
@@ -1433,6 +1433,7 @@ namespace AppManager
             restoringViewToggle = true;
             try { viewToggle.Checked = gridMode; }
             finally { restoringViewToggle = false; }
+            UpdateToggleLabel();   // 另一个会话已保存相同选择时，Checked 不变也要同步文案。
         }
 
         protected override void OnSizeChanged(EventArgs e)
@@ -2188,6 +2189,7 @@ namespace AppManager
             searchDebounce.Stop();
             if (textViewer.Visible && !textViewer.ConfirmLeave())
             {
+                searchDebounce.Stop();   // 模态确认期间其他刷新可能重新启动了定时器。
                 restoringSearch = true;
                 try { search.Text = appliedSearch; }
                 finally { restoringSearch = false; }
@@ -2226,7 +2228,7 @@ namespace AppManager
                 HideMusicPlayer();
             }
             // 后台刷新不能提前应用尚未确认的关键词。
-            if (!keepViewers || !searchDebounce.Enabled) appliedSearch = SearchTextNow;
+            if (!keepViewers || (!searchDebounce.Enabled && !textViewer.ResolvingEdits)) appliedSearch = SearchTextNow;
             string kw = appliedSearch.Trim().ToLowerInvariant();
             List<AppInfo> shown = new List<AppInfo>();
 
@@ -3533,16 +3535,18 @@ namespace AppManager
         private void UpdateCollectionInfo()
         {
             if (KeepCollectionCreatePage()) return;
+            // 确认离开文档期间，输入框可能已经清空，信息页仍要跟随已生效的查询。
+            bool searching = !string.IsNullOrWhiteSpace(appliedSearch);
             if (collectionInfo.IsEditing)
             {
                 // 页内编辑中：后台刷新（自动重扫等）不覆盖表单；离开该集合信息页或进入搜索时才退出编辑
-                if (currentCollection != null && !collectionEntered && !SearchActive) return;
+                if (currentCollection != null && !collectionEntered && !searching) return;
                 collectionInfo.EndEdit();
             }
             bool show = collectionSidebarShown
                 && currentCollection != null
                 && !collectionEntered
-                && !SearchActive;
+                && !searching;
             if (!show)
             {
                 collectionInfo.Visible = false;
@@ -7776,8 +7780,11 @@ namespace AppManager
                 if (!FlushPendingSearch() || shownApps.Count == 0) return true;
                 if (textViewer.Visible && SearchActive)
                 {
+                    string firstKey = shownApps[0].Key;
                     if (!textViewer.ConfirmLeave()) return true;
                     HideTextViewer();
+                    // 保存对话框期间可能收到扫描结果，不能误打开替换后的首项。
+                    if (shownApps.Count == 0 || (keyData == Keys.Return && shownApps[0].Key != firstKey)) return true;
                 }
                 if (keyData == Keys.Return) OnLaunch(shownApps[0]);
                 else
