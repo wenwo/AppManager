@@ -233,9 +233,19 @@ namespace AppManager
 
         protected override void OnDeactivate(EventArgs e)
         {
-            if (!menuOpen) Close();
+            // 记录关闭原因：主窗体据此区分“还是同一次点击、想收起弹层”和“先点了别处再重新打开”。
+            if (!menuOpen && !IsDisposed)
+            {
+                // 只有按着左键点到别处（例如迷你播放器的列表按钮）才算同一次点击的收起；
+                // Esc、选歌等主动关闭时没有按键按下，不能留下标记，否则紧接着的点击会被吞一次。
+                ClosedByDeactivate = (Control.MouseButtons & MouseButtons.Left) != 0;
+                Close();
+            }
             base.OnDeactivate(e);
         }
+
+        /// <summary>弹层是否是因为失去焦点而关闭的（点迷你播放器的列表按钮就会这样）。</summary>
+        internal bool ClosedByDeactivate { get; private set; }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {

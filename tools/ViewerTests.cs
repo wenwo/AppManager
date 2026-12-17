@@ -73,6 +73,9 @@ namespace AppManager
                 Run("video keyboard shortcuts cover volume, mute and fullscreen", VideoKeyboard);
                 Run("music stops on a missing track and the hidden mini player pauses", MusicSilencedWhenUnreachable);
                 Run("music mode changes during loading and failure keep the requested track", MusicModeDuringLoad);
+                Run("music seek or previous after the last track resumes playback visibly", MusicSeekAfterEnd);
+                Run("mode change or rename during the switch keeps the queued track playing", MusicSwitchWindow);
+                Run("shuffle manual next reuses the queued track instead of reloading", MusicShuffleNext);
                 Run("mini player cancels cross-button presses and stale seek gestures", MiniMusicGestures);
                 Run("music popup follows the active song and keeps large collection menus reachable", MusicPopupState);
                 Run("music controls keep distinct hit zones and release cover images", MusicControlLayout);
@@ -600,6 +603,18 @@ namespace AppManager
                 Check(menus.Count == 24 && menus[23].Checked && menus[23].SubItems == null, "short menu should stay flat");
                 popup.Dispose();
                 Check(Field(session, "TrackChanged") == null, "closed popup kept a track subscription");
+            }
+            // 只有按住左键点到别处才留下“收起”标记；Esc、选歌这类主动关闭不能吞掉紧接着的点击
+            using (MusicPlaylistPopup popup = new MusicPlaylistPopup())
+            {
+                popup.SetCollections(new List<KeyValuePair<string, string>> {
+                    new KeyValuePair<string, string>("0", "集合 0") });
+                popup.ShowLoading("0", "集合 0");
+                Call(popup, "OnDeactivate", EventArgs.Empty);
+                PropertyInfo closedByDeactivate = typeof(MusicPlaylistPopup).GetProperty("ClosedByDeactivate",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                Check(!(bool)closedByDeactivate.GetValue(popup, null),
+                    "deactivate without a pressed button still marked the popup as a toggle");
             }
         }
 
@@ -1584,6 +1599,134 @@ namespace AppManager
                 session.Next();
                 Check(PumpUntil(delegate { return session.IsLoaded && session.IsPlaying; }, 5000)
                     && session.Index == 0 && session.Failure == "", "next failed to recover playback");
+            }
+        }
+
+        /// <summary>播完最后一首后再拖进度或按上一首：内核会真的重播，会话状态必须跟着恢复。</summary>
+        private static void MusicSeekAfterEnd()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            string song = WriteSilence("seek-after-end.wav", 1.2);
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            {
+                session.SetVolume(0);
+                session.SetMute(true);
+                session.Open(new List<string> { song }, 0);
+                Check(PumpUntil(delegate { return session.Ended; }, 8000), "fixture: track did not end");
+                Check(!session.IsPlaying && session.Position > 1.0, "fixture: ended state is wrong");
+                session.Seek(0.3);
+                Check(session.IsPlaying && !session.Ended, "seek after the end did not resume the session");
+                Check(PumpUntil(delegate { return session.Position > 0.6; }, 3000)
+                    && !session.Ended && session.Position < session.Duration - 0.3,
+                    "session position stayed frozen or jumped to the end after seek");
+
+                // 界面上的“上一首”在进度大于 4 秒时走 Seek(0)，同样必须恢复播放
+                session.Stop();
+                string longer = WriteSilence("seek-after-end-long.wav", 6);
+                session.Open(new List<string> { longer }, 0);
+                Check(PumpUntil(delegate { return session.Ended; }, 12000), "fixture: long track did not end");
+                session.Previous();
+                Check(session.IsPlaying && session.Index == 0, "previous after the end did not resume playback");
+                Check(PumpUntil(delegate { return session.Position > 0.4; }, 3000)
+                    && !session.Ended && session.Position < session.Duration - 0.3,
+                    "position stayed frozen or jumped to the end after previous replayed the track");
+            }
+        }
+
+        private static string EngineName(MusicPlaybackSession session)
+        {
+            object engine = Field(session, "engine");
+            if (engine == null) return null;
+            MethodInfo read = engine.GetType().GetMethod("TryGetString",
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic);
+            object[] args = { "filename", null };
+            bool ok = (bool)read.Invoke(engine, args);
+            return ok ? (string)args[1] : null;
+        }
+
+        private static bool EngineFlag(MusicPlaybackSession session, string name)
+        {
+            object engine = Field(session, "engine");
+            if (engine == null) return false;
+            MethodInfo read = engine.GetType().GetMethod("TryGetFlag",
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic);
+            object[] args = { name, false };
+            bool ok = (bool)read.Invoke(engine, args);
+            return ok && (bool)args[1];
+        }
+
+        /// <summary>
+        /// 切歌的瞬间（内核已切到下一首、会话还没消费事件）改播放模式或给预排曲目改名：
+        /// 不能按过时的下标删掉正在播放的队列项，否则内核空闲、12 秒后才报加载超时。
+        /// </summary>
+        private static void MusicSwitchWindow()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            string first = WriteSilence("switch-a.wav", 1.2), second = WriteSilence("switch-b.wav", 1.2);
+            string third = WriteSilence("switch-c.wav", 1.2);
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            {
+                session.SetVolume(0);
+                session.SetMute(true);
+                session.Open(new List<string> { first, second, third }, 0);
+                Check(PumpUntil(delegate { return session.IsLoaded && session.IsPlaying; }, 8000), "fixture: first track did not start");
+                System.Windows.Forms.Timer poll = (System.Windows.Forms.Timer)Field(session, "pollTimer");
+                poll.Stop();   // 冻结会话轮询：内核照常往下播，事件先堆在队列里
+                Check(PumpUntil(delegate { return string.Equals(EngineName(session), Path.GetFileName(second), StringComparison.OrdinalIgnoreCase); }, 8000),
+                    "fixture: engine did not advance to the queued track");
+                Check(session.Index == 0 && session.HasQueuedNext, "fixture: session consumed the switch too early");
+
+                session.SetMode(PlaybackMode.RepeatAll);
+                Check(session.Index == 1, "mode change during the switch lost the new track: index=" + session.Index);
+                Check(!EngineFlag(session, "idle-active"), "mode change during the switch left the engine idle");
+                poll.Start();
+                Check(PumpUntil(delegate { return session.Position > 0.1; }, 4000), "playback did not continue after the mode change");
+                Check(PumpUntil(delegate { return session.HasQueuedNext; }, 4000), "fixture: repeat-all did not queue the third track");
+
+                poll.Stop();
+                Check(PumpUntil(delegate { return string.Equals(EngineName(session), Path.GetFileName(third), StringComparison.OrdinalIgnoreCase); }, 8000),
+                    "fixture: engine did not reach the third track");
+                string renamed = Path.Combine(root, "switch-c-renamed.wav");
+                session.RebasePath(third, renamed);
+                Check(session.Index == 2 && session.PathAt(2) == renamed, "rename during the switch lost the current index or path");
+                Check(!EngineFlag(session, "idle-active"), "rename during the switch left the engine idle");
+                poll.Start();
+            }
+        }
+
+        /// <summary>随机播放已经预排好下一首时，手动“下一首”应直接用它，而不是丢弃预排重新随机。</summary>
+        private static void MusicShuffleNext()
+        {
+            string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppManager");
+            if (!File.Exists(Path.Combine(runtime, "libmpv-2.dll"))) { Console.WriteLine("  SKIP: libmpv-2.dll not installed"); return; }
+            SetDllDirectory(runtime);
+            List<string> songs = new List<string>();
+            for (int i = 0; i < 4; i++) songs.Add(WriteSilence("shuffle-next-" + i + ".wav", 20.0));
+            using (MusicPlaybackSession session = new MusicPlaybackSession())
+            {
+                session.SetVolume(0);
+                session.SetMute(true);
+                session.SetMode(PlaybackMode.Shuffle);
+                // 多跑几轮：随机目标偶然等于预排项时，修复前的实现也会“碰巧”通过。
+                for (int round = 0; round < 4; round++)
+                {
+                    session.Stop();
+                    session.SetMode(PlaybackMode.Shuffle);
+                    session.Open(songs, 0);
+                    Check(PumpUntil(delegate { return session.IsLoaded && session.HasQueuedNext; }, 8000),
+                        "fixture: shuffle did not queue the next track in round " + round);
+                    int queued = (int)Field(session, "queuedIndex");
+                    Check(queued > 0 && queued < songs.Count, "fixture: queued index is invalid");
+                    session.Next();
+                    Check(session.HasQueuedNext, "manual next dropped the queued entry in round " + round);
+                    Check(PumpUntil(delegate { return session.Index == queued; }, 2000),
+                        "manual next in shuffle did not play the queued track in round " + round
+                        + ": expected " + queued + ", got " + session.Index);
+                }
             }
         }
 

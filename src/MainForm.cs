@@ -4932,13 +4932,38 @@ namespace AppManager
             return lists;
         }
 
+        private MusicPlaylistPopup playlistPopup;          // 当前打开的歌单弹层：同一按钮再点一次应收起，而不是关掉重开
+        private bool playlistPopupClosedByDeactivate;
+        private DateTime playlistPopupClosedAt;
+
         /// <summary>
         /// 播放列表弹层：扁平歌曲列表 + 搜索框，顶部可切换集合。曲目在后台查询（分页读库 + 逐个确认文件存在），
         /// 点击的正是弹层展示的这份列表，下标不会错位。
         /// </summary>
         private void ShowMiniMusicCollections(Point screen)
         {
+            // 弹层还开着（失焦尚未发生）：同一按钮再点就是收起
+            if (playlistPopup != null && !playlistPopup.IsDisposed)
+            {
+                playlistPopup.Close();
+                return;
+            }
+            // 点迷你播放器的列表按钮会让已打开的弹层先失焦关闭，同一次点击的松开又会走到这里：
+            // 刚因失焦关闭就当作“收起”，不重新打开，否则筛选词和滚动位置会被清掉。
+            if (playlistPopupClosedByDeactivate
+                && (DateTime.UtcNow - playlistPopupClosedAt).TotalMilliseconds < 400)
+            {
+                playlistPopupClosedByDeactivate = false;
+                return;
+            }
             MusicPlaylistPopup popup = new MusicPlaylistPopup(musicSession);
+            playlistPopup = popup;
+            popup.FormClosed += delegate
+            {
+                playlistPopupClosedByDeactivate = popup.ClosedByDeactivate;
+                playlistPopupClosedAt = DateTime.UtcNow;
+                if (object.ReferenceEquals(playlistPopup, popup)) playlistPopup = null;
+            };
             popup.SetCollections(BuildMiniMusicLists());
             popup.AnchorTo(screen);
             popup.CollectionChosen += delegate(string key) { LoadPlaylistPopup(popup, key); };

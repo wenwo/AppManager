@@ -402,7 +402,8 @@ namespace AppManager.Controls
             TextRenderer.DrawText(g, artist, Theme.CaptionFont, new Rectangle(left, top + 28, right - left, 22),
                 Theme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (failure != "") TextRenderer.DrawText(g, failure, Theme.CaptionFont,
-                new Rectangle(left, top + 50, right - left, 24), Theme.DeleteRed, TextFormatFlags.HorizontalCenter);
+                new Rectangle(left, top + 50, right - left, 24), Theme.DangerText,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         private void DrawCover(Graphics g)
@@ -515,7 +516,7 @@ namespace AppManager.Controls
             {
                 string message = track != null && !string.IsNullOrWhiteSpace(track.Lyrics)
                     ? track.Lyrics : "暂无歌词\n\n将同名 .lrc 文件放在音乐旁\n即可显示同步歌词";
-                TextRenderer.DrawText(g, message, Theme.FontOf(10.5F), clip, Theme.TextTertiary,
+                TextRenderer.DrawText(g, message, Theme.FontOf(10.5F), clip, Theme.TextSecondary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
                     | TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix);
                 g.Restore(state);
@@ -533,7 +534,7 @@ namespace AppManager.Controls
                 string text = lyrics[i].Text == "" ? "♪" : lyrics[i].Text;
                 // GDI 文本默认不继承 Graphics 裁剪区，必须显式带上，否则边缘行会画到下方播放条上
                 TextRenderer.DrawText(g, text, i == active ? Theme.FontOf(12F, FontStyle.Bold) : Theme.FontOf(10F), row,
-                    i == active ? Theme.AccentText : Theme.TextTertiary,
+                    i == active ? Theme.AccentText : Theme.TextSecondary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
                     | TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.NoPrefix);
             }
@@ -551,7 +552,7 @@ namespace AppManager.Controls
             if (visibleIndices.Count == 0)
             {
                 string message = HasQueueFilter ? "未找到匹配音乐" : "播放列表为空";
-                TextRenderer.DrawText(g, message, Theme.BodyFont, contentRect, Theme.TextTertiary,
+                TextRenderer.DrawText(g, message, Theme.BodyFont, contentRect, Theme.TextSecondary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
             else

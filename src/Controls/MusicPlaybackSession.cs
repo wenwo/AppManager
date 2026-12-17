@@ -124,6 +124,7 @@ namespace AppManager.Controls
         public void SetMode(PlaybackMode value)
         {
             if (mode == value) return;
+            DrainPendingEvents();   // 先用旧模式处理已经发生的切歌，再切换设置
             mode = value;
             if (engine != null) engine.SetLoopFile(mode == PlaybackMode.RepeatOne);
             // 已收到当前曲 EOF、等 mpv 触发下一首 START_FILE 时，播放列表不能被重排，
@@ -153,6 +154,15 @@ namespace AppManager.Controls
         public void Next()
         {
             if (paths.Count == 0) return;
+            DrainPendingEvents();
+            if (paths.Count == 0) return;
+            // 随机模式已经预排好下一首：直接用它，别丢弃预排再重新随机（会多一次重新加载的间隙）
+            if (mode == PlaybackMode.Shuffle && queuedAppended && !waitingAutoStart && engine != null)
+            {
+                playbackRequestGeneration++;
+                engine.PlaylistNext();
+                return;
+            }
             int target = ComputeNext(index, false);
             if (target < 0) return;
             playbackRequestGeneration++;
@@ -168,6 +178,8 @@ namespace AppManager.Controls
 
         public void Previous()
         {
+            if (paths.Count == 0) return;
+            DrainPendingEvents();
             if (paths.Count == 0) return;
             if (position > 4) { Seek(0); return; }
             playbackRequestGeneration++;
@@ -234,7 +246,21 @@ namespace AppManager.Controls
             if (engine == null || duration <= 0) return;
             position = Math.Max(0, Math.Min(value, duration));
             engine.Seek(position);
+            // 播完后拖进度或按上一首回曲首：内核会从新位置真的开始播放，会话必须同时恢复播放状态和轮询，
+            // 否则界面停在“已播完”、进度冻结，退出时还会记下与实际不符的位置。
+            bool resume = ended;
             ended = false;
+            if (resume)
+            {
+                playbackRequestGeneration++;
+                playing = true;
+                pendingPause = false;
+                pendingSeek = -1;
+                engine.SetPause(false);
+                pollTimer.Interval = PlayingPollMs;
+                pollTimer.Start();
+                RaisePlaybackStarting();
+            }
             RaiseStateChanged();
         }
 
@@ -320,6 +346,23 @@ namespace AppManager.Controls
             pollTimer.Start();
             RaiseStateChanged();
         }
+
+        /// <summary>
+        /// 先把内核已经排队、但还没被轮询消费的 START_FILE/END_FILE 处理掉。
+        /// 切歌的瞬间改播放模式、给预排曲目改名或按下一首要改播放列表：若还按旧下标删预排项，
+        /// 会把正在播放的那一项删掉，内核随即空闲，界面只能等 12 秒后报“加载音乐超时”。
+        /// </summary>
+        private void DrainPendingEvents()
+        {
+            if (engine == null) return;
+            engine.DrainEvents(events);
+            for (int i = 0; i < events.Count && engine != null; i++)
+            {
+                HandleEvent(events[i]);
+                if (failure != "") return;   // 处理中已经失败：内核已停，后面的事件没有意义
+            }
+        }
+
         private void PollTimer_Tick(object sender, EventArgs e)
         {
             if (engine == null) return;
@@ -573,6 +616,7 @@ namespace AppManager.Controls
         /// <summary>文件改名或移动后同步当前列表；已预排进 mpv 的下一首重新排队。</summary>
         public void RebasePath(string oldPath, string newPath)
         {
+            DrainPendingEvents();
             bool changed = false, currentChanged = false, queuedChanged = false;
             for (int i = 0; i < paths.Count; i++)
             {
