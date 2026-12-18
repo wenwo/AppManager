@@ -553,7 +553,7 @@ namespace AppManager.Controls
             }
 
             int thumbSize = Dpi(ThumbSize);
-            int coverX = item.IsAll ? r.X + Dpi(8) : arrow.Right + Dpi(2);
+            int coverX = arrow.Right + Dpi(2);
             Rectangle cover = new Rectangle(coverX, r.Y + (r.Height - thumbSize) / 2, thumbSize, thumbSize);
             if (item.IsAll)
             {

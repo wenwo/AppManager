@@ -58,6 +58,9 @@ namespace AppManager.Controls
         private Panel descPanel;
         private TextBox nameBox;
         private TextBox descBox;
+        private TextBox editFocusTarget;
+        private int editFocusSelectionStart;
+        private int editFocusSelectionLength;
 
         // 布局缓存：命中测试与绘制共用
         private Rectangle coverRect;
@@ -206,6 +209,9 @@ namespace AppManager.Controls
             if (editPasted != null) { editPasted.Dispose(); editPasted = null; }
             editFocusX = 0.5F;
             editFocusY = 0.5F;
+            editFocusTarget = null;
+            editFocusSelectionStart = 0;
+            editFocusSelectionLength = 0;
             coverDragging = false;
             layoutDirty = true;
             if (namePanel != null) namePanel.Visible = false;
@@ -767,7 +773,7 @@ namespace AppManager.Controls
                 if (idx >= memberPaths.Count) break;
                 Rectangle r = ThumbRectFor(idx);
                 if (r.Width <= 0 || r.Height <= 0) continue;
-                using (GraphicsPath cp = Draw.RoundedPath(r, 10))
+                using (GraphicsPath cp = Draw.RoundedPath(r, Dpi(10)))
                 {
                     using (SolidBrush bg = new SolidBrush(Theme.SearchBg))
                         g.FillPath(bg, cp);
@@ -786,7 +792,7 @@ namespace AppManager.Controls
 
                     if (IsSelectedThumb(idx))
                     {
-                        using (Pen pen = new Pen(Theme.Accent, 2.4F))
+                        using (Pen pen = new Pen(Theme.Accent, Dpi(24) / 10F))
                             g.DrawPath(pen, cp);
                     }
                     else if (idx == thumbHover)
@@ -831,18 +837,19 @@ namespace AppManager.Controls
         }
 
         /// <summary>选中缩略图的蓝色对勾角标（iOS 选择态）。</summary>
-        private static void PaintThumbBadge(Graphics g, Rectangle r)
+        private void PaintThumbBadge(Graphics g, Rectangle r)
         {
-            Rectangle bd = new Rectangle(r.Right - 12, r.Y + 3, 15, 15);
+            Rectangle bd = new Rectangle(r.Right - Dpi(12), r.Y + Dpi(3), Dpi(15), Dpi(15));
             using (SolidBrush b = new SolidBrush(Theme.Accent))
                 g.FillEllipse(b, bd);
-            using (Pen p = new Pen(Color.White, 1.6F))
+            float u = bd.Width / 15F;
+            using (Pen p = new Pen(Color.White, 1.6F * u))
             {
                 p.StartCap = LineCap.Round;
                 p.EndCap = LineCap.Round;
                 int cy = bd.Y + bd.Height / 2;
-                g.DrawLine(p, bd.X + 3.5F, cy + 0.5F, bd.X + 6.5F, cy + 3.5F);
-                g.DrawLine(p, bd.X + 6.5F, cy + 3.5F, bd.X + 11F, cy - 2.5F);
+                g.DrawLine(p, bd.X + 3.5F * u, cy + 0.5F * u, bd.X + 6.5F * u, cy + 3.5F * u);
+                g.DrawLine(p, bd.X + 6.5F * u, cy + 3.5F * u, bd.X + 11F * u, cy - 2.5F * u);
             }
         }
 
@@ -856,7 +863,7 @@ namespace AppManager.Controls
         private void DrawButton(Graphics g, Rectangle r, string text, bool primary, int id, bool enabled)
         {
             Color fill;
-            if (!enabled) fill = primary ? Theme.AccentDisabled : Theme.SegmentBg;
+            if (!enabled) fill = Theme.SegmentBg;
             else if (primary)
             {
                 fill = pressBtn == id ? Theme.AccentPressed
@@ -874,7 +881,8 @@ namespace AppManager.Controls
                 using (Pen p = new Pen(Theme.ControlBorder, 1F))
                     Draw.DrawRoundedRect(g, p, r, Dpi(Theme.RadiusControl));
             }
-            Color tc = primary ? Color.White : (enabled ? Theme.TextPrimary : Theme.TextTertiary);
+            Color tc = primary ? (enabled ? Color.White : Theme.TextSecondary)
+                : (enabled ? Theme.TextPrimary : Theme.TextTertiary);
             using (SolidBrush tb = new SolidBrush(tc))
                 Draw.DrawStringCenter(g, text, Theme.ButtonFont, tb, r);
         }
@@ -922,20 +930,20 @@ namespace AppManager.Controls
         }
 
         /// <summary>无封面占位：浅灰底 + 简约风景图形（按封面区尺寸版式化）。</summary>
-        private static void PaintCoverPlaceholder(Graphics g, Rectangle r)
+        private void PaintCoverPlaceholder(Graphics g, Rectangle r)
         {
             using (SolidBrush bg = new SolidBrush(Theme.ChipBg))
                 g.FillRectangle(bg, r);
-            using (Pen p = new Pen(Theme.TextSecondary, 1.8f))
+            using (Pen p = new Pen(Theme.TextTertiary, Dpi(18) / 10F))
             {
                 int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-                g.DrawEllipse(p, cx - 16, cy - 18, 10, 10);
+                g.DrawEllipse(p, cx - Dpi(16), cy - Dpi(18), Dpi(10), Dpi(10));
                 using (GraphicsPath m = new GraphicsPath())
                 {
-                    m.AddLine(cx - 34, cy + 22, cx - 10, cy - 8);
-                    m.AddLine(cx - 10, cy - 8, cx + 2, cy + 6);
-                    m.AddLine(cx + 2, cy + 6, cx + 10, cy - 6);
-                    m.AddLine(cx + 10, cy - 6, cx + 34, cy + 22);
+                    m.AddLine(cx - Dpi(34), cy + Dpi(22), cx - Dpi(10), cy - Dpi(8));
+                    m.AddLine(cx - Dpi(10), cy - Dpi(8), cx + Dpi(2), cy + Dpi(6));
+                    m.AddLine(cx + Dpi(2), cy + Dpi(6), cx + Dpi(10), cy - Dpi(6));
+                    m.AddLine(cx + Dpi(10), cy - Dpi(6), cx + Dpi(34), cy + Dpi(22));
                     g.DrawPath(p, m);
                 }
             }
@@ -1154,6 +1162,7 @@ namespace AppManager.Controls
 
         private void PickCoverFile()
         {
+            CaptureEditFocus();
             Action h = CoverPickRequested;
             if (h != null) h();
         }

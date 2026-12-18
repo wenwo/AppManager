@@ -96,6 +96,22 @@ namespace AppManager.Controls
             }
         }
 
+        /// <summary>编辑页是否有没保存的草稿；新建页也检查名称、简介、位置、封面和取景。</summary>
+        public bool HasUnsavedDraft
+        {
+            get
+            {
+                if (!editing) return false;
+                if (!creating) return HasUnsavedEdit;
+                return CurrentName.Length > 0
+                    || (descBox.Text ?? string.Empty).Trim().Length > 0
+                    || !string.Equals(editParentKey, editOriginalParentKey, StringComparison.Ordinal)
+                    || editPasted != null
+                    || !string.IsNullOrEmpty(editCoverPath)
+                    || editFocusX != 0.5F || editFocusY != 0.5F;
+            }
+        }
+
         // 保存失败重读后集合对象可能已被替换，不能用旧草稿覆盖别人刚保存的内容。
         internal bool MatchesEditOriginal(ResourceCollection current)
         {
@@ -204,14 +220,43 @@ namespace AppManager.Controls
             noticeIsError = false;
         }
 
-        /// <summary>关闭编辑页并通知主窗体（取消 / 返回 / Esc）；未保存的内容丢弃。</summary>
+        /// <summary>关闭编辑页并通知主窗体（取消 / 返回 / Esc）；有草稿时先确认，确认后才丢弃。</summary>
         public void CancelEdit()
         {
             if (!editing) return;
+            if (HasUnsavedDraft)
+            {
+                CaptureEditFocus();
+                if (!ConfirmDialog.Show("放弃修改", "当前集合还有未保存的修改，确定放弃吗？", "放弃修改", "继续编辑"))
+                {
+                    RestoreEditFocus();
+                    return;
+                }
+            }
             bool wasCreating = creating;
             EndEdit();
             Action<bool> h = EditCancelled;
             if (h != null) h(wasCreating);
+        }
+
+        private void CaptureEditFocus()
+        {
+            editFocusTarget = nameBox != null && nameBox.Focused ? nameBox
+                : (descBox != null && descBox.Focused ? descBox : null);
+            editFocusSelectionStart = editFocusTarget == null ? 0 : editFocusTarget.SelectionStart;
+            editFocusSelectionLength = editFocusTarget == null ? 0 : editFocusTarget.SelectionLength;
+        }
+
+        /// <summary>从封面选择页返回时恢复原来的文字焦点与选区；原来不在文字框时回到名称框。</summary>
+        public void RestoreEditFocus()
+        {
+            if (!editing || nameBox == null || descBox == null) return;
+            TextBox target = editFocusTarget == descBox ? descBox : nameBox;
+            target.Focus();
+            if (editFocusTarget == null) return;
+            int start = Math.Max(0, Math.Min(editFocusSelectionStart, target.TextLength));
+            int length = Math.Max(0, Math.Min(editFocusSelectionLength, target.TextLength - start));
+            target.Select(start, length);
         }
 
         private void RequestEdit()
@@ -481,7 +526,7 @@ namespace AppManager.Controls
             DrawButton(g, btnAutoRect, shortLabels ? "自动" : "恢复自动", false, 4, !autoActive);
             if (pickerVisible) PaintMemberPicker(g);
             else if (coverHintRect.Width > 0)
-                TextRenderer.DrawText(g, CoverHint(autoActive), Theme.CaptionFont, coverHintRect, Theme.TextTertiary,
+                TextRenderer.DrawText(g, CoverHint(autoActive), Theme.CaptionFont, coverHintRect, Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak
                     | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -500,7 +545,7 @@ namespace AppManager.Controls
                     Draw.DrawStringLeft(g, notice, Theme.CaptionFont, nb, noticeRect);
             }
             if (CanKeepCreating) DrawButton(g, btnContinueRect, "创建并继续", false, 7, !coverPending);
-            DrawButton(g, btnSaveRect, creating ? "创建" : "保存", true, 5, nameIssue == null && !coverPending);
+            DrawButton(g, btnSaveRect, creating ? "创建" : "保存", true, 5, !coverPending);
             DrawButton(g, btnCancelRect, "取消", false, 6, true);
         }
 
@@ -513,8 +558,9 @@ namespace AppManager.Controls
 
         private string CoverHint(bool autoActive)
         {
-            string first = creating && autoActive ? "不选也可以：放进图片后，会自动用第一张当封面。"
-                : autoActive ? "现在是自动封面：用集合里的第一张图片。"
+            if (creating && autoActive)
+                return "可留空，添加图片后自动使用首张。\r\n复制图片后按 Ctrl+V 粘贴。";
+            string first = autoActive ? "现在是自动封面：用集合里的第一张图片。"
                 : "按住封面拖动，可以调整显示哪一部分。";
             return first + "复制一张图片后按 Ctrl+V，也能直接贴成封面。";
         }
@@ -529,13 +575,13 @@ namespace AppManager.Controls
         {
             bool autoActive = editPasted == null && string.IsNullOrEmpty(editCoverPath);
             PaintCaption(g, "封面", coverCaptionRect);
-            using (SolidBrush sb = new SolidBrush(Theme.TextTertiary))
+            using (SolidBrush sb = new SolidBrush(Theme.TextSecondary))
                 Draw.DrawStringRight(g, editPasted != null ? "粘贴的图片" : (autoActive ? "自动" : "自选图片"),
                     Theme.CaptionFont, sb, coverCaptionRect);
 
             Bitmap whole = editPasted != null ? editPasted : editPreview;
             Bitmap ready = whole == null && !editPreviewCleared && !creating ? cover : null;
-            using (GraphicsPath cp = Draw.RoundedPath(coverRect, Dpi(10)))
+            using (GraphicsPath cp = Draw.RoundedPath(coverRect, Dpi(Theme.RadiusCard)))
             {
                 using (SolidBrush bg = new SolidBrush(Theme.ChipBg)) g.FillPath(bg, cp);
                 GraphicsState st = g.Save();
@@ -618,7 +664,7 @@ namespace AppManager.Controls
             if (CurrentName.Length == 0 && !submitTried)
             {
                 text = creating ? "先给它起个名字。" : "名称不能留空。";
-                color = Theme.TextTertiary;
+                color = Theme.TextSecondary;
                 mark = 0;
             }
             else if (nameIssue != null)
@@ -702,8 +748,8 @@ namespace AppManager.Controls
             if (!autoActive && btnAutoRect.Contains(p)) return 4;
             if (btnPasteRect.Contains(p)) return 8;
             if (btnFileRect.Contains(p)) return 3;
-            if (btnSaveRect.Contains(p)) return 5;
-            if (CanKeepCreating && btnContinueRect.Contains(p)) return 7;
+            if (!coverPending && btnSaveRect.Contains(p)) return 5;
+            if (!coverPending && CanKeepCreating && btnContinueRect.Contains(p)) return 7;
             if (btnCancelRect.Contains(p)) return 6;
             return -1;
         }

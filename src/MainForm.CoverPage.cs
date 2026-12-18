@@ -64,7 +64,7 @@ namespace AppManager
                 sidebar.Visible = true;
             }
             LayoutControls();
-            if (collectionInfo != null && collectionInfo.Visible) collectionInfo.Focus();
+            if (collectionInfo != null && collectionInfo.Visible) collectionInfo.RestoreEditFocus();
             Invalidate();
         }
 

@@ -196,6 +196,9 @@ namespace AppManager
                 Run("collection draft validation covers rename, move and self-nesting", CollectionDraftValidation);
                 Run("collection edit page creates, keeps creating, renames and moves in one save", CollectionEditPageFlow);
                 Run("collection edit page keeps pending members, asks before dropping edits and cleans up failed covers", CollectionEditPageGuards);
+                Run("collection edit tracks create drafts and confirms only dirty cancellation", CollectionEditDraftAndCancel);
+                Run("collection edit restores text focus and selection after cover picking", CollectionEditRestoreFocus);
+                Run("collection edit actions remain clickable until a cover is pending", CollectionEditActionAvailability);
                 Run("collection edit protects the last good preview and pending submissions", CollectionEditPreview);
                 Run("collection edit preserves previous cover through undo", CollectionEditUndoCover);
                 Run("collection edit never removes files outside the cover directory", CollectionEditCoverBoundary);
@@ -5310,7 +5313,159 @@ namespace AppManager
                     "the submenu does not offer the collection itself plus its subfolders");
                 sub[2].Action();
                 Check(info.EditParentKey == joinedKey, "picking a location did not change the edit page");
-                info.CancelEdit();
+                ClickConfirmation(delegate { info.CancelEdit(); }, true);
+            }
+        }
+
+        private static void CollectionEditDraftAndCancel()
+        {
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            {
+                Type type = typeof(Controls.CollectionInfoPanel);
+                Check(!panel.HasUnsavedDraft, "a panel outside editing reported a draft");
+                panel.BeginCreate("照片", "", 0, null);
+                TextBox name = (TextBox)ReadField(panel, "nameBox");
+                TextBox desc = (TextBox)ReadField(panel, "descBox");
+                Check(!panel.HasUnsavedDraft, "a fresh create page reported a draft");
+
+                Action[] changes =
+                {
+                    delegate { name.Text = "新名称"; },
+                    delegate { desc.Text = "新简介"; },
+                    delegate { panel.SetEditLocation("col:照片/新位置"); },
+                    delegate { panel.SetEditCoverBitmap("draft-cover.png", new Bitmap(8, 8)); },
+                    delegate { type.GetMethod("SetPastedCover", Private).Invoke(panel, new object[] { new Bitmap(8, 8) }); },
+                    delegate { type.GetField("editFocusX", Private).SetValue(panel, 0.75F); }
+                };
+                string[] labels = { "name", "description", "location", "cover", "pasted cover", "focus" };
+                for (int i = 0; i < changes.Length; i++)
+                {
+                    changes[i]();
+                    Check(panel.HasUnsavedDraft, "new collection change was not tracked: " + labels[i]);
+                    panel.BeginCreate("照片", "", 0, null);
+                    Check(!panel.HasUnsavedDraft, "resetting the create page kept a draft: " + labels[i]);
+                }
+
+                panel.SetInfo("照片", "原集合", "原简介", 0, string.Empty, 0.5F, 0.5F, null, null);
+                panel.BeginEdit("照片", "");
+                Check(!panel.HasUnsavedDraft && !panel.HasUnsavedEdit, "an untouched existing collection reported a draft");
+                desc.Text = "已有集合的新简介";
+                Check(panel.HasUnsavedDraft && panel.HasUnsavedEdit, "existing collection dirty state diverged");
+
+                panel.BeginCreate("照片", "", 0, null);
+                name.Text = "保留草稿";
+                panel.SetEditLocation("col:照片/保留位置");
+                int cancellations = 0;
+                panel.EditCancelled += delegate { cancellations++; };
+                ClickConfirmation(delegate { panel.CancelEdit(); }, false);
+                Check(panel.IsEditing && panel.HasUnsavedDraft && name.Text == "保留草稿"
+                    && panel.EditParentKey == "col:照片/保留位置" && cancellations == 0,
+                    "declining cancel dropped the draft or its location");
+                ClickConfirmation(delegate { panel.CancelEdit(); }, true);
+                Check(!panel.IsEditing && cancellations == 1, "accepting cancel did not leave the edit page");
+
+                panel.BeginCreate("照片", "", 0, null);
+                bool unexpectedPrompt = false;
+                using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 10 })
+                {
+                    timer.Tick += delegate
+                    {
+                        foreach (Form open in Application.OpenForms)
+                            if (open.Modal) { unexpectedPrompt = true; open.Close(); break; }
+                    };
+                    timer.Start();
+                    panel.CancelEdit();
+                }
+                Check(!unexpectedPrompt && !panel.IsEditing && cancellations == 2,
+                    "cancelling an untouched create page prompted or failed to close");
+            }
+        }
+
+        private static void CollectionEditRestoreFocus()
+        {
+            using (Form host = new Form())
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            using (TextBox outside = new TextBox())
+            {
+                host.ShowInTaskbar = false;
+                host.StartPosition = FormStartPosition.Manual;
+                host.Location = new Point(-3000, -3000);
+                host.ClientSize = new Size(850, 600);
+                host.Opacity = 0;
+                panel.Size = new Size(700, 590);
+                outside.Location = new Point(710, 10);
+                host.Controls.Add(outside);
+                host.Controls.Add(panel);
+                panel.Visible = true;
+                panel.BeginCreate("照片", "", 0, null);
+                panel.CoverPickRequested += delegate { outside.Focus(); };
+                host.Show();
+                Application.DoEvents();
+
+                TextBox name = (TextBox)ReadField(panel, "nameBox");
+                TextBox desc = (TextBox)ReadField(panel, "descBox");
+                MethodInfo pick = typeof(Controls.CollectionInfoPanel).GetMethod("PickCoverFile", Private);
+                Action openPicker = delegate
+                {
+                    pick.Invoke(panel, null);
+                    Application.DoEvents();
+                    Check(outside.Focused, "cover picker fixture did not move focus");
+                };
+
+                name.Text = "集合名称";
+                Check(name.Focus(), "name fixture could not take focus");
+                name.Select(1, 2);
+                openPicker();
+                panel.RestoreEditFocus();
+                Check(name.Focused && name.SelectionStart == 1 && name.SelectionLength == 2,
+                    "name focus or selection was not restored");
+
+                desc.Text = "一行简介";
+                Check(desc.Focus(), "description fixture could not take focus");
+                desc.Select(1, 2);
+                openPicker();
+                panel.RestoreEditFocus();
+                Check(desc.Focused && desc.SelectionStart == 1 && desc.SelectionLength == 2,
+                    "description focus or selection was not restored");
+                ClickConfirmation(delegate { panel.CancelEdit(); }, false);
+                Check(panel.IsEditing && desc.Focused && desc.Text == "一行简介"
+                    && desc.SelectionStart == 1 && desc.SelectionLength == 2,
+                    "declining cancel lost the original text focus or selection");
+
+                Check(outside.Focus(), "non-text fixture could not take focus");
+                openPicker();
+                panel.RestoreEditFocus();
+                Check(name.Focused, "non-text focus did not fall back to the name field");
+            }
+        }
+
+        private static void CollectionEditActionAvailability()
+        {
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            {
+                panel.Size = new Size(700, 590);
+                panel.BeginCreate("照片", "", 0, null);
+                TextBox name = (TextBox)ReadField(panel, "nameBox");
+                Type type = typeof(Controls.CollectionInfoPanel);
+                type.GetMethod("EnsureLayout", Private).Invoke(panel, null);
+                MethodInfo hit = type.GetMethod("HitEditButton", Private);
+                Func<string, int> hitCenter = delegate(string field)
+                {
+                    Rectangle rect = (Rectangle)ReadField(panel, field);
+                    return (int)hit.Invoke(panel, new object[] { new Point(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2) });
+                };
+                Check(ReadField(panel, "nameIssue") != null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
+                    "empty-name edit actions were not clickable");
+                name.Text = "可保存";
+                Check(ReadField(panel, "nameIssue") == null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
+                    "valid edit actions were not clickable");
+                panel.DraftValidator = delegate { return "这个位置已经有「可保存」了，请换一个名称。"; };
+                panel.RefreshValidation();
+                Check(ReadField(panel, "nameIssue") != null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
+                    "duplicate-name edit actions were not clickable");
+                type.GetField("coverPending", Private).SetValue(panel, true);
+                Check(hitCenter("btnSaveRect") == -1 && hitCenter("btnContinueRect") == -1,
+                    "pending cover left an edit action clickable");
             }
         }
 
@@ -5342,7 +5497,7 @@ namespace AppManager
                 Check(saves == 1 && (string)ReadField(p, "editCoverPath") == image && ReadField(p, "editPasted") == null,
                     "valid replacement did not reach the draft");
                 p.SetEditCoverPath(broken, broken);
-                p.CancelEdit();
+                ClickConfirmation(delegate { p.CancelEdit(); }, true);
                 p.BeginCreate("照片", "", 0, null);
                 Application.DoEvents();
                 Check(ReadField(p, "notice") == null && !(bool)ReadField(p, "coverPending"), "cancel leaked preview state");
@@ -5712,7 +5867,7 @@ namespace AppManager
                 ResourceCollection saved = CollectionOps.FindByKey(AppConfig.Load(), "col:照片/冲突");
                 Check(saved != null && saved.Description == "另一处保存" && p.IsEditing && name.Text == "本地草稿"
                     && ReadField(p, "nameIssue") != null, "stale retry overwrote another edit");
-                p.CancelEdit();
+                ClickConfirmation(delegate { p.CancelEdit(); }, true);
                 Invoke(form, "OnCollectionEditRequested");
                 Check(p.IsEditing && ((TextBox)ReadField(p, "descBox")).Text == "另一处保存"
                     && ReadField(p, "nameIssue") == null, "reopening after conflict kept stale collection details");
@@ -5773,7 +5928,7 @@ namespace AppManager
                     submit.Invoke(panel, new object[] { false });
                     Check(cfg.DatabaseRevision == revision && CollectionOps.FindByKey(AppConfig.Load(), key) == null,
                         "retry recreated a missing collection: " + operation);
-                    panel.CancelEdit();
+                    ClickConfirmation(delegate { panel.CancelEdit(); }, true);
                     Check(!panel.Visible && ((Control)ReadField(form, "grid")).Visible && ReadField(form, "currentCollection") == null,
                         "cancel did not return to the grid after " + operation);
                 }
