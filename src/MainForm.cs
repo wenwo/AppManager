@@ -1380,7 +1380,7 @@ namespace AppManager
             musicPlayer.Location = contentLoc;
             musicPlayer.Size = new Size(contentW, gridHeight);
             collectionInfo.Location = contentLoc;
-            collectionInfo.Size = new Size(contentW, gridHeight);
+            collectionInfo.Size = new Size(contentW, statusBar.Visible ? gridH : gridHeight);
 
             loadingLabel.Location = contentLoc;
             loadingLabel.Size = new Size(contentW, gridHeight);
@@ -3539,8 +3539,8 @@ namespace AppManager
             bool searching = !string.IsNullOrWhiteSpace(appliedSearch);
             if (collectionInfo.IsEditing)
             {
-                // 页内编辑中：后台刷新（自动重扫等）不覆盖表单；离开该集合信息页或进入搜索时才退出编辑
-                if (currentCollection != null && !collectionEntered && !searching) return;
+                // 冲突重读可能清掉原集合键，后台刷新仍须保留草稿。主动切换分类、进入内容或搜索时才退出。
+                if (!collectionEntered && !searching) return;
                 collectionInfo.EndEdit();
             }
             bool show = collectionSidebarShown
@@ -3808,16 +3808,20 @@ namespace AppManager
             catch (Exception ex)
             {
                 Paths.LogError(ex);
-                config.ReloadFromDatabase();
-                RestoreCollectionMoveUi(previousCollection, previousEntered, previousReveal, previousExpanded, previousScroll);
-                MessageDialog.Show(this, "移动集合失败，已恢复原状态。\n" + ex.Message, "移动集合",
+                bool reloaded = config.ReloadFromDatabase(true);
+                if (!reloaded) config.LoadFailed = true;
+                if (reloaded)
+                    RestoreCollectionMoveUi(previousCollection, previousEntered, previousReveal, previousExpanded, previousScroll);
+                string message = reloaded ? "移动集合失败，已恢复原状态。\n" : "移动集合失败，无法重新读取数据，已暂停写入。请重启应用。\n";
+                MessageDialog.Show(this, message + ex.Message, "移动集合",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             if (!config.Save())
             {
                 // Save 已整体回滚并重载配置；这里只需恢复不落库的导航与展开状态。
-                RestoreCollectionMoveUi(previousCollection, previousEntered, previousReveal, previousExpanded, previousScroll);
+                if (!config.LoadFailed)
+                    RestoreCollectionMoveUi(previousCollection, previousEntered, previousReveal, previousExpanded, previousScroll);
                 return;
             }
 
@@ -4044,6 +4048,7 @@ namespace AppManager
         private void OnCollectionSelected(string key)
         {
             if (!collectionSidebar.Visible) return;
+            if (collectionInfo.IsEditing && !collectionInfo.IsCreating && key == currentCollection) return;
             collectionInfo.EndEdit();   // 切换集合即放弃未保存的页内编辑
             if (string.IsNullOrEmpty(key))
             {
@@ -4121,9 +4126,10 @@ namespace AppManager
         private void EditCollection(ResourceCollection c)
         {
             if (c == null) return;
+            string key = CollectionKeys.GetKey(c);
+            if (collectionInfo.IsEditing && !collectionInfo.IsCreating && key == currentCollection) return;
             if (search.Text.Length > 0 && textViewer.Visible && !textViewer.ConfirmLeave()) return;
             collectionInfo.EndEdit();   // 先退出可能存在的页内编辑，避免把旧表单数据带到另一个集合
-            string key = CollectionKeys.GetKey(c);
             currentCollection = key;
             collectionEntered = false;
             revealActiveCollection = true;
@@ -4150,32 +4156,35 @@ namespace AppManager
             try
             {
                 string dir = ManagedCoverDir;
+                SafeDirectory.EnsureNoLinks(dir);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 string file = Path.Combine(dir, "cover_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")
                     + "_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".png");
-                bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                using (FileStream stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    bmp.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
                 return file;
             }
-            catch { return null; }
+            catch (Exception ex) { Paths.LogError(ex); return null; }
         }
 
-        /// <summary>路径是否位于受管封面目录内。</summary>
-        private static bool IsManagedCoverPath(string path)
-        {
-            if (string.IsNullOrEmpty(path)) return false;
-            return path.StartsWith(ManagedCoverDir + "\\", StringComparison.OrdinalIgnoreCase);
-        }
-
-        /// <summary>替换封面后清理不再被任何集合引用的受管封面文件（共享封面与外部路径均不动）。</summary>
+        /// <summary>只清理受管目录直属的 PNG 文件，拒绝路径穿越、数据流和重解析点。</summary>
         private void DeleteManagedCoverIfUnused(string oldPath, string newPath)
         {
-            if (!IsManagedCoverPath(oldPath)) return;
-            if (!string.IsNullOrEmpty(newPath)
-                && string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase)) return;
-            for (int i = 0; i < config.Collections.Count; i++)
-                if (string.Equals(config.Collections[i].Cover, oldPath, StringComparison.OrdinalIgnoreCase))
-                    return;   // 仍被其它集合用作封面
-            try { if (File.Exists(oldPath)) File.Delete(oldPath); } catch { }
+            if (string.IsNullOrEmpty(oldPath) || config.LoadFailed) return;
+            try
+            {
+                string dir = ManagedCoverDir;
+                if (!oldPath.StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase)) return;
+                string leaf = oldPath.Substring(dir.Length + 1);
+                if (leaf.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !leaf.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) return;
+                string file = Path.Combine(dir, leaf);
+                if (SamePath(file, newPath)) return;
+                foreach (ResourceCollection collection in config.Collections)
+                    if (collection != null && SamePath(collection.Cover, file)) return;
+                SafeDirectory.EnsureNoLinks(file);
+                File.Delete(file);
+            }
+            catch (Exception ex) { Paths.LogError(ex); }
         }
 
         /// <summary>封面取景焦点夹紧到 0~1（NaN 回退居中）。</summary>
@@ -4312,7 +4321,7 @@ namespace AppManager
                 sub.AddRange(BuildJoinCollectionSubmenu(index, children, targets, visited));
                 result.Add(MkSubMenu(c.Name, sub));
             }
-            return result;
+            return FitCollectionMenu(result);
         }
 
         private List<ResourceCollection> CollectionChildrenForMenu(CollectionIndex index, string parentKey)

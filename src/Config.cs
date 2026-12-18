@@ -1402,6 +1402,11 @@ namespace AppManager
             return cfg;
         }
 
+        internal static bool IsCollectionEdit(string action)
+        {
+            return action == "OnCollectionEditSave" || action == "CreateCollectionUnder" || action == "MoveCollection";
+        }
+
         /// <summary>保存配置；目录不存在自动创建，异常仅写日志不抛出。</summary>
         public bool Save([System.Runtime.CompilerServices.CallerMemberName] string action = "config.save")
         {
@@ -1423,7 +1428,8 @@ namespace AppManager
             }
             // 保存事务已整体回滚；此时内存里的差量修改仍指向未提交状态。若不立刻还原，
             // 下一次保存会再次提交同一批冲突，表现为“失败一次后本次会话再也保存不了”。
-            ReloadFromDatabase();
+            bool collectionEdit = IsCollectionEdit(action);
+            if (!ReloadFromDatabase(collectionEdit) && collectionEdit) LoadFailed = true;
             if (SaveFailed != null) SaveFailed(DatabaseError);
             return false;
         }
@@ -1456,12 +1462,12 @@ namespace AppManager
         }
 
         /// <summary>保存失败后把当前对象恢复为数据库已提交状态；失败时保持原内存不动并记录日志。</summary>
-        internal bool ReloadFromDatabase()
+        internal bool ReloadFromDatabase(bool collectionEdit = false)
         {
             if (Database == null) return false;
             try
             {
-                AppConfig fresh = Database.Read();
+                AppConfig fresh = Database.Read(collectionEdit);
                 if (fresh == null || fresh.LoadFailed) return false;
                 ViewGrid = fresh.ViewGrid;
                 ShowHidden = fresh.ShowHidden;

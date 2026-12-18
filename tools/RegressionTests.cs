@@ -196,11 +196,27 @@ namespace AppManager
                 Run("collection draft validation covers rename, move and self-nesting", CollectionDraftValidation);
                 Run("collection edit page creates, keeps creating, renames and moves in one save", CollectionEditPageFlow);
                 Run("collection edit page keeps pending members, asks before dropping edits and cleans up failed covers", CollectionEditPageGuards);
+                Run("collection edit protects the last good preview and pending submissions", CollectionEditPreview);
+                Run("collection edit preserves previous cover through undo", CollectionEditUndoCover);
+                Run("collection edit never removes files outside the cover directory", CollectionEditCoverBoundary);
+                Run("collection edit discards failed database plans on cancel", CollectionEditLocked);
+                Run("collection edit preserves the draft on reselection", CollectionEditReselect);
+                Run("collection edit rejects a stale retry", CollectionEditConflict);
+                Run("collection edit preserves a draft when another writer renames, moves or deletes the target", CollectionEditMissingTarget);
+                Run("collection edit blocks further writes when reload fails", CollectionEditReloadFailure);
+                Run("collection edit cancel restores the grid after reload failure", CollectionEditCancelAfterReloadFailure);
+                Run("collection edit keeps the large cover picker within its cache budget", CollectionEditCoverBudget);
+                Run("collection edit scale: location menus, sidebar covers and idle thumbnail budgets", CollectionEditScale);
+                Run("collection edit fits short and narrow panels with candidate images", CollectionEditLayout);
+                Run("collection edit keeps recovery guidance readable in narrow panels", CollectionEditStatusText);
+                Run("collection edit keeps pending cover status through draft changes", CollectionEditPendingStatus);
+                Run("collection edit location menu keeps large sibling lists reachable", CollectionEditLocations);
                 Run("collection edit fields repaint whole after the page is resized", CollectionEditFieldsRepaintOnResize);
                 Run("collection deletion falls back to the nearest surviving ancestor", CollectionDeleteFallback);
                 Run("collection export copies members into a chosen folder, blocks store targets and keeps the library unchanged", CollectionExportFlow);
                 Run("collection move keeps ids, order and references across parents", CollectionMovePersistence);
                 Run("collection move rejects invalid targets and failed saves stay retryable", CollectionMoveGuards);
+                Run("collection move reloads safely after an exclusive database failure", CollectionMoveReloadFailure);
                 Run("collection internal drag reports one final drop and cancels on escape", CollectionSidebarInternalDrag);
                 Run("collection sidebar clips covers and releases the scrollbar on capture loss", CollectionScrollEdges);
                 Run("collection move remaps the UI selection and is blocked while editing", CollectionMoveUi);
@@ -5298,6 +5314,578 @@ namespace AppManager
             }
         }
 
+        private static void CollectionEditPreview()
+        {
+            string image = Path.Combine(root, "preview-ok.png"), broken = Path.Combine(root, "preview-bad.png");
+            using (Bitmap b = new Bitmap(64, 64)) b.Save(image, System.Drawing.Imaging.ImageFormat.Png);
+            File.WriteAllText(broken, "broken");
+            using (Controls.CollectionInfoPanel p = new Controls.CollectionInfoPanel())
+            {
+                IntPtr handle = p.Handle;
+                p.BeginCreate("照片", "", 0, null);
+                ((TextBox)ReadField(p, "nameBox")).Text = "图集";
+                int saves = 0;
+                p.EditSaveRequested += delegate { saves++; };
+                MethodInfo submit = p.GetType().GetMethod("Submit", Private);
+                Bitmap pasted = new Bitmap(20, 30);
+                p.GetType().GetMethod("SetPastedCover", Private).Invoke(p, new object[] { pasted });
+                p.SetEditCoverPath(broken, broken);
+                submit.Invoke(p, new object[] { false });
+                Check(saves == 0 && ReadField(p, "editPasted") == pasted, "pending selection replaced the pasted cover or was saved");
+                PumpUntil(() => !(bool)ReadField(p, "coverPending"), 5000);
+                Check(!(bool)ReadField(p, "coverPending") && ReadField(p, "editPasted") == pasted && pasted.Width == 20
+                    && (bool)ReadField(p, "noticeIsError"), "broken selection lost the last usable cover");
+                p.SetEditCoverPath(broken, broken);
+                p.SetEditCoverPath(image, image);
+                PumpUntil(() => (string)ReadField(p, "editCoverPath") == image, 5000);
+                submit.Invoke(p, new object[] { false });
+                Check(saves == 1 && (string)ReadField(p, "editCoverPath") == image && ReadField(p, "editPasted") == null,
+                    "valid replacement did not reach the draft");
+                p.SetEditCoverPath(broken, broken);
+                p.CancelEdit();
+                p.BeginCreate("照片", "", 0, null);
+                Application.DoEvents();
+                Check(ReadField(p, "notice") == null && !(bool)ReadField(p, "coverPending"), "cancel leaked preview state");
+            }
+        }
+
+        private static void CollectionEditUndoCover()
+        {
+            AppConfig cfg = RenameConfig("edit-undo");
+            string dir = Path.Combine(Paths.DataDir, "CollectionCovers");
+            Directory.CreateDirectory(dir);
+            string old = Path.Combine(dir, "cover_20261201_120000_000_abcdef.png");
+            using (Bitmap b = new Bitmap(27, 37)) b.Save(old, System.Drawing.Imaging.ImageFormat.Png);
+            ResourceCollection c = new ResourceCollection { Parent = "照片", Name = "撤销封面", Cover = old };
+            cfg.Collections.Add(c);
+            cfg.AutoScan = false;
+            using (MainForm form = ResourceForm(cfg, "照片"))
+            {
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.Show();
+                Invoke(form, "EditCollection", c);
+                Controls.CollectionInfoPanel p = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                PumpUntil(() => ReadField(p, "editPreview") != null, 5000);
+                Check(p.IsEditing && ReadField(p, "editPreview") != null, "original preview did not load in the editor");
+                byte[] original = File.ReadAllBytes(old);
+                p.GetType().GetMethod("SetPastedCover", Private).Invoke(p, new object[] { new Bitmap(34, 43) });
+                p.GetType().GetMethod("Submit", Private).Invoke(p, new object[] { false });
+                Check(!p.IsEditing && c.Cover != old && File.Exists(c.Cover), "replacement was not saved; editing=" + p.IsEditing
+                    + ", issue=" + ReadField(p, "nameIssue") + ", notice=" + ReadField(p, "notice") + ", db=" + cfg.DatabaseError
+                    + ", sameObject=" + cfg.Collections.Contains(c) + ", replaced=" + (c.Cover != old));
+                string[] operation = cfg.Database.History(1)[0];
+                Check(operation[2] == "OnCollectionEditSave", "unexpected operation before undo");
+                cfg.Database.Undo(Convert.ToInt64(operation[0]));
+                Check(CollectionOps.FindByKey(cfg.Database.Read(), "col:照片/撤销封面").Cover == old
+                    && File.Exists(old) && original.SequenceEqual(File.ReadAllBytes(old)), "undo did not restore the original cover");
+            }
+        }
+
+        private static void CollectionEditCoverBoundary()
+        {
+            string dir = Path.Combine(Paths.DataDir, "CollectionCovers");
+            Directory.CreateDirectory(dir);
+            string outside = Path.Combine(Paths.DataDir, "outside.png"), shared = Path.Combine(dir, "shared.png");
+            File.WriteAllText(outside, "keep"); File.WriteAllText(shared, "shared");
+            AppConfig cfg = RenameConfig("edit-cover-path");
+            cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "共享", Cover = Path.Combine(dir, ".", "shared.png") });
+            using (MainForm form = new MainForm(cfg))
+            {
+                Invoke(form, "DeleteManagedCoverIfUnused", Path.Combine(dir, "..", "outside.png"), "");
+                Invoke(form, "DeleteManagedCoverIfUnused", shared, "");
+                Check(File.Exists(outside), "cleanup removed a file outside the managed directory");
+                Check(File.Exists(shared), "cleanup removed a shared file");
+                cfg.Collections.Clear();
+                Invoke(form, "DeleteManagedCoverIfUnused", shared, "");
+                Check(!File.Exists(shared), "cleanup left an unused managed cover behind");
+            }
+        }
+
+        private static void CollectionEditLocked()
+        {
+            AppConfig cfg = RenameConfig("edit-locked");
+            ResourceCollection c = new ResourceCollection { Parent = "照片", Name = "原名" };
+            cfg.Collections.Add(c);
+            cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "目标" });
+            Check(cfg.Save(), "save lock fixture");
+            string key = CollectionKeys.GetKey(c);
+            using (Sqlite db = new Sqlite(cfg.Database.FilePath, false))
+            {
+                long id = GroupIdAt(db, key);
+                CollectionOps.RenameSubtree(cfg, c, "未提交");
+                string renamed = CollectionKeys.GetKey(c);
+                cfg.QueueCategoryRename(key, renamed);
+                CollectionMovePlan plan;
+                string error;
+                Check(CollectionOps.TryBuildMovePlan(cfg, new CollectionMoveRequest { SourceKey = renamed,
+                    TargetKey = "col:照片/目标", Kind = CollectionMoveKind.Into }, out plan, out error), error);
+                CollectionOps.ApplyMovePlan(cfg, plan);
+                db.Execute("BEGIN IMMEDIATE");
+                Stopwatch timer = Stopwatch.StartNew();
+                try { Check(!cfg.Save("OnCollectionEditSave"), "write lock was ignored"); }
+                finally { timer.Stop(); db.Execute("ROLLBACK"); }
+                Console.WriteLine("COLLECTION_LOCK_MS=" + timer.ElapsedMilliseconds);
+                cfg.ShowHidden = !cfg.ShowHidden;
+                Check(cfg.Save() && GroupIdAt(db, key) == id && db.Scalar("SELECT id FROM groups WHERE key=?", "col:照片/目标/未提交") == null,
+                    "unrelated save replayed the canceled rename or move");
+                Check(timer.ElapsedMilliseconds < 2500, "collection save stalled for the full lock timeout");
+            }
+        }
+
+        private static void CollectionEditReselect()
+        {
+            AppConfig cfg = RenameConfig("edit-reselect");
+            cfg.AutoScan = false;
+            ResourceCollection c = new ResourceCollection { Parent = "照片", Name = "重选" };
+            cfg.Collections.Add(c);
+            using (MainForm form = ResourceForm(cfg, "照片"))
+            {
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.Show();
+                Invoke(form, "EditCollection", c);
+                Controls.CollectionInfoPanel p = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                TextBox name = (TextBox)ReadField(p, "nameBox");
+                name.Text = "本地草稿";
+                Invoke(form, "EditCollection", c);
+                Check(name.Text == "本地草稿", "editing the same collection reset its draft");
+                Invoke(form, "OnCollectionSelected", CollectionKeys.GetKey(c));
+                Check(p.IsEditing && name.Text == "本地草稿", "selecting the same collection closed its draft");
+                Invoke(form, "EnterCollection", CollectionKeys.GetKey(c));
+                Check(!p.IsEditing && (bool)ReadField(form, "collectionEntered"), "explicit enter was blocked");
+            }
+        }
+
+        private static void CollectionEditReloadFailure()
+        {
+            AppConfig cfg = RenameConfig("edit-reload");
+            Check(cfg.Save(), "save reload fixture");
+            cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "未保存" });
+            using (File.Open(cfg.Database.FilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                Check(!cfg.Save("CreateCollectionUnder"), "inaccessible database accepted a write");
+            Check(cfg.LoadFailed && !cfg.Save(), "failed reload left uncommitted changes writable");
+            Check(cfg.ReloadFromDatabase() && !cfg.LoadFailed && cfg.Collections.Count == 0 && cfg.Save(), "reload did not restore safe writes");
+        }
+
+        private static void CollectionEditCancelAfterReloadFailure()
+        {
+            AppConfig cfg = RenameConfig("collection-edit-cancel-load-failure");
+            cfg.AutoScan = false;
+            AppInfo item = AddEntry(cfg, "照片", Path.Combine(cfg.ResourceStorePath, "照片", "cancel.png"), false, true, "cancel");
+            Check(cfg.Save(), "cancel reload failure fixture save failed");
+            using (MainForm form = ResourceForm(cfg, "照片", item))
+            {
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3000, -3000);
+                form.ClientSize = new Size(1000, 680);
+                form.Show();
+                Application.DoEvents();
+
+                FieldInfo current = typeof(MainForm).GetField("currentCollection", Private);
+                FieldInfo entered = typeof(MainForm).GetField("collectionEntered", Private);
+                current.SetValue(form, null);
+                entered.SetValue(form, true);
+                Invoke(form, "UpdateCollectionUi");
+                Controls.CollectionInfoPanel info = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                Controls.AppGridControl grid = (Controls.AppGridControl)ReadField(form, "grid");
+                Check(grid.Visible && !info.Visible, "cancel reload failure fixture did not start on the grid");
+
+                MethodInfo create = typeof(MainForm).GetMethod("CreateCollectionUnder", Private);
+                create.Invoke(form, new object[] { string.Empty, new List<AppInfo> { item } });
+                Check(info.IsCreating && !grid.Visible, "cancel reload failure fixture did not open the create page");
+                Check(ReadField(form, "collectionCreateJoin") != null,
+                    "cancel reload failure fixture did not retain pending collection members");
+                cfg.LoadFailed = true;
+                try
+                {
+                    info.CancelEdit();
+                    Check(!info.IsEditing && grid.Visible && !info.Visible,
+                        "cancel after reload failure did not restore the grid");
+                    Check(ReadField(form, "collectionCreateJoin") == null,
+                        "cancel after reload failure kept pending collection members");
+                }
+                finally { cfg.LoadFailed = false; }
+            }
+        }
+
+        private static void CollectionEditScale()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "edit-scale")).FullName;
+            List<string> paths = new List<string>();
+            using (Bitmap image = new Bitmap(32, 24))
+            using (MemoryStream png = new MemoryStream())
+            {
+                image.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+                byte[] bytes = png.ToArray();
+                for (int i = 0; i < 2000; i++)
+                {
+                    string path = Path.Combine(dir, i + ".png");
+                    File.WriteAllBytes(path, bytes);
+                    paths.Add(path);
+                }
+            }
+
+            // 先预热解码器和线程池，再重复三轮大批量加载。线程池可能保留空闲工作线程。
+            int baselineThreads = 0;
+            uint baselineGdi = 0;
+            for (int round = 0; round <= 3; round++)
+            {
+                List<string> candidates = round == 0 ? paths.GetRange(0, 500) : paths;
+                ScaleCollectionSidebarAndMenu(round == 0 ? 1000 : 10000, candidates);
+                ScaleCollectionThumbnails(candidates);
+                PumpUntil(delegate { return false; }, 250);
+                lock (typeof(Icons).GetField("CacheLock", StaticPrivate).GetValue(null))
+                {
+                    int entries = ((IDictionary)typeof(Icons).GetField("Cache", StaticPrivate).GetValue(null)).Count;
+                    long bytes = (long)typeof(Icons).GetField("CacheBytes", StaticPrivate).GetValue(null);
+                    Console.WriteLine("SCALE_CACHE entries={0} bytes={1}", entries, bytes);
+                    Check(entries <= 2000 && bytes <= 64L * 1024 * 1024, "shared cover cache exceeded its budget");
+                }
+                if (round == 0) continue;
+                int threads;
+                using (Process process = Process.GetCurrentProcess()) threads = process.Threads.Count;
+                uint gdi = GdiHandleCount();
+                Console.WriteLine("SCALE_RELEASE round={0} threads={1} gdi={2}", round, threads, gdi);
+                if (round == 1) { baselineThreads = threads; baselineGdi = gdi; }
+                Check(threads <= baselineThreads + 3 && gdi > 0 && gdi <= baselineGdi + 4,
+                    "resource budget exceeded across repeated collection edits");
+            }
+
+            // 停止施压后只处理消息，单独检查忙碌线程和进程资源是否仍在增加。
+            for (int sample = 0; sample < 3; sample++)
+            {
+                PumpUntil(delegate { return false; }, 400);
+                int threads, max, available, io;
+                using (Process process = Process.GetCurrentProcess()) threads = process.Threads.Count;
+                uint gdi = GdiHandleCount();
+                ThreadPool.GetMaxThreads(out max, out io);
+                ThreadPool.GetAvailableThreads(out available, out io);
+                Console.WriteLine("SCALE_IDLE sample={0} threads={1} busy={2} gdi={3}", sample + 1, threads, max - available, gdi);
+                if (sample == 0) { baselineThreads = threads; baselineGdi = gdi; }
+                Check(max == available && threads <= baselineThreads && gdi > 0 && gdi <= baselineGdi,
+                    "workers stayed busy or process resources grew while idle");
+            }
+        }
+
+        private static void ScaleCollectionSidebarAndMenu(int count, List<string> paths)
+        {
+            AppConfig cfg = RenameConfig("edit-scale");
+            for (int i = 0; i < count; i++)
+                cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "A" + i.ToString("D4"),
+                    Cover = i < paths.Count ? paths[i] : string.Empty });
+            using (MainForm form = new MainForm(cfg))
+            using (Controls.CollectionSidebar sidebar = new Controls.CollectionSidebar())
+            {
+                typeof(MainForm).GetField("currentCategory", Private).SetValue(form, "照片");
+                // 不显示主窗口。首轮排队，等后台解码结束后再重建，位图交给侧栏释放。
+                HashSet<string> pending = (HashSet<string>)ReadField(form, "coverPending");
+                Func<bool> idle = delegate { lock (pending) return pending.Count == 0; };
+                Stopwatch timer = Stopwatch.StartNew();
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    List<Controls.CollectionSidebar.Item> rows = (List<Controls.CollectionSidebar.Item>)Invoke(form, "BuildCollectionItems");
+                    sidebar.SetItems(rows);
+                    PumpUntil(idle, 15000);
+                    Check(idle() && rows.Count == count + 1, "sidebar lost rows or left pending covers");
+                    if (pass == 1) Check(rows.Count(row => row.Cover != null) == paths.Count, "sidebar lost decoded covers");
+                }
+                long sidebarMs = timer.ElapsedMilliseconds;
+                string selected = CollectionKeys.GetKey(cfg.Collections[count / 2]);
+                timer.Restart();
+                List<MenuWindow.MenuItem> items = (List<MenuWindow.MenuItem>)typeof(MainForm).GetMethod("BuildLocationMenu", Private)
+                    .Invoke(form, new object[] { new CollectionIndex(cfg.Collections), null, selected, null });
+                long menuMs = timer.ElapsedMilliseconds;
+                int dpi = form.LayoutDpi, depth = 1, widest = items.Count;
+                int maxRows = (Screen.FromControl(form).WorkingArea.Height - DpiHelper.Scale(17, dpi)) / DpiHelper.Scale(32, dpi);
+                while (items.Count > 0 && items[0].Action == null)
+                {
+                    Check(++depth <= 16 && items.Count(item => item.Checked) == 1, "location group lost selection or exceeded depth");
+                    List<MenuWindow.MenuItem> next = new List<MenuWindow.MenuItem>();
+                    foreach (MenuWindow.MenuItem group in items)
+                    {
+                        List<MenuWindow.MenuItem> part = group.SubItems ?? group.SubItemsFactory();
+                        widest = Math.Max(widest, part.Count);
+                        next.AddRange(part);
+                    }
+                    items = next;
+                }
+                Check(widest <= maxRows && items.Count == count, "location menu overflowed or lost siblings");
+                for (int i = 0; i < count; i++)
+                    Check(items[i].Action != null && items[i].Text == cfg.Collections[i].Name && items[i].Checked == (i == count / 2),
+                        "unexpected location at " + i);
+                Console.WriteLine("SCALE_MENU siblings={0} build_ms={1} levels={2} widest={3} sidebar_covers={4} sidebar_ms={5}",
+                    count, menuMs, depth, widest, paths.Count, sidebarMs);
+            }
+        }
+
+        private static void ScaleCollectionThumbnails(List<string> paths)
+        {
+            Stopwatch timer = Stopwatch.StartNew();
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            using (Controls.CoverImageGrid grid = new Controls.CoverImageGrid())
+            {
+                IntPtr handle = panel.Handle;
+                int dpi = DpiHelper.ForControl(panel);
+                panel.Size = new Size(DpiHelper.Scale(1000, dpi), DpiHelper.Scale(700, dpi));
+                panel.BeginCreate("照片", "", paths.Count, paths);
+                Dictionary<int, Bitmap> members = (Dictionary<int, Bitmap>)ReadField(panel, "memberThumbs");
+                PumpUntil(delegate { return !(bool)ReadField(panel, "thumbLoading"); }, 10000);
+                int page = (int)ReadField(panel, "thumbPerPage");
+                Check(!(bool)ReadField(panel, "thumbLoading") && members.Count == 60 && ((List<string>)ReadField(panel, "memberPaths")).Count == 60
+                    && page > 0 && page <= 24 && !(bool)panel.GetType().GetMethod("CurrentPageMissing", Private).Invoke(panel, null),
+                    "collection editor exceeded its member budget or left visible thumbnails missing");
+
+                grid.CreateControl();
+                grid.Size = new Size(DpiHelper.Scale(2400, dpi), DpiHelper.Scale(1200, dpi));
+                grid.SetItems(paths.Select(path => new Controls.CoverImageGrid.Item { Path = path }).ToList(), "");
+                object batch = ReadField(grid, "batch");
+                Func<int> outstanding = delegate
+                {
+                    lock (batch) return (int)ReadField(batch, "Active") + ((List<int>)ReadField(batch, "Pending")).Count;
+                };
+                Dictionary<int, Bitmap> thumbs = (Dictionary<int, Bitmap>)ReadField(grid, "thumbs");
+                int maxVisible = 0, maxCached = 0;
+                HashSet<int> seen = new HashSet<int>();
+                foreach (int index in new[] { 0, paths.Count / 2, paths.Count - 1, 0 })
+                {
+                    grid.SelectPath(paths[index]);
+                    object[] range = { 0, 0 };
+                    grid.GetType().GetMethod("VisibleRange", Private).Invoke(grid, range);
+                    int first = (int)range[0], last = (int)range[1], visible = last - first + 1;
+                    Check(first <= index && index <= last && visible <= Controls.CoverImageGrid.MaxThumbs * 4 / 5,
+                        "cover picker exceeded the post-eviction budget or missed the selected image");
+                    grid.GetType().GetMethod("RequestThumbs", Private).Invoke(grid, range);
+                    PumpUntil(() => outstanding() == 0, 10000);
+                    Application.DoEvents();
+                    Check(outstanding() == 0 && grid.FailedCount == 0 && grid.ThumbCount <= Controls.CoverImageGrid.MaxThumbs,
+                        "cover picker left queued, failed or excess thumbnails");
+                    for (int i = first; i <= last; i++)
+                    {
+                        Check(thumbs.ContainsKey(i), "visible thumbnail evicted at " + i);
+                        seen.Add(i);
+                    }
+                    Check(thumbs.Keys.All(seen.Contains), "cover picker decoded off-screen candidates");
+                    maxVisible = Math.Max(maxVisible, visible);
+                    maxCached = Math.Max(maxCached, grid.ThumbCount);
+                }
+                Check(seen.Count > Controls.CoverImageGrid.MaxThumbs, "fixture did not force cache eviction");
+                Console.WriteLine("SCALE_COVERS candidates={0} editor_page={1} editor_cached={2} visible_max={3} cached_max={4} seen={5} pending={6} ms={7}",
+                    paths.Count, page, members.Count, maxVisible, maxCached, seen.Count, outstanding(), timer.ElapsedMilliseconds);
+            }
+        }
+
+        private static void CollectionEditCoverBudget()
+        {
+            using (Controls.CoverImageGrid grid = new Controls.CoverImageGrid())
+            {
+                grid.Size = new Size(3576, 1800);
+                List<Controls.CoverImageGrid.Item> items = new List<Controls.CoverImageGrid.Item>();
+                for (int i = 0; i < 500; i++) items.Add(new Controls.CoverImageGrid.Item { Path = Path.Combine(root, i + ".png") });
+                grid.SetItems(items, "");
+                object[] range = { 0, 0 };
+                grid.GetType().GetMethod("VisibleRange", Private).Invoke(grid, range);
+                int visible = (int)range[1] - (int)range[0] + 1;
+                Console.WriteLine("COVER_VISIBLE=" + visible);
+                Check(visible > 0 && visible <= Controls.CoverImageGrid.MaxThumbs, "visible requests exceed cache capacity");
+            }
+        }
+
+        private static void CollectionEditConflict()
+        {
+            AppConfig cfg = RenameConfig("edit-conflict");
+            ResourceCollection c = new ResourceCollection { Parent = "照片", Name = "冲突" };
+            cfg.Collections.Add(c);
+            using (MainForm form = ResourceForm(cfg, "照片"))
+            {
+                Invoke(form, "EditCollection", c);
+                Controls.CollectionInfoPanel p = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                TextBox name = (TextBox)ReadField(p, "nameBox");
+                name.Text = "本地草稿";
+                AppConfig other = AppConfig.Load();
+                CollectionOps.FindByKey(other, "col:照片/冲突").Description = "另一处保存";
+                Check(other.Save(), "other writer failed");
+                MethodInfo submit = p.GetType().GetMethod("Submit", Private);
+                submit.Invoke(p, new object[] { false });
+                submit.Invoke(p, new object[] { false });
+                ResourceCollection saved = CollectionOps.FindByKey(AppConfig.Load(), "col:照片/冲突");
+                Check(saved != null && saved.Description == "另一处保存" && p.IsEditing && name.Text == "本地草稿"
+                    && ReadField(p, "nameIssue") != null, "stale retry overwrote another edit");
+                p.CancelEdit();
+                Invoke(form, "OnCollectionEditRequested");
+                Check(p.IsEditing && ((TextBox)ReadField(p, "descBox")).Text == "另一处保存"
+                    && ReadField(p, "nameIssue") == null, "reopening after conflict kept stale collection details");
+                name.Text = "新名称";
+                submit.Invoke(p, new object[] { false });
+                Check(!p.IsEditing && CollectionOps.FindByKey(AppConfig.Load(), "col:照片/新名称").Description == "另一处保存",
+                    "reopened edit could not be saved safely");
+            }
+        }
+
+        private static void CollectionEditMissingTarget()
+        {
+            foreach (string operation in new[] { "rename", "move", "delete" })
+            {
+                AppConfig cfg = RenameConfig("edit-missing-" + operation);
+                cfg.AutoScan = false;
+                ResourceCollection source = new ResourceCollection { Parent = "照片", Name = "原集合" };
+                cfg.Collections.Add(source);
+                cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "目标" });
+                using (MainForm form = ResourceForm(cfg, "照片"))
+                {
+                    form.Opacity = 0;
+                    form.ShowInTaskbar = false;
+                    form.Show();
+                    Invoke(form, "EditCollection", source);
+                    Controls.CollectionInfoPanel panel = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                    TextBox desc = (TextBox)ReadField(panel, "descBox");
+                    desc.Text = "未提交的简介";
+                    AppConfig other = AppConfig.Load();
+                    string key = CollectionKeys.GetKey(source);
+                    ResourceCollection target = CollectionOps.FindByKey(other, key);
+                    if (operation == "rename")
+                    {
+                        CollectionOps.RenameSubtree(other, target, "已改名");
+                        other.QueueCategoryRename(key, CollectionKeys.GetKey(target));
+                    }
+                    else if (operation == "move")
+                    {
+                        CollectionMovePlan plan;
+                        string error;
+                        Check(CollectionOps.TryBuildMovePlan(other, MoveRequest(CollectionMoveKind.Into, key, "col:照片/目标"),
+                            out plan, out error), error);
+                        CollectionOps.ApplyMovePlan(other, plan);
+                    }
+                    else CollectionOps.RemoveSubtree(other, target);
+                    Check(other.Save(), "second writer failed: " + operation);
+                    MethodInfo submit = panel.GetType().GetMethod("Submit", Private);
+                    submit.Invoke(panel, new object[] { false });
+                    Check(AnswerMessageDialog("保存失败", 2, delegate { Application.DoEvents(); }), "missing conflict notification");
+                    Invoke(form, "RefreshGrid", true);
+                    Control loading = (Control)ReadField(form, "loadingLabel");
+                    Check(panel.IsEditing && panel.Visible && desc.Text == "未提交的简介" && ReadField(panel, "nameIssue") != null,
+                        "refresh discarded the draft after " + operation);
+                    Check(!loading.Visible || form.Controls.GetChildIndex(panel) < form.Controls.GetChildIndex(loading),
+                        "scan hid the draft after " + operation);
+                    Check(((string)ReadField(panel, "notice") ?? "").Contains("复制"), "missing draft recovery guidance");
+                    long revision = cfg.DatabaseRevision;
+                    submit.Invoke(panel, new object[] { false });
+                    Check(cfg.DatabaseRevision == revision && CollectionOps.FindByKey(AppConfig.Load(), key) == null,
+                        "retry recreated a missing collection: " + operation);
+                    panel.CancelEdit();
+                    Check(!panel.Visible && ((Control)ReadField(form, "grid")).Visible && ReadField(form, "currentCollection") == null,
+                        "cancel did not return to the grid after " + operation);
+                }
+            }
+        }
+
+        private static void CollectionEditLayout()
+        {
+            using (DpiAwareForm host = new DpiAwareForm())
+            using (Controls.CollectionInfoPanel p = new Controls.CollectionInfoPanel())
+            {
+                host.Controls.Add(p);
+                p.BeginCreate("照片", "", 0, new List<string> { Path.Combine(root, "missing.png") });
+                foreach (int dpi in new[] { 96, 120, 144, 192 })
+                foreach (Size size in new[] { new Size(700, 590), new Size(584, 428), new Size(478, 352), new Size(325, 410) })
+                {
+                    SetDpi(host, dpi, new Rectangle(0, 0, 800, 500));
+                    p.Size = new Size(DpiHelper.Scale(size.Width, dpi), DpiHelper.Scale(size.Height, dpi));
+                    p.GetType().GetMethod("EnsureLayout", Private).Invoke(p, null);
+                    Rectangle save = (Rectangle)ReadField(p, "btnSaveRect");
+                    Rectangle notice = (Rectangle)ReadField(p, "noticeRect");
+                    Check(p.ClientRectangle.Contains(((Panel)ReadField(p, "namePanel")).Bounds)
+                        && notice.Width >= DpiHelper.Scale(260, dpi) && p.ClientRectangle.Contains(notice)
+                        && !notice.IntersectsWith(save), "name or feedback outside panel: " + size + " @" + dpi);
+                    foreach (string field in new[] { "btnContinueRect", "btnSaveRect", "btnCancelRect", "locationRect", "coverRect", "btnAutoRect" })
+                        Check(p.ClientRectangle.Contains((Rectangle)ReadField(p, field)), field + " outside " + size + " @" + dpi);
+                    Panel desc = (Panel)ReadField(p, "descPanel");
+                    Check(desc.Bottom <= save.Top && p.ClientRectangle.Contains(desc.Bounds) && (bool)ReadField(p, "pickerVisible"),
+                        "description overlaps actions or picker disappeared at " + size + " @" + dpi);
+                    Rectangle thumb = (Rectangle)p.GetType().GetMethod("ThumbRectFor", Private).Invoke(p, new object[] { 0 });
+                    Check(!thumb.IsEmpty && ((Rectangle)ReadField(p, "cardRect")).Contains(thumb)
+                        && thumb.Bottom <= save.Top && thumb.Top >= ((Rectangle)ReadField(p, "btnPasteRect")).Bottom,
+                        "candidate image overlaps another control at " + size + " @" + dpi);
+                }
+            }
+        }
+
+        private static void CollectionEditStatusText()
+        {
+            MethodInfo fit = typeof(Controls.CollectionInfoPanel).GetMethod("FitNameIssueText", StaticPrivate);
+            string duplicate = "这个位置已经有「原来的位置已经有「ALPHA」」了，请换一个名称。";
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+            using (Bitmap probe = new Bitmap(1, 1))
+            {
+                probe.SetResolution(dpi, dpi);
+                using (Graphics g = Graphics.FromImage(probe))
+                {
+                    int width = DpiHelper.Scale(130, dpi);
+                    Func<string, string> narrow = issue => (string)fit.Invoke(null, new object[] { g, issue, width });
+                    Check(narrow(duplicate) == "重名，请换名称。", "duplicate guidance clipped or misclassified at " + dpi);
+                    Check(narrow("原来的位置已经有「ALPHA」了：请先只改位置并保存，再改名称。") == "先移动，再改名称。",
+                        "move guidance clipped at " + dpi);
+                    Check(narrow("集合已更新，请取消后重新编辑。") == "请取消后重新编辑。", "stale guidance clipped at " + dpi);
+                    Check(narrow("所选的位置已经不存在了，请重新选一个位置。") == "位置失效，请重选。", "location guidance clipped at " + dpi);
+                    foreach (int otherWidth in new[] { 1, DpiHelper.Scale(800, dpi) })
+                        Check((string)fit.Invoke(null, new object[] { g, duplicate, otherWidth }) == duplicate,
+                            "unexpected substitution when both messages fit or neither fits");
+                }
+            }
+        }
+
+        private static void CollectionEditPendingStatus()
+        {
+            string broken = Path.Combine(root, "pending-status-broken.png");
+            File.WriteAllText(broken, "broken");
+            using (Controls.CollectionInfoPanel panel = new Controls.CollectionInfoPanel())
+            {
+                panel.Handle.ToInt64();
+                panel.BeginCreate("照片", "", 0, null);
+                Type type = typeof(Controls.CollectionInfoPanel);
+                TextBox name = (TextBox)ReadField(panel, "nameBox");
+                name.Text = "状态一致性";
+                panel.SetEditCoverPath(broken, broken);
+                Check((bool)ReadField(panel, "coverPending"), "broken cover selection did not enter pending state");
+                Check((string)ReadField(panel, "notice") == "正在读取封面，请稍候。",
+                    "pending cover did not show its waiting notice");
+                name.Text = "状态一致性改名";
+                Check((string)ReadField(panel, "notice") == "正在读取封面，请稍候。",
+                    "typing cleared the pending cover notice");
+                panel.SetEditLocation("col:照片/目标");
+                Check((string)ReadField(panel, "notice") == "正在读取封面，请稍候。",
+                    "changing location cleared the pending cover notice");
+                Check(!(bool)type.GetProperty("CanPanCover", Private).GetValue(panel, null),
+                    "pending cover still exposed stale drag interaction");
+                PumpUntil(() => !(bool)ReadField(panel, "coverPending"), 5000);
+                Check((bool)ReadField(panel, "noticeIsError"), "failed cover selection did not become an error notice");
+            }
+        }
+
+        private static void CollectionEditLocations()
+        {
+            AppConfig cfg = RenameConfig("edit-menu");
+            using (MainForm form = ResourceForm(cfg, "照片"))
+            {
+                Controls.CollectionInfoPanel p = (Controls.CollectionInfoPanel)ReadField(form, "collectionInfo");
+                p.BeginCreate("照片", "", 0, null);
+                for (int i = 0; i < 10000; i++) cfg.Collections.Add(new ResourceCollection { Parent = "照片", Name = "A" + i.ToString("D4") });
+                List<MenuWindow.MenuItem> items = (List<MenuWindow.MenuItem>)typeof(MainForm).GetMethod("BuildLocationMenu", Private)
+                    .Invoke(form, new object[] { new CollectionIndex(cfg.Collections), null, "", null });
+                int count = 0;
+                while (true)
+                {
+                    Check(items.Count > 0 && items.Count * 32 + 8 <= Screen.FromControl(form).WorkingArea.Height, "location menu exceeds screen: " + items.Count);
+                    MenuWindow.MenuItem last = items[items.Count - 1];
+                    if (last.Action != null) { last.Action(); break; }
+                    Check(++count < 10, "too many menu levels");
+                    items = last.SubItems ?? last.SubItemsFactory();
+                }
+                Check(p.EditParentKey == "col:照片/A9999", "last location is unreachable");
+            }
+        }
+
         private static void CollectionDeleteFallback()
         {
             AppConfig config = RenameConfig("collection-delete-fallback");
@@ -5737,6 +6325,42 @@ namespace AppManager
             Check(config.DatabaseRevision > revision, "collection move retry did not create a revision");
         }
 
+        private static void CollectionMoveReloadFailure()
+        {
+            AppConfig config = RenameConfig("collection-move-reload-failure");
+            config.AutoScan = false;
+            string rootA = CollectionKeys.Make("照片", "锁旅行");
+            string rootB = CollectionKeys.Make("照片", "锁风景");
+            config.Collections.Add(new ResourceCollection { Parent = "照片", Name = "锁旅行" });
+            config.Collections.Add(new ResourceCollection { Parent = "照片", Name = "锁风景" });
+            Check(config.Save(), "collection move reload fixture save failed");
+
+            using (MainForm form = ResourceForm(config, "照片"))
+            {
+                using (Sqlite db = new Sqlite(config.Database.FilePath, false))
+                {
+                    db.Execute("PRAGMA locking_mode=EXCLUSIVE");
+                    db.Execute("BEGIN EXCLUSIVE");
+                    Stopwatch timer = Stopwatch.StartNew();
+                    Invoke(form, "MoveCollection", MoveRequest(CollectionMoveKind.Into, rootA, rootB));
+                    timer.Stop();
+                    Console.WriteLine("COLLECTION_MOVE_LOCK_MS=" + timer.ElapsedMilliseconds);
+                    Check(config.LoadFailed, "locked collection move did not pause writes after reload failure");
+                    Check(timer.ElapsedMilliseconds < 2500,
+                        "locked collection move retried database reads for too long: " + timer.ElapsedMilliseconds + "ms");
+                }
+
+                config.ShowHidden = !config.ShowHidden;
+                Check(!config.Save("unrelated-after-collection-move"),
+                    "unrelated save was accepted after collection reload failure");
+                Check(config.LoadFailed, "unrelated save cleared the paused-write state");
+                Check(config.ReloadFromDatabase() && !config.LoadFailed,
+                    "collection config did not recover after the database lock was released");
+                Check(CollectionOps.FindByKey(config, rootA) != null && CollectionOps.FindByKey(config, rootB) != null,
+                    "collection tree could not be read after recovery");
+            }
+        }
+
         private static void CollectionMovePersistence()
         {
             AppConfig config = RenameConfig("collection-move-persist");
@@ -6010,6 +6634,16 @@ namespace AppManager
                     "internal drag did not report exactly one final move");
                 Check(feedback > beforeDropFeedback && !sidebar.IsInternalDragActive && !sidebar.Capture,
                     "internal drag feedback, capture or cleanup was incomplete");
+
+                foreach (int x in new[] { -1, sidebar.ClientSize.Width })
+                {
+                    type.GetMethod("OnMouseDown", Private).Invoke(sidebar,
+                        new object[] { new MouseEventArgs(MouseButtons.Left, 1, source.X, source.Y, 0) });
+                    type.GetMethod("BeginInternalDrag", Private).Invoke(sidebar, null);
+                    type.GetMethod("OnMouseUp", Private).Invoke(sidebar,
+                        new object[] { new MouseEventArgs(MouseButtons.Left, 1, x, target.Y, 0) });
+                    Check(drops == 1 && !sidebar.IsInternalDragActive, "horizontal release outside sidebar moved collection");
+                }
 
                 last = null;
                 drops = 0;
@@ -7909,6 +8543,7 @@ namespace AppManager
                 page.Close();
                 Application.DoEvents();
                 Check(coverField.GetValue(form) == null && info.IsEditing && desc.Text == "改到一半", "picking a cover closed the edit page");
+                PumpUntil(() => !(bool)ReadField(info, "coverPending"), 5000);
                 Check(string.Equals((string)editCover.GetValue(info), image, StringComparison.OrdinalIgnoreCase), "the picked cover did not reach the edit page");
                 Check(string.IsNullOrEmpty(CollectionOps.FindByKey(config, key).Cover), "the cover was written before saving");
 

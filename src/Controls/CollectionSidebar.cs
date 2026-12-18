@@ -757,7 +757,7 @@ namespace AppManager.Controls
 
         private CollectionMoveRequest BuildInternalDropRequest(Point client)
         {
-            if (!internalDragging) return null;
+            if (!internalDragging || !ClientRectangle.Contains(client)) return null;
             int index = IndexAt(client.Y);
             if (index < 0 || index >= items.Count) return null;
             Item target = items[index];

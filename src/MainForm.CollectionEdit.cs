@@ -102,13 +102,29 @@ namespace AppManager
 
         /// <summary>
         /// 编辑页点了取消 / 返回 / Esc：编辑页已关闭。新建页占用过信息页的图片列表，
-        /// 要恢复它打开前的内容（信息页或网格）；编辑已有集合时信息页数据没动过，原样留着即可。
+        /// 新建结束后恢复之前的内容。编辑取消时只在冲突重读导致展示数据过期时刷新。
         /// </summary>
         private void OnCollectionEditCancelled(bool wasCreating)
         {
-            if (!wasCreating) return;
+            if (!wasCreating)
+            {
+                if (config.LoadFailed) return;
+                ResourceCollection current = FindCollectionByKey(currentCollection);
+                if (current == null)
+                {
+                    currentCollection = null;
+                    collectionEntered = true;
+                    RefreshGrid();
+                    return;
+                }
+                if (collectionInfo.MatchesEditOriginal(current)) return;
+            }
             collectionCreateJoin = null;
-            UpdateCollectionInfo();
+            // 重读失败时只恢复原来的显示状态，避免再次查询数据库。
+            if (config.LoadFailed)
+                collectionInfo.Visible = collectionSidebarShown && currentCollection != null
+                    && !collectionEntered && string.IsNullOrWhiteSpace(appliedSearch);
+            else UpdateCollectionInfo();
             SyncContentVisibility();
         }
 
@@ -125,12 +141,14 @@ namespace AppManager
         /// </summary>
         private string ValidateCollectionEditDraft(string name, string parentCollectionKey)
         {
+            if (config.LoadFailed) return "数据读取失败，请重启应用。";
             parentCollectionKey = parentCollectionKey ?? string.Empty;
             ResourceCollection editing = null;
             if (!collectionInfo.IsCreating)
             {
                 editing = FindCollectionByKey(currentCollection);
-                if (editing == null) return "这个集合已经不存在了，请取消后重试。";
+                if (editing == null) return "请复制草稿后取消。";
+                if (!collectionInfo.MatchesEditOriginal(editing)) return "集合已更新，请取消后重新编辑。";
             }
             string root = editing == null ? currentCategory : editing.Parent;
             if (parentCollectionKey.Length > 0)
@@ -204,7 +222,8 @@ namespace AppManager
             {
                 // 保存已整体回滚并提示过原因；刚写入的受管封面没有任何引用，可以安全清理
                 if (draft.PastedCover != null) DeleteManagedCoverIfUnused(cover, null);
-                collectionInfo.ShowEditNotice("没有保存成功，填的内容还在，可以再试一次。", true);
+                collectionInfo.RefreshValidation();
+                collectionInfo.ShowEditNotice(config.LoadFailed ? "读取失败，请重启应用。" : "未保存，草稿已保留，请重试。", true);
                 return;
             }
 
@@ -255,7 +274,6 @@ namespace AppManager
             string finalCover = ResolveDraftCover(draft);
             if (finalCover == null) return;
 
-            string oldCover = c.Cover;
             string oldKey = CollectionKeys.GetKey(c);
             bool renamed = !string.Equals(name, c.Name, StringComparison.Ordinal);
             bool moved = !string.Equals(c.ParentCollection ?? string.Empty, parentKey, StringComparison.Ordinal);
@@ -288,10 +306,10 @@ namespace AppManager
             {
                 // 与移动集合一致：不管哪种异常都不能把改了一半的内存留给下一次保存
                 Paths.LogError(ex);
-                config.ReloadFromDatabase();   // 内存里可能只改了一半：按数据库恢复
+                if (!config.ReloadFromDatabase(collectionEdit: true)) config.LoadFailed = true;
                 if (draft.PastedCover != null) DeleteManagedCoverIfUnused(finalCover, null);
-                RefreshGrid();
-                collectionInfo.ShowEditNotice("没有保存：" + ex.Message, true);
+                if (!config.LoadFailed) RefreshGrid();
+                collectionInfo.ShowEditNotice(config.LoadFailed ? "读取失败，请重启应用。" : "没有保存：" + ex.Message, true);
                 return;
             }
 
@@ -303,7 +321,17 @@ namespace AppManager
             {
                 // 保存已整体回滚并提示过原因；刚写入的受管封面没有任何引用，可以安全清理
                 if (draft.PastedCover != null) DeleteManagedCoverIfUnused(finalCover, null);
-                collectionInfo.ShowEditNotice("没有保存成功，改的内容还在，可以再试一次。", true);
+                // 目标被其他写入者改名、移动或删除。立即解除旧过滤，后台刷新时保留表单供复制。
+                if (!config.LoadFailed && FindCollectionByKey(currentCollection) == null)
+                {
+                    currentCollection = null;
+                    revealActiveCollection = false;
+                    collectionInfo.RefreshValidation();
+                    collectionInfo.ShowEditNotice("原集合已变更，请先复制草稿再取消。", true);
+                    return;
+                }
+                collectionInfo.RefreshValidation();
+                collectionInfo.ShowEditNotice(config.LoadFailed ? "读取失败，请重启应用。" : "未保存，草稿已保留。", true);
                 return;
             }
 
@@ -319,7 +347,7 @@ namespace AppManager
                 revealActiveCollection = true;
                 pendingCollectionSidebarKeyMap = keyMap;
             }
-            DeleteManagedCoverIfUnused(oldCover, finalCover);
+            // 撤销只能恢复数据库中的路径，旧封面文件须保留。
             collectionInfo.EndEdit();
             collectionSidebar.SetActive(currentCollection ?? string.Empty);
             RefreshGrid();   // 侧边栏/信息页随名称、位置、简介与封面同步刷新
@@ -339,6 +367,25 @@ namespace AppManager
                 result[entry.Key] = second.TryGetValue(entry.Value, out final) ? final : entry.Value;
             }
             return result;
+        }
+
+        // 为「最外层 / 放在此处 / 新建」和分隔线留出空间，分组保持名称顺序。
+        private List<MenuWindow.MenuItem> FitCollectionMenu(List<MenuWindow.MenuItem> items)
+        {
+            int rows = Math.Max(2, (Screen.FromControl(this).WorkingArea.Height - Dpi(8) - Dpi(9)) / Dpi(32) - 1);
+            while (items.Count > rows)
+            {
+                List<MenuWindow.MenuItem> groups = new List<MenuWindow.MenuItem>();
+                for (int i = 0; i < items.Count; i += rows)
+                {
+                    List<MenuWindow.MenuItem> part = items.GetRange(i, Math.Min(rows, items.Count - i));
+                    MenuWindow.MenuItem group = MkSubMenu(part[0].Text + " … " + part[part.Count - 1].Text, part);
+                    group.Checked = part.Exists(delegate(MenuWindow.MenuItem item) { return item.Checked; });
+                    groups.Add(group);
+                }
+                items = groups;
+            }
+            return items;
         }
 
         /// <summary>
@@ -405,7 +452,7 @@ namespace AppManager
                 };
                 result.Add(node);
             }
-            return result;
+            return FitCollectionMenu(result);
         }
     }
 }

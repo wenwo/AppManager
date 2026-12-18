@@ -47,6 +47,7 @@ namespace AppManager
         private readonly List<string[]> groupMoves = new List<string[]>();
         private const int ApplicationId = DatabaseCompatibility.ApplicationId;
         private const int SchemaVersion = DatabaseCompatibility.CurrentVersion;
+        private const int CollectionBusyTimeoutMs = 150;
         private static readonly string Session = Guid.NewGuid().ToString("N");
         internal long Revision { get { return revision; } }
 
@@ -668,7 +669,8 @@ namespace AppManager
         internal bool Save(AppConfig config, string action)
         {
             bool started;
-            return SaveCore(config, action, 5000, out started);
+            // 集合页在界面线程提交，写锁繁忙时尽快返回草稿。
+            return SaveCore(config, action, AppConfig.IsCollectionEdit(action) ? CollectionBusyTimeoutMs : 5000, out started);
         }
 
         private bool SaveCore(AppConfig config, string action, int busyTimeoutMs, out bool started)
@@ -741,15 +743,14 @@ namespace AppManager
                         {
                             db.Rollback();
                             foreach (AddedEntry entry in config.AddedItems.New) { entry.RecordId = 0; entry.ItemId = 0; }
-                            // 改名是本次保存的待办状态，失败后不能留在队列里反复重试；
-                            // 调用方还会从数据库重载配置，保证内存状态与已提交状态一致。
-                            renames.Clear(); entryRenames.Clear(); groupMoves.Clear();
                             LoadBaseline(db); throw;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
+                    // 打开数据库或 BEGIN IMMEDIATE 失败时也不能在下次保存重放旧计划。
+                    renames.Clear(); entryRenames.Clear(); groupMoves.Clear();
                     config.DatabaseError = ex.Message;
                     Paths.LogError(new IOException("数据库保存失败，事务已撤销。 action=" + action + "; revision=" + revision, ex));
                     return false;
@@ -824,10 +825,11 @@ namespace AppManager
                 throw new InvalidDataException("配置记录键冲突: " + key);
             records[key] = new Record { Key = key, Section = section, Item = item, Group = group, Ordinal = ordinal, Slot = slot, Payload = payload };
         }
-        internal AppConfig Read()
+        internal AppConfig Read(bool collectionEdit = false)
         {
             lock (gate)
-            using (Sqlite db = Open())
+            // 独占锁也会挡住失败后的重读，不能再按默认超时等一次。
+            using (Sqlite db = collectionEdit ? new Sqlite(FilePath, false, CollectionBusyTimeoutMs) : Open())
             {
                 XmlDocument doc = new XmlDocument(); doc.LoadXml("<AppManagerConfig />");
                 Dictionary<string, XmlElement> sections = new Dictionary<string, XmlElement>();
@@ -875,7 +877,9 @@ namespace AppManager
                   }
                 }
                 AppConfig result = AppConfig.ReadDocument(doc);
-                result.AddedItems = new AddedEntryList(this);
+                result.AddedItems = collectionEdit
+                    ? new AddedEntryList(this, Convert.ToInt32(db.Scalar("SELECT count(*) FROM added_items")))
+                    : new AddedEntryList(this);
                 if (result.LoadFailed) throw new IOException("数据库内容解析失败，已禁止覆盖。");
                 result.Database = this;
                 result.DatabaseRevision = revision;

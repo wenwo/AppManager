@@ -82,11 +82,12 @@ namespace AppManager.Controls
         private int pressBtn = -1;
         private bool layoutDirty = true;     // 布局缓存失效标记：仅在尺寸/状态变化时重算
         private int layoutDpi;
-        private int previewGen;              // 编辑态封面原图异步加载代次
+        private readonly PreviewLoader<Bitmap> coverLoader;
+        private bool coverPending;   // 仅用户换图时拦截提交，初次预览不影响保存
 
         private int BtnH { get { return Dpi(36); } }
         internal const int DisplayCoverWidth = 560;   // 200% 下的展示上限，取景与缓存均为 8:5
-        private int ThumbSize { get { return Dpi(72); } }
+        private int ThumbSize { get { return Dpi(Height < Dpi(480) ? 56 : 72); } }
         private int ThumbGap { get { return Dpi(10); } }
         private const int MaxMemberThumbs = 60;
         private const int CoverSourceMax = 1200;   // 编辑态取景原图的长边上限（足够大图预览，控制内存占用）
@@ -109,6 +110,12 @@ namespace AppManager.Controls
 
         public CollectionInfoPanel()
         {
+            coverLoader = new PreviewLoader<Bitmap>(this);
+            HandleDestroyed += delegate
+            {
+                if (coverPending && !Disposing && !IsDisposed) ShowEditNotice("封面读取中断，请重新选择。", true);
+                coverPending = false;
+            };
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, false);
@@ -193,7 +200,8 @@ namespace AppManager.Controls
             editing = false;
             ResetEditorState();
             editCoverPath = string.Empty;
-            previewGen++;            // 作废在途的封面原图加载
+            coverLoader.Clear();
+            coverPending = false;
             DisposeEditPreview();
             if (editPasted != null) { editPasted.Dispose(); editPasted = null; }
             editFocusX = 0.5F;
@@ -224,51 +232,31 @@ namespace AppManager.Controls
         public void SetEditCoverPath(string coverPath, string imagePath)
         {
             if (!editing) return;
-            if (!string.IsNullOrEmpty(imagePath)
-                && (!MediaRules.IsImage(imagePath) || !System.IO.File.Exists(imagePath)))
-            {
-                MessageDialog.Show(FindForm(), "无法读取该图片，请选择常见的图片格式。", "选择封面",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            if (editPasted != null) { editPasted.Dispose(); editPasted = null; }
-            editCoverPath = coverPath ?? string.Empty;
-            editFocusX = 0.5F;
-            editFocusY = 0.5F;
-            if (string.IsNullOrEmpty(imagePath))
-            {
-                previewGen++;
-                DisposeEditPreview();
-                editPreviewCleared = true;
-                Invalidate();
-                return;
-            }
-            StartPreviewLoad(imagePath);
-            Invalidate();
+            if (string.IsNullOrEmpty(imagePath)) ReplaceCoverPreview(null, string.Empty);
+            else StartPreviewLoad(imagePath, coverPath ?? string.Empty);
         }
 
-        /// <summary>异步加载封面取景原图：先展示已有封面/占位，载入完成后替换并支持拖动取景。</summary>
-        private void StartPreviewLoad(string path)
+        /// <summary>用户换图成功时才更新路径与焦点。初次进入编辑页时只加载原图，保留已有取景。</summary>
+        private void StartPreviewLoad(string path, string candidate = null)
         {
-            int gen = ++previewGen;
-            ThreadPool.QueueUserWorkItem(delegate
+            coverPending = candidate != null;
+            if (coverPending) ShowEditNotice("正在读取封面，请稍候。", false);
+            coverLoader.Load(token => Icons.LoadCoverSource(path, CoverSourceMax), delegate(Bitmap bmp, Exception error)
             {
-                Bitmap bmp = null;
-                try { bmp = Icons.LoadCoverSource(path, CoverSourceMax); }
-                catch { }
-                try
+                coverPending = false;
+                if (error != null) Paths.LogError(error);
+                if (bmp == null)
                 {
-                    BeginInvoke((Action)delegate
-                    {
-                        if (IsDisposed || Disposing || gen != previewGen || !editing) { if (bmp != null) bmp.Dispose(); return; }
-                        if (bmp == null) return;   // 解码失败：保留现有封面预览
-                        DisposeEditPreview();
-                        editPreview = bmp;
-                        editPreviewCleared = false;
-                        Invalidate();
-                    });
+                    if (candidate != null) ShowEditNotice("图片无法读取，已保留原封面，请重新选择。", true);
+                    return;
                 }
-                catch { if (bmp != null) bmp.Dispose(); }
+                if (candidate != null) ReplaceCoverPreview(bmp, candidate);
+                else
+                {
+                    DisposeEditPreview();
+                    editPreview = bmp;
+                    Invalidate();
+                }
             });
         }
 
@@ -286,7 +274,9 @@ namespace AppManager.Controls
         /// <summary>统一替换编辑态封面预览：清掉旧预览/粘贴图，取景焦点重置为居中。</summary>
         private void ReplaceCoverPreview(Bitmap bmp, string coverPath)
         {
-            previewGen++;           // 作废在途的封面原图加载
+            coverLoader.Clear();
+            coverPending = false;
+            notice = null;
             if (editPasted != null) { editPasted.Dispose(); editPasted = null; }
             DisposeEditPreview();
             editPreview = bmp;
@@ -361,15 +351,9 @@ namespace AppManager.Controls
         private void SetPastedCover(Bitmap bmp)
         {
             Bitmap normalized = NormalizePasted(bmp);
-            previewGen++;           // 作废在途的封面原图加载
-            if (editPasted != null) { editPasted.Dispose(); editPasted = null; }
-            DisposeEditPreview();
+            ReplaceCoverPreview(null, string.Empty);
             editPasted = normalized;
-            editCoverPath = string.Empty;
             editPreviewCleared = false;
-            editFocusX = 0.5F;
-            editFocusY = 0.5F;
-            Invalidate();
         }
 
         /// <summary>把粘贴图片的长边限制在 1600 像素内（缩放失败时保留原图）。</summary>
@@ -430,6 +414,7 @@ namespace AppManager.Controls
             if (missing == 0) return;
 
             int gen = ++thumbGen;
+            int thumbPixels = Dpi(72);   // 同一份缩略图也要供窗口放大后的常规布局使用
             List<string> paths = new List<string>(memberPaths);
             thumbLoading = true;
             Invalidate();
@@ -452,7 +437,7 @@ namespace AppManager.Controls
                                 if (idx >= total || gen != thumbGen) break;
                                 if (done[idx]) continue;
                                 Bitmap b = null;
-                                try { b = Icons.LoadCoverThumb(paths[idx], ThumbSize, ThumbSize); }
+                                try { b = Icons.LoadCoverThumb(paths[idx], thumbPixels, thumbPixels); }
                                 catch { }
                                 if (gen != thumbGen) { if (b != null) b.Dispose(); break; }
                                 if (b != null) PostThumbLoaded(gen, idx, b);
@@ -584,6 +569,8 @@ namespace AppManager.Controls
         {
             if (disposing)
             {
+                coverPending = false;
+                coverLoader.Dispose();
                 thumbGen++;          // 使在途加载结果失效
                 if (cover != null) { cover.Dispose(); cover = null; }
                 DisposeEditPreview();
@@ -1027,7 +1014,7 @@ namespace AppManager.Controls
         {
             get
             {
-                if (!editing) return false;
+                if (!editing || coverPending) return false;
                 Point ov = CoverOverflow();
                 return ov.X > 0 || ov.Y > 0;
             }

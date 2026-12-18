@@ -165,7 +165,22 @@ namespace AppManager.Controls
             get
             {
                 int avail = Math.Max(1, Width - Dpi(Pad) * 2 - Dpi(8));
-                return Math.Max(1, (avail + Dpi(Gap)) / (Dpi(MinTile) + Dpi(Gap)));
+                int gap = Dpi(Gap);
+                int cols = Math.Max(1, (avail + gap) / (Dpi(MinTile) + gap));
+                // 仅选封面时放大格子，给滚动时的上下两行留余量，避免可见图片被反复淘汰。
+                if (IsChecked == null)
+                {
+                    int extent = Height + Dpi(Pad);
+                    int label = Dpi(LabelHeight);
+                    while (cols > 1)
+                    {
+                        int row = (avail + gap) / cols + label;
+                        int rows = (extent + row - 1) / row + 1;
+                        if (cols * rows <= MaxThumbs * 4 / 5) break;
+                        cols--;
+                    }
+                }
+                return cols;
             }
         }
 

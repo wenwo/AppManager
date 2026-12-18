@@ -46,8 +46,9 @@ namespace AppManager
             {
                 RunOnUi(delegate
                 {
-                    ReloadUiAfterSaveFailure();
-                    MessageDialog.Show(this, "变更未保存，已恢复为数据库中的原数据。\n" + error, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (!config.LoadFailed) ReloadUiAfterSaveFailure();
+                    string message = config.LoadFailed ? "无法重新读取数据，已暂停写入。请重启应用。" : "变更未保存，已恢复为数据库中的原数据。";
+                    MessageDialog.Show(this, message + "\n" + error, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 });
             };
         }
@@ -66,7 +67,7 @@ namespace AppManager
             if (settingsPage != null) BindSettingsPage();
             StartAutoScan();
             RebuildSidebar();
-            StartScan();
+            StartScan(!collectionInfo.IsEditing);   // 扫描遮罩不能盖住冲突后仍可复制的草稿
             Invalidate();
         }
 

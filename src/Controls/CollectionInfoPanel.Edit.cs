@@ -96,6 +96,15 @@ namespace AppManager.Controls
             }
         }
 
+        // 保存失败重读后集合对象可能已被替换，不能用旧草稿覆盖别人刚保存的内容。
+        internal bool MatchesEditOriginal(ResourceCollection current)
+        {
+            // 调用方已经按原集合键（分类、父级、名称）查找，取消后也可用展示数据核对。
+            return current.Name == name && (current.Description ?? string.Empty) == description
+                && (current.Cover ?? string.Empty) == coverPath
+                && ClampFocus(current.CoverFocusX) == coverFocusX && ClampFocus(current.CoverFocusY) == coverFocusY;
+        }
+
         private string CurrentName
         {
             get { return nameBox == null ? string.Empty : (nameBox.Text ?? string.Empty).Trim(); }
@@ -218,7 +227,7 @@ namespace AppManager.Controls
         {
             if (!editing) return;
             editParentKey = parentCollectionKey ?? string.Empty;
-            notice = null;
+            notice = coverPending ? "正在读取封面，请稍候。" : null;
             Revalidate();
             nameBox.Focus();
         }
@@ -260,7 +269,7 @@ namespace AppManager.Controls
 
         private void OnDraftChanged()
         {
-            notice = null;
+            notice = coverPending ? "正在读取封面，请稍候。" : null;
             Revalidate();
         }
 
@@ -280,6 +289,11 @@ namespace AppManager.Controls
         private void Submit(bool keepCreating)
         {
             if (!editing) return;
+            if (coverPending)
+            {
+                ShowEditNotice("正在读取封面，请稍候。", false);
+                return;
+            }
             submitTried = true;
             notice = null;
             Revalidate();
@@ -315,40 +329,43 @@ namespace AppManager.Controls
         /// </summary>
         private void LayoutEditor()
         {
-            int pad = Dpi(20);
-            int pageW = Math.Min(Math.Max(Dpi(320), Width - pad * 2), Dpi(980));
-            int px = Math.Max(pad, (Width - pageW) / 2);
+            bool narrow = Width < Dpi(440);
             bool compact = Height < Dpi(480);
+            int pad = Dpi(narrow ? 8 : 20);
+            int pageW = Math.Min(Math.Max(1, Width - pad * 2), Dpi(980));
+            int px = Math.Max(pad, (Width - pageW) / 2);
 
-            backRect = new Rectangle(px, Dpi(16), Dpi(74), Dpi(30));
-            titleRect = new Rectangle(backRect.Right + Dpi(14), Dpi(14),
+            backRect = new Rectangle(px, Dpi(compact ? 8 : 16), Dpi(74), Dpi(30));
+            titleRect = new Rectangle(backRect.Right + Dpi(14), backRect.Y - Dpi(2),
                 Math.Max(0, px + pageW - backRect.Right - Dpi(14)), Dpi(34));
-            hintRect = compact ? Rectangle.Empty : new Rectangle(px, Dpi(54), pageW, Dpi(22));
+            hintRect = new Rectangle(px, Dpi(compact ? 42 : 54), pageW, Dpi(22));
 
-            int ip = Dpi(20);
-            int colGap = Dpi(28);
+            int ip = Dpi(compact || narrow ? 8 : 20);
+            int colGap = Dpi(narrow ? 10 : 28);
             int capH = Dpi(20);
-            int capGap = Dpi(6);
-            int srcH = Dpi(30);
-            int fieldH = Dpi(36);
+            int capGap = Dpi(compact ? 2 : 6);
+            int srcH = Dpi(compact ? 28 : 30);
+            int fieldH = Dpi(compact ? 32 : 36);
+            int sectionGap = Dpi(compact ? 6 : 14);
+            int sourceGap = Dpi(compact ? 6 : 10);
             int innerW = pageW - ip * 2;
-            int leftW = Math.Max(Dpi(200), Math.Min(Dpi(400), (innerW - colGap) * 44 / 100));
+            int leftW = Math.Max(Dpi(narrow ? 132 : 200), Math.Min(Dpi(400), (innerW - colGap) * 44 / 100));
             int cols = Math.Max(1, Math.Min(8, (leftW + ThumbGap) / (ThumbSize + ThumbGap)));
 
             // 卡片高度跟着内容走（左列封面 + 来源按钮 + 最多三行图片 / 一段说明），窗口不够高时再压缩；
             // 按钮行紧跟在卡片下面，不贴窗口底边，窗口很大时也不会离表单很远。
             int wantRows = memberPaths.Count == 0 ? 0 : Math.Min(3, (memberPaths.Count + cols - 1) / cols);
             int belowNatural = wantRows > 0 ? Dpi(26) + wantRows * (ThumbSize + ThumbGap) - ThumbGap : Dpi(52);
-            int leftNatural = capH + capGap + (int)Math.Round(leftW * 5.0 / 8.0) + Dpi(10) + srcH + Dpi(14) + belowNatural;
-            int rightFixed = capH + capGap + fieldH + Dpi(14)
+            int leftNatural = capH + capGap + (int)Math.Round(leftW * 5.0 / 8.0) + sourceGap + srcH + sectionGap + belowNatural;
+            int rightFixed = capH + capGap + fieldH + sectionGap
                 + capH + capGap + fieldH + Dpi(4) + Dpi(20) + Dpi(8)
                 + capH + capGap;
             int naturalH = Math.Max(leftNatural, rightFixed + Dpi(96)) + ip * 2;
-            int lowestBarY = Height - Dpi(18) - BtnH;
-            int cardTop = compact ? Dpi(56) : Dpi(84);
-            int cardH = Math.Max(Dpi(200), Math.Min(naturalH, lowestBarY - Dpi(14) - cardTop));
+            int lowestBarY = Height - Dpi(compact ? 8 : 18) - BtnH;
+            int cardTop = compact ? Dpi(66) : Dpi(84);
+            int cardH = Math.Max(Dpi(180), Math.Min(naturalH, lowestBarY - sectionGap - cardTop));
             cardRect = new Rectangle(px, cardTop, pageW, cardH);
-            int barY = Math.Min(lowestBarY, cardRect.Bottom + Dpi(14));
+            int barY = Math.Min(lowestBarY, cardRect.Bottom + sectionGap);
 
             int innerX = cardRect.X + ip;
             int innerY = cardRect.Y + ip;
@@ -359,25 +376,24 @@ namespace AppManager.Controls
             int coverTop = innerY + capH + capGap;
             int coverW = leftW;
             int coverH = (int)Math.Round(coverW * 5.0 / 8.0);
-            // 高度不够时封面先让出来源按钮的位置；有可选图片时再让出一行缩略图（封面最矮缩到 110）
-            int maxCoverH = innerBottom - coverTop - Dpi(10) - srcH;
-            if (memberPaths.Count > 0)
-                maxCoverH = Math.Max(Math.Min(maxCoverH, Dpi(110)), maxCoverH - Dpi(14) - Dpi(26) - ThumbSize);
+            // 先给来源按钮和第一行候选图留足空间，再按 8:5 收缩封面。
+            int maxCoverH = innerBottom - coverTop - sourceGap - srcH;
+            if (memberPaths.Count > 0) maxCoverH -= sectionGap + Dpi(26) + ThumbSize;
             if (coverH > maxCoverH)
             {
-                coverH = Math.Max(Dpi(80), maxCoverH);
+                coverH = Math.Max(Dpi(60), maxCoverH);
                 coverW = Math.Min(leftW, (int)Math.Round(coverH * 8.0 / 5.0));
             }
             coverRect = new Rectangle(innerX + (leftW - coverW) / 2, coverTop, coverW, coverH);
-            int srcY = coverRect.Bottom + Dpi(10);
-            int srcGap = Dpi(8);
+            int srcY = coverRect.Bottom + sourceGap;
+            int srcGap = Dpi(narrow ? 4 : 8);
             int srcW = (leftW - srcGap * 2) / 3;
             btnFileRect = new Rectangle(innerX, srcY, srcW, srcH);
             btnPasteRect = new Rectangle(btnFileRect.Right + srcGap, srcY, srcW, srcH);
             btnAutoRect = new Rectangle(innerX + leftW - srcW, srcY, srcW, srcH);
 
             // 左列下半：有可选图片时放缩略图（行数随高度），否则放一段说明
-            int belowY = srcY + srcH + Dpi(14);
+            int belowY = srcY + srcH + sectionGap;
             int belowH = innerBottom - belowY;
             pickerVisible = memberPaths.Count > 0 && belowH >= Dpi(26) + ThumbSize;
             if (pickerVisible)
@@ -411,7 +427,7 @@ namespace AppManager.Controls
             locationCaptionRect = new Rectangle(rx, y, rw, capH);
             y += capH + capGap;
             locationRect = new Rectangle(rx, y, rw, fieldH);
-            y += fieldH + Dpi(14);
+            y += fieldH + sectionGap;
             nameCaptionRect = new Rectangle(rx, y, rw, capH);
             y += capH + capGap;
             int boxH = nameBox.PreferredHeight;
@@ -427,15 +443,17 @@ namespace AppManager.Controls
             SetBoundsIfChanged(descBox, new Rectangle(Dpi(12), Dpi(8), rw - Dpi(24), descH - Dpi(16)));
 
             // 底部：主按钮在左、取消在最右（与添加页一致）；连续新建只在普通新建时出现
-            int btnW = Dpi(92);
-            int gap = Dpi(10);
+            int btnW = Dpi(narrow ? 72 : 92);
+            int gap = Dpi(narrow ? 6 : 10);
+            int continueW = Dpi(narrow ? 108 : 124);
             int right = px + pageW;
             btnCancelRect = new Rectangle(right - btnW, barY, btnW, BtnH);
             btnSaveRect = new Rectangle(btnCancelRect.Left - gap - btnW, barY, btnW, BtnH);
             btnContinueRect = CanKeepCreating
-                ? new Rectangle(btnSaveRect.Left - gap - Dpi(124), barY, Dpi(124), BtnH) : Rectangle.Empty;
+                ? new Rectangle(btnSaveRect.Left - gap - continueW, barY, continueW, BtnH) : Rectangle.Empty;
             int buttonsLeft = CanKeepCreating ? btnContinueRect.Left : btnSaveRect.Left;
-            noticeRect = new Rectangle(px, barY, Math.Max(0, buttonsLeft - Dpi(16) - px), BtnH);
+            int noticeW = buttonsLeft - Dpi(16) - px;
+            noticeRect = noticeW < Dpi(280) ? hintRect : new Rectangle(px, barY, noticeW, BtnH);
         }
 
         // ===== 绘制 =====
@@ -447,7 +465,7 @@ namespace AppManager.Controls
             TextRenderer.DrawText(g, title, Theme.PageTitleFont, titleRect, Theme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
                 | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            if (hintRect.Width > 0)
+            if (noticeRect != hintRect || string.IsNullOrEmpty(notice))
                 TextRenderer.DrawText(g, EditorHint(), Theme.CaptionFont, hintRect, Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
                     | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
@@ -457,9 +475,10 @@ namespace AppManager.Controls
 
             PaintEditCover(g);
             bool autoActive = editPasted == null && string.IsNullOrEmpty(editCoverPath);
-            DrawButton(g, btnFileRect, "从文件选", false, 3, true);
-            DrawButton(g, btnPasteRect, "粘贴图片", false, 8, true);
-            DrawButton(g, btnAutoRect, "恢复自动", false, 4, !autoActive);
+            bool shortLabels = btnFileRect.Width < Dpi(64);
+            DrawButton(g, btnFileRect, shortLabels ? "文件" : "从文件选", false, 3, true);
+            DrawButton(g, btnPasteRect, shortLabels ? "粘贴" : "粘贴图片", false, 8, true);
+            DrawButton(g, btnAutoRect, shortLabels ? "自动" : "恢复自动", false, 4, !autoActive);
             if (pickerVisible) PaintMemberPicker(g);
             else if (coverHintRect.Width > 0)
                 TextRenderer.DrawText(g, CoverHint(autoActive), Theme.CaptionFont, coverHintRect, Theme.TextTertiary,
@@ -480,8 +499,8 @@ namespace AppManager.Controls
                 using (SolidBrush nb = new SolidBrush(noticeIsError ? Theme.DangerText : Theme.SuccessText))
                     Draw.DrawStringLeft(g, notice, Theme.CaptionFont, nb, noticeRect);
             }
-            if (CanKeepCreating) DrawButton(g, btnContinueRect, "创建并继续", false, 7, true);
-            DrawButton(g, btnSaveRect, creating ? "创建" : "保存", true, 5, nameIssue == null);
+            if (CanKeepCreating) DrawButton(g, btnContinueRect, "创建并继续", false, 7, !coverPending);
+            DrawButton(g, btnSaveRect, creating ? "创建" : "保存", true, 5, nameIssue == null && !coverPending);
             DrawButton(g, btnCancelRect, "取消", false, 6, true);
         }
 
@@ -642,8 +661,28 @@ namespace AppManager.Controls
                 textRect = new Rectangle(icon.Right + Dpi(6), nameStatusRect.Y,
                     Math.Max(0, nameStatusRect.Width - s - Dpi(6)), nameStatusRect.Height);
             }
+            if (mark == 2) text = FitNameIssueText(g, text, textRect.Width);
             using (SolidBrush tb = new SolidBrush(color))
                 Draw.DrawStringLeft(g, text, Theme.CaptionFont, tb, textRect);
+        }
+
+        /// <summary>窄面板下保留错误的下一步操作；只有原文放不下且短句确实放得下时才替换。</summary>
+        private static string FitNameIssueText(Graphics g, string issue, int width)
+        {
+            if (string.IsNullOrEmpty(issue) || width <= 0) return issue;
+            string shortText = null;
+            if (issue.StartsWith("这个位置已经有「", StringComparison.Ordinal))
+                shortText = "重名，请换名称。";
+            else if (issue.StartsWith("原来的位置已经有「", StringComparison.Ordinal))
+                shortText = "先移动，再改名称。";
+            else if (string.Equals(issue, "集合已更新，请取消后重新编辑。", StringComparison.Ordinal))
+                shortText = "请取消后重新编辑。";
+            else if (string.Equals(issue, "所选的位置已经不存在了，请重新选一个位置。", StringComparison.Ordinal))
+                shortText = "位置失效，请重选。";
+            if (shortText == null) return issue;
+
+            return g.MeasureString(issue, Theme.CaptionFont).Width > width
+                && g.MeasureString(shortText, Theme.CaptionFont).Width <= width ? shortText : issue;
         }
 
         // ===== 交互 =====
