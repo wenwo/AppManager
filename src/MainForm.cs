@@ -2302,7 +2302,7 @@ namespace AppManager
             // 拖动排序在可排序分类/集合、非搜索态开放；表头排序或分页内容不参与重排
             grid.AllowReorder = kw.Length == 0
                 && CanReorderCurrentScope()
-                && (config.Database == null || categoryTotal <= DatabasePageSize)
+                && (config.Database == null || categoryTotal <= CurrentDatabasePageSize)
                 && listSortColumn == null;   // 表头排序激活时禁用拖动排序，避免两套顺序语义冲突
             // 聚合页也接受拖入，由统一入口选择目标分类。
             grid.AllowExternalDrop = true;
@@ -4895,7 +4895,7 @@ namespace AppManager
 
         /// <summary>
         /// 按与主列表相同的分类/集合、搜索词和排序跨页读取媒体路径；后页不复用 UI 分页游标。
-        /// 音乐播放队列用它绕开每页 200 条的限制，图片、视频查看器仍沿用当前页序列。
+        /// 音乐播放队列用它绕开主列表每页条数的限制，图片、视频查看器仍沿用当前页序列。
         /// </summary>
         internal static List<string> CollectDatabaseMediaPaths(ConfigDatabase database, string scope, bool resources,
             bool showHidden, string keyword, bool byName, bool descending, string sortColumn,
@@ -7662,15 +7662,10 @@ namespace AppManager
             bool databasePaging = LayoutDatabasePaging(footer);
             if (PaintSelectionFooter(g, footer))
             {
-                if (databasePaging) PaintDatabasePagingButtons(g);
+                if (databasePaging) PaintDatabasePaging(g);
                 return;
             }
-            if (databasePaging)
-            {
-                PaintDatabasePagingSummary(g, footer);
-                PaintDatabasePagingButtons(g);
-                return;
-            }
+            if (databasePaging) PaintDatabasePaging(g);
             if (collectionSidebar == null || !collectionSidebar.Visible
                 || !collectionEntered || SearchActive) return;
             string name = "全部";
@@ -7683,10 +7678,12 @@ namespace AppManager
             // 有集合上下文时才绘制分隔线与文案，其余情况保持纯留白
             using (Pen p = new Pen(Theme.Separator, 1))
                 g.DrawLine(p, footer.X + Dpi(14), footer.Y, footer.Right - Dpi(14), footer.Y);
+            int labelRight = footer.Right - Dpi(16);
+            if (databasePaging && !databasePrevious.IsEmpty) labelRight = databasePrevious.Left - Dpi(12);
             using (SolidBrush tb = new SolidBrush(Theme.TextSecondary))
                 Draw.DrawStringLeft(g, name + " · " + shownApps.Count + " 项",
                     Theme.CaptionFont, tb,
-                    new Rectangle(footer.X + Dpi(16), footer.Y, footer.Width - Dpi(32), footer.Height));
+                    new Rectangle(footer.X + Dpi(16), footer.Y, Math.Max(0, labelRight - footer.X - Dpi(16)), footer.Height));
         }
 
         /// <summary>内容区底部留白区域：高度与左右侧栏底部按钮栏一致；窗口过矮时返回空。</summary>

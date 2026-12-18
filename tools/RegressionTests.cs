@@ -136,6 +136,7 @@ namespace AppManager
                 Run("search keeps focus across text and markdown loads", SearchViewerFocus);
                 Run("search cancellation preserves the draft and applied query", SearchDraftCancellation);
                 Run("search followed by a header sort applies the keyword once", SearchSortOnce);
+                Run("database paging defaults to 30, switches 30/50/100/200 and keeps both view modes", DatabasePagingSizes);
                 Run("search field scales once and clear button follows input", SearchFieldClearButton);
                 Run("scanner name merge never lets files or document shortcuts swallow software", ScannerNameMerge);
                 Run("scanner merges duplicate launch targets only when arguments also match", ScannerLaunchIdentityMerge);
@@ -12048,6 +12049,197 @@ namespace AppManager
                         && (int)grid.GetType().GetMethod("HitIndex", Private).Invoke(grid, new object[] { center }) == 0,
                         "Down left the active row behind the fixed header: y=" + y + ", header=" + row.Top);
                 }
+            }
+        }
+
+        private static bool ClickDatabasePager(MainForm form, string field)
+        {
+            Rectangle footer = (Rectangle)Invoke(form, "ContentFooterRect");
+            Check(!footer.IsEmpty && (bool)Invoke(form, "LayoutDatabasePaging", footer), "pager was not laid out");
+            Rectangle bounds = (Rectangle)typeof(MainForm).GetField(field, Private).GetValue(form);
+            Check(!bounds.IsEmpty, field + " has no clickable area");
+            MouseEventArgs args = new MouseEventArgs(MouseButtons.Left, 1,
+                bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2, 0);
+            return (bool)Invoke(form, "HandleDatabasePaging", args);
+        }
+
+        private static void ChooseDatabasePageSize(MainForm form, int size)
+        {
+            List<MenuWindow.MenuItem> menu = (List<MenuWindow.MenuItem>)Invoke(form, "BuildDatabasePageSizeMenu");
+            string prefix = size + " 条/页";
+            for (int i = 0; i < menu.Count; i++)
+            {
+                if (!menu[i].Text.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                Check(menu[i].Action != null, "page size option had no action: " + size);
+                menu[i].Action();
+                return;
+            }
+            Check(false, "page size option missing: " + size);
+        }
+
+        private static void DatabasePagingSizes()
+        {
+            Check(AppConfig.DefaultDatabasePageSize == 30, "default page size is not 30");
+            Check(AppConfig.DatabasePageSizeOptions.SequenceEqual(new[] { 30, 50, 100, 200 }),
+                "page size options changed");
+            Check(new AppConfig().DatabasePageSize == 30, "a new config did not default to 30 per page");
+            Check(AppConfig.NormalizeDatabasePageSize(37) == 30 && AppConfig.NormalizeDatabasePageSize(50) == 50,
+                "unsupported or valid page sizes were normalized wrongly");
+            int[] sizes = { 30, 50, 100, 200 };
+            int[] expectedPages = { 5, 3, 2, 1 };
+            for (int i = 0; i < sizes.Length; i++)
+                Check(MainForm.DatabasePageCount(125, sizes[i]) == expectedPages[i],
+                    "page count is wrong for " + sizes[i] + " per page");
+            Check(MainForm.DatabasePagingInfoText(0, 30, 125, 30) == "第 1/5 页 · 本页 30 条"
+                && MainForm.DatabasePagingInfoText(2, 50, 125, 25) == "第 3/3 页 · 本页 25 条",
+                "paging info does not show the current page item count and total pages");
+
+            string legacyPath = Path.Combine(root, "paging-legacy.xml");
+            File.WriteAllText(legacyPath, "<AppManagerConfig backupFormatVersion=\"2\"><ViewGrid>true</ViewGrid></AppManagerConfig>");
+            AppConfig legacy = AppConfig.LoadFrom(legacyPath);
+            Check(!legacy.LoadFailed && legacy.DatabasePageSize == 30,
+                "old config without a page size did not default to 30");
+            File.WriteAllText(legacyPath, "<AppManagerConfig backupFormatVersion=\"2\"><DatabasePageSize>150</DatabasePageSize></AppManagerConfig>");
+            Check(AppConfig.LoadFrom(legacyPath).DatabasePageSize == 30,
+                "unsupported page size in config did not fall back to 30");
+
+            AppConfig config = RenameConfig("database-paging-sizes");
+            config.AutoScan = false;
+            List<AppInfo> apps = new List<AppInfo>();
+            for (int i = 0; i < 125; i++)
+            {
+                string name = "paging-" + i.ToString("000");
+                apps.Add(AddEntry(config, "照片", Path.Combine(config.ResourceStorePath, "照片", name + ".jpg"),
+                    false, true, name));
+            }
+
+            using (MainForm form = ResourceForm(config, "照片", apps.ToArray()))
+            {
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3000, -3000);
+                form.ClientSize = new Size(1000, 680);
+                form.Show();
+                Application.DoEvents();
+                Invoke(form, "RefreshGrid");
+
+                Type formType = typeof(MainForm);
+                Func<string, object> field = delegate(string name)
+                {
+                    return formType.GetField(name, Private).GetValue(form);
+                };
+                Func<List<AppInfo>> shown = delegate
+                {
+                    return (List<AppInfo>)formType.GetField("shownApps", Private).GetValue(form);
+                };
+                Controls.AppGridControl grid = (Controls.AppGridControl)field("grid");
+                Controls.SearchField search = (Controls.SearchField)field("search");
+                Label countLabel = (Label)field("countLabel");
+                Check(shown().Count == 30 && (int)field("categoryTotal") == 125 && (int)field("databasePageNumber") == 0,
+                    "default page did not show 30 of 125 entries");
+                Check(countLabel.Text == "30 / 125", "top count changed: " + countLabel.Text);
+
+                grid.GridMode = false;
+                Invoke(form, "SyncHeaderStrip");
+                Invoke(form, "RefreshGrid");
+                Check(shown().Count == 30 && grid.GridMode == false, "list mode did not use 30 per page");
+                grid.GridMode = true;
+                Invoke(form, "SyncHeaderStrip");
+                Invoke(form, "RefreshGrid");
+                Check(shown().Count == 30 && grid.GridMode, "grid mode did not use 30 per page");
+
+                Rectangle footer = (Rectangle)Invoke(form, "ContentFooterRect");
+                Check(!footer.IsEmpty && (bool)Invoke(form, "LayoutDatabasePaging", footer), "pager was not shown");
+                Rectangle previous = (Rectangle)field("databasePrevious");
+                Rectangle info = (Rectangle)field("databasePageInfo");
+                Rectangle next = (Rectangle)field("databaseNext");
+                Rectangle pageSize = (Rectangle)field("databasePageSize");
+                Check(!previous.IsEmpty && !info.IsEmpty && !next.IsEmpty && !pageSize.IsEmpty,
+                    "pager controls were not laid out");
+                Check(previous.Left < info.Left && info.Right <= next.Left && next.Right <= pageSize.Left
+                    && pageSize.Right <= footer.Right, "pager controls do not flank the page info in order");
+                Check(previous.Left >= footer.Left + 1, "pager was pushed over the left footer content");
+
+                Rectangle narrow = new Rectangle(footer.X, footer.Y, Math.Max(320, footer.Width - 240), footer.Height);
+                Check((bool)Invoke(form, "LayoutDatabasePaging", narrow), "pager did not fit a narrower footer");
+                previous = (Rectangle)field("databasePrevious");
+                next = (Rectangle)field("databaseNext");
+                pageSize = (Rectangle)field("databasePageSize");
+                Check(previous.Left >= narrow.Left && pageSize.Right <= narrow.Right,
+                    "narrow footer controls crossed its bounds");
+
+                List<MenuWindow.MenuItem> menu = (List<MenuWindow.MenuItem>)Invoke(form, "BuildDatabasePageSizeMenu");
+                Check(menu.Count == 4, "page size menu did not offer four choices");
+                for (int i = 0; i < sizes.Length; i++)
+                    Check(menu[i].Text.StartsWith(sizes[i] + " 条/页", StringComparison.Ordinal),
+                        "page size menu order or label changed: " + menu[i].Text);
+                Check(menu[0].Checked && !menu[1].Checked && menu[0].Text.Contains("默认"),
+                    "30 was not marked as the default checked choice");
+
+                Check(ClickDatabasePager(form, "databaseNext"), "next page click was not handled");
+                Check((int)field("databasePageNumber") == 1 && shown().Count == 30,
+                    "next page did not keep 30 entries");
+                Check(MainForm.DatabasePagingInfoText(1, 30, 125, 30) == "第 2/5 页 · 本页 30 条",
+                    "second page info is wrong");
+
+                ChooseDatabasePageSize(form, 50);
+                Check(config.DatabasePageSize == 50 && (int)field("databasePageNumber") == 0 && shown().Count == 50,
+                    "choosing 50 did not reset to a fresh first page of 50");
+                Check(AppConfig.Load().DatabasePageSize == 50, "the chosen page size was not persisted");
+                grid.GridMode = false;
+                Invoke(form, "RefreshGrid");
+                Check(shown().Count == 50, "list mode did not follow the chosen page size");
+                grid.GridMode = true;
+                Invoke(form, "RefreshGrid");
+                Check(shown().Count == 50, "grid mode did not follow the chosen page size");
+
+                Check(ClickDatabasePager(form, "databaseNext") && ClickDatabasePager(form, "databaseNext"),
+                    "page navigation did not reach the last page");
+                Check((int)field("databasePageNumber") == 2 && shown().Count == 25,
+                    "last page did not show the remaining 25 entries");
+                Check(MainForm.DatabasePagingInfoText(2, 50, 125, 25) == "第 3/3 页 · 本页 25 条",
+                    "last page info is wrong");
+                Check(ClickDatabasePager(form, "databaseNext"), "disabled next button was not handled");
+                Check((int)field("databasePageNumber") == 2 && shown().Count == 25,
+                    "next on the last page advanced past the data");
+
+                // 保存失败：旧页大小和当前页保持不变；摘掉统一提示以免模态框阻塞用例。
+                FieldInfo saveFailed = typeof(AppConfig).GetField("SaveFailed", BindingFlags.Instance | BindingFlags.NonPublic);
+                Check(saveFailed != null, "save failure event was not found");
+                saveFailed.SetValue(config, null);
+                using (Sqlite db = new Sqlite(config.Database.FilePath, false))
+                {
+                    db.Execute("BEGIN IMMEDIATE");
+                    try { ChooseDatabasePageSize(form, 100); }
+                    finally { db.Execute("ROLLBACK"); }
+                }
+                Check(config.DatabasePageSize == 50 && (int)field("databasePageNumber") == 2 && shown().Count == 25,
+                    "failed page size save changed the current size or page");
+                Check(AppConfig.Load().DatabasePageSize == 50, "failed page size save reached the database");
+                ChooseDatabasePageSize(form, 100);
+                Check(config.DatabasePageSize == 100 && (int)field("databasePageNumber") == 0 && shown().Count == 100,
+                    "page size change could not be retried after a failed save");
+                Check(AppConfig.Load().DatabasePageSize == 100, "retried page size was not persisted");
+
+                ChooseDatabasePageSize(form, 200);
+                Check(config.DatabasePageSize == 200 && (int)field("databasePageNumber") == 0 && shown().Count == 125,
+                    "choosing 200 did not show the single full page");
+                Check((bool)Invoke(form, "LayoutDatabasePaging", footer),
+                    "single-page result hid the page size selector");
+                Check(ClickDatabasePager(form, "databaseNext") && (int)field("databasePageNumber") == 0,
+                    "single page accepted a next-page click");
+                Check(MainForm.DatabasePagingInfoText(0, 200, 125, 125) == "第 1/1 页 · 本页 125 条",
+                    "single page info is wrong");
+                Check(AppConfig.Load().DatabasePageSize == 200, "the 200 page size was not persisted");
+
+                search.Text = "no-such-photo";
+                Invoke(form, "RefreshGrid");
+                Check((int)field("categoryTotal") == 0 && !(bool)Invoke(form, "LayoutDatabasePaging", footer),
+                    "an empty result kept the page controls");
+                search.Text = string.Empty;
+                Invoke(form, "RefreshGrid");
+                Check((int)field("categoryTotal") == 125 && shown().Count == 125,
+                    "clearing the search did not restore the final page size");
             }
         }
 

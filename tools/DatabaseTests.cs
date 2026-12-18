@@ -1034,6 +1034,8 @@ namespace AppManager
         private static void UiPaging()
         {
             AppConfig c = ConfigDatabase.Load(Path.Combine(root, "paging", "config.xml"));
+            int pageSize = c.DatabasePageSize;
+            Check(pageSize == 30, "paging fixture did not default to 30 per page");
             using (MainForm form = new MainForm(c))
             {
                 BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1046,7 +1048,8 @@ namespace AppManager
                 type.GetField("shownApps", flags).SetValue(form, first);
                 type.GetField("databasePageNumber", flags).SetValue(form, 1);
                 List<AppInfo> next = (List<AppInfo>)read.Invoke(form, new object[] { "" });
-                Check(first.Count == 200 && next.Count == 200 && !first.Any(a => next.Any(b => a.Key == b.Key)), "UI loaded all rows or duplicate page");
+                Check(first.Count == pageSize && next.Count == pageSize && !first.Any(a => next.Any(b => a.Key == b.Key)),
+                    "UI loaded all rows, used the wrong page size or repeated a page");
             }
         }
         private static void MiniMusic()

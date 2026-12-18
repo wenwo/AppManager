@@ -1140,6 +1140,8 @@ namespace AppManager
     public class AppConfig
     {
         internal const int BackupFormatVersion = 2;
+        public const int DefaultDatabasePageSize = 30;
+        internal static readonly int[] DatabasePageSizeOptions = { 30, 50, 100, 200 };
         private readonly object saveLock = new object();
         internal ConfigDatabase Database;
         internal string DatabaseError;
@@ -1171,8 +1173,17 @@ namespace AppManager
         public bool ShowHidden = false;
         public bool AutoScan = true;
         public bool AutoOrganizeDesktop = false;
+        // 主列表每页条目数：只接受 30/50/100/200，旧配置缺省为 30；网格和列表视图共用。
+        public int DatabasePageSize = DefaultDatabasePageSize;
         // 关闭主窗口行为：false=彻底退出（默认），true=关闭时隐藏到系统托盘
         public bool CloseToTray = false;
+
+        internal static int NormalizeDatabasePageSize(int value)
+        {
+            for (int i = 0; i < DatabasePageSizeOptions.Length; i++)
+                if (DatabasePageSizeOptions[i] == value) return value;
+            return DefaultDatabasePageSize;
+        }
 
         public List<string> Favorites = new List<string>();
         public List<string> Hidden = new List<string>();
@@ -1279,6 +1290,10 @@ namespace AppManager
                 cfg.AutoScan = XmlElementBool(root, "AutoScan", true);
                 cfg.AutoOrganizeDesktop = XmlElementBool(root, "AutoOrganizeDesktop", false);
                 cfg.CloseToTray = XmlElementBool(root, "CloseToTray", false);
+                string pageSizeText = XmlElementText(root, "DatabasePageSize", string.Empty);
+                int pageSize;
+                cfg.DatabasePageSize = int.TryParse(pageSizeText, NumberStyles.Integer, CultureInfo.InvariantCulture, out pageSize)
+                    ? NormalizeDatabasePageSize(pageSize) : DefaultDatabasePageSize;
 
                 cfg.Favorites = ReadUniqueList(root, "Favorites/Item");
                 cfg.Hidden = ReadUniqueList(root, "Hidden/Item");
@@ -1452,6 +1467,7 @@ namespace AppManager
                 ShowHidden = fresh.ShowHidden;
                 AutoScan = fresh.AutoScan;
                 AutoOrganizeDesktop = fresh.AutoOrganizeDesktop;
+                DatabasePageSize = fresh.DatabasePageSize;
                 CloseToTray = fresh.CloseToTray;
                 Favorites = fresh.Favorites;
                 Hidden = fresh.Hidden;
@@ -1565,6 +1581,8 @@ namespace AppManager
             w.WriteElementString("ShowHidden", ShowHidden ? "true" : "false");
             w.WriteElementString("AutoScan", AutoScan ? "true" : "false");
             w.WriteElementString("AutoOrganizeDesktop", AutoOrganizeDesktop ? "true" : "false");
+            w.WriteElementString("DatabasePageSize",
+                NormalizeDatabasePageSize(DatabasePageSize).ToString(CultureInfo.InvariantCulture));
             w.WriteElementString("CloseToTray", CloseToTray ? "true" : "false");
             w.WriteElementString("ManageRootPath", ManageRootPath ?? string.Empty);
             w.WriteElementString("FolderStorePath", FolderStorePath ?? string.Empty);
