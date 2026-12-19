@@ -412,8 +412,8 @@ namespace AppManager.Controls
             int left = navW + Dpi(PanePad);
             int width = Math.Max(Dpi(240), Math.Min(Dpi(ContentMaxW), Width - left - Dpi(PanePad)));
             contentSpan = new Rectangle(left, 0, width, 0);
-            paneTitleRect = new Rectangle(left, Dpi(22), width, Dpi(34));
-            paneNoteRect = new Rectangle(left, Dpi(56), Math.Max(0, Width - left - Dpi(PanePad)), Dpi(22));
+            paneTitleRect = new Rectangle(left, Dpi(16), width, Dpi(30));
+            paneNoteRect = new Rectangle(left, Dpi(50), Math.Max(0, Width - left - Dpi(PanePad)), Dpi(22));
             paneNoteWarning = false;
 
             int y = Dpi(4);
@@ -834,6 +834,7 @@ namespace AppManager.Controls
                 {
                     using (SolidBrush hb = new SolidBrush(active ? Theme.NavSelected : (pressedNav == i ? Theme.NavSegmentBg : Theme.NavHover)))
                         Draw.FillRoundedRect(g, hb, b, Dpi(6));
+                    if (active) Draw.DrawRailMarker(g, b, DpiHelper.ForControl(this));
                 }
                 Color fore = active ? Theme.AccentText : (busy ? Theme.TextTertiary : Theme.TextPrimary);
                 Color icon = active ? Theme.AccentText : (busy ? Theme.TextTertiary : Theme.IconColor);

@@ -13,7 +13,7 @@ namespace AppManager
         /// </summary>
         private void PickFiles()
         {
-            if (addPage != null || settingsOpen) return;
+            if (addPage != null || settingsOpen || !TryLeaveCollectionEdit()) return;
             string category = currentCategory;
             string collectionKey = ActiveCollectionKey;   // 集合视图内：入库后自动加入集合
             string typeName = MediaRules.ResourceCategoryTypeName(category);
@@ -26,7 +26,7 @@ namespace AppManager
         /// <summary>选择文件夹加入当前分类：可以在几个位置里一起勾选多个文件夹。</summary>
         private void PickFolder()
         {
-            if (addPage != null || settingsOpen) return;
+            if (addPage != null || settingsOpen || !TryLeaveCollectionEdit()) return;
             string category = currentCategory;
             string collectionKey = ActiveCollectionKey;   // 集合视图内：入库后自动加入当前集合
             OpenAddPage(MediaAddPage.ForFolders("添加文件夹到「" + category + "」", null),

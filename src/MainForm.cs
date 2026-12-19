@@ -531,7 +531,7 @@ namespace AppManager
             // 任务栏「关闭窗口」、关机/注销等未经 ExitApp 的关闭：文本查看器有未保存修改时先询问；
             // 关机时选“取消”会阻止关机（系统会列出本程序），不再静默丢弃编辑内容。
             if (!exiting && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.WindowsShutDown)
-                && textViewer != null && !textViewer.ConfirmLeave())
+                && ((textViewer != null && !textViewer.ConfirmLeave()) || !TryLeaveCollectionEdit()))
             {
                 e.Cancel = true;
                 return;
@@ -862,6 +862,7 @@ namespace AppManager
                 return;
             }
             if (textViewer != null && !textViewer.ConfirmLeave()) return;
+            if (!TryLeaveCollectionEdit()) return;
             exiting = true;
             if (tray != null) tray.Visible = false;
             Close();
@@ -1137,7 +1138,7 @@ namespace AppManager
             organizeBtn.Icon = UiIconKind.Organize;
             organizeBtn.Accent = false;
             organizeBtn.DropDown = true;   // 点了弹菜单：带下拉箭头
-            organizeBtn.Size = new Size(112, 32);
+            organizeBtn.Size = new Size(112, 34);
             organizeBtn.AccessibleName = "整理桌面";
             organizeBtn.TabIndex = 4;
             organizeBtn.MouseDown += delegate { NoteMenuPress(organizeBtn); };
@@ -1147,8 +1148,8 @@ namespace AppManager
             addBtn = new RoundButton();
             addBtn.Text = "添加";
             addBtn.Icon = UiIconKind.Add;
-            addBtn.Accent = false;
-            addBtn.Size = new Size(76, 32);
+            addBtn.Accent = true;
+            addBtn.Size = new Size(76, 34);
             addBtn.AccessibleName = "添加";
             addBtn.TabIndex = 3;
             addBtn.Visible = true;   // 常驻显示：可用与否用置灰表达，避免工具行宽度跳变
@@ -1294,6 +1295,14 @@ namespace AppManager
             // 最小化时客户区为 0×0：此时排版会把全部控件压成空尺寸，还原时再整体撑开重绘，表现为窗口闪烁。
             // 还原必然改变窗体尺寸并触发 OnSizeChanged，届时按真实客户区补排。
             if (WindowState == FormWindowState.Minimized) return;
+            // 子控件共享同一组几何尺寸，避免每个位置变化都让主窗体重新布局。
+            SuspendLayout();
+            try { LayoutContent(); }
+            finally { ResumeLayout(true); }
+        }
+
+        private void LayoutContent()
+        {
             int top = Dpi(Theme.TopBarHeight);
             int row1 = Dpi(Theme.TitleRowHeight);    // 行1：标题 + 窗口按钮
             int row2 = Dpi(Theme.ToolbarRowHeight);  // 行2：搜索和播放 + 视图切换 + 操作按钮
@@ -1317,7 +1326,9 @@ namespace AppManager
             countLabel.Visible = !settingsOpen && !OverlayPageOpen && countWidth > 0;
 
             // 行2（工具行）：搜索靠左；操作按钮自右缘向左排布，与行1右缘对齐
-            search.Location = new Point(sb + Dpi(16), row1 + (row2 - Dpi(34)) / 2);
+            int searchLeft = sb + Dpi(16);
+            int fieldHeight = Dpi(34);
+            int fieldTop = row1 + (row2 - fieldHeight) / 2;
 
             // 先更新切换文案，再依其实际宽度定位，避免文案切换后宽度变化导致错位
             UpdateToggleLabel();
@@ -1332,17 +1343,16 @@ namespace AppManager
             int contentWidth = Math.Max(0, ClientSize.Width - sb);
             int miniMin = Dpi(190);
             int miniRight = viewToggle.Left - Dpi(12);
-            int room = Math.Max(0, miniRight - search.Left);
+            int room = Math.Max(0, miniRight - searchLeft);
             int withPlayer = room - Dpi(12) - miniMin;
             // 搜索框与播放器共用开关左边的空间。放不下两者时收起播放器，搜索框仍不能盖住开关。
-            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), (int)(contentWidth * 0.26)));
+            int searchWidth = Math.Max(Dpi(200), Math.Min(Dpi(480), contentWidth / 3));
             searchWidth = Math.Min(searchWidth, withPlayer >= Dpi(160) ? withPlayer : room);
-            search.Size = new Size(searchWidth, Dpi(34));
+            search.SetBounds(searchLeft, fieldTop, searchWidth, fieldHeight);
             search.Visible = !settingsOpen && !OverlayPageOpen && searchWidth >= Dpi(80);
             int miniLeft = search.Right + Dpi(12);
             int miniWidth = Math.Min(Dpi(960), Math.Max(0, miniRight - miniLeft));
-            miniMusic.Location = new Point(miniLeft, row1 + (row2 - Dpi(34)) / 2);
-            miniMusic.Size = new Size(miniWidth, Dpi(34));
+            miniMusic.SetBounds(miniLeft, fieldTop, miniWidth, fieldHeight);
             bool miniFits = miniWidth >= miniMin;
             if (!miniFits) PauseMusicIfUnreachable();
             miniMusic.Visible = !settingsOpen && addPage == null && miniFits;
@@ -1705,6 +1715,7 @@ namespace AppManager
 
         private void OnSidebarSelect(string key)
         {
+            if (!TryLeaveCollectionEdit()) return;
             currentCategory = key;
             currentCollection = null;   // 切换分类即退出集合，回到「全部」
             collectionEntered = true;   // 「全部」直接展示分类网格
@@ -1728,6 +1739,7 @@ namespace AppManager
         /// </summary>
         private void OnModeChanged(SidebarControl.ContentMode m)
         {
+            if (!TryLeaveCollectionEdit()) return;
             contentMode = m;
             bool website = m == SidebarControl.ContentMode.Website;
             grid.ShowRowActions = website;
@@ -2181,7 +2193,7 @@ namespace AppManager
         /// <summary>改词和清空共用可取消的离开确认。取消或保存失败时保留正文及原来的结果。</summary>
         private bool ApplySearch()
         {
-            if (textViewer.ResolvingEdits)
+            if (textViewer.ResolvingEdits || confirmingCollectionLeave)
             {
                 searchDebounce.Start();
                 return false;
@@ -2189,14 +2201,20 @@ namespace AppManager
             searchDebounce.Stop();
             if (textViewer.Visible && !textViewer.ConfirmLeave())
             {
-                searchDebounce.Stop();   // 模态确认期间其他刷新可能重新启动了定时器。
-                restoringSearch = true;
-                try { search.Text = appliedSearch; }
-                finally { restoringSearch = false; }
+                RestoreAppliedSearch();
                 return false;
             }
+            if (SearchTextNow != appliedSearch && !TryLeaveCollectionEdit()) return false;
             RefreshGrid();
             return true;
+        }
+
+        private void RestoreAppliedSearch()
+        {
+            searchDebounce.Stop();   // 模态确认期间其他刷新可能重新启动了定时器。
+            restoringSearch = true;
+            try { search.Text = appliedSearch; }
+            finally { restoringSearch = false; }
         }
 
         private bool FlushPendingSearch()
@@ -2208,11 +2226,12 @@ namespace AppManager
         private void RefreshGrid(bool keepViewers)
         {
             // 保存询问的模态消息循环仍在处理搜索计时器，等编辑会话完成后再刷新一次。
-            if (!keepViewers && textViewer != null && textViewer.ResolvingEdits)
+            if (!keepViewers && (confirmingCollectionLeave || (textViewer != null && textViewer.ResolvingEdits)))
             {
                 searchDebounce.Start();
                 return;
             }
+            if (!keepViewers && SearchTextNow != appliedSearch && !TryLeaveCollectionEdit()) return;
             // 目录/过滤条件变化后，旧图标任务不再回写当前列表；与后台赋值同锁。
             lock (iconQueued) { iconGen++; iconQueued.Clear(); }
             cachedVisiblePool = null;   // 列表内容即将重建，资源池缓存同步失效
@@ -2228,7 +2247,7 @@ namespace AppManager
                 HideMusicPlayer();
             }
             // 后台刷新不能提前应用尚未确认的关键词。
-            if (!keepViewers || (!searchDebounce.Enabled && !textViewer.ResolvingEdits)) appliedSearch = SearchTextNow;
+            if (!keepViewers || (!searchDebounce.Enabled && !textViewer.ResolvingEdits && !confirmingCollectionLeave)) appliedSearch = SearchTextNow;
             string kw = appliedSearch.Trim().ToLowerInvariant();
             List<AppInfo> shown = new List<AppInfo>();
 
@@ -3489,7 +3508,7 @@ namespace AppManager
                 SetCollectionSidebarVisible(false);
                 return;
             }
-            if (currentCollection != null && FindCollectionByKey(currentCollection) == null)
+            if (!collectionInfo.IsEditing && currentCollection != null && FindCollectionByKey(currentCollection) == null)
             {
                 currentCollection = null;   // 集合已被删除等：回退「全部」
                 collectionEntered = true;
@@ -3534,15 +3553,13 @@ namespace AppManager
         /// <summary>集合信息页：选中自定义集合、未进入内容且非搜索态时展示名称/简介/封面/进入。</summary>
         private void UpdateCollectionInfo()
         {
-            if (KeepCollectionCreatePage()) return;
-            // 确认离开文档期间，输入框可能已经清空，信息页仍要跟随已生效的查询。
-            bool searching = !string.IsNullOrWhiteSpace(appliedSearch);
             if (collectionInfo.IsEditing)
             {
-                // 冲突重读可能清掉原集合键，后台刷新仍须保留草稿。主动切换分类、进入内容或搜索时才退出。
-                if (!collectionEntered && !searching) return;
-                collectionInfo.EndEdit();
+                collectionInfo.RefreshValidation();
+                return;
             }
+            // 确认离开文档期间，输入框可能已经清空，信息页仍要跟随已生效的查询。
+            bool searching = !string.IsNullOrWhiteSpace(appliedSearch);
             bool show = collectionSidebarShown
                 && currentCollection != null
                 && !collectionEntered
@@ -4025,7 +4042,8 @@ namespace AppManager
         private void EnterCollection(string key)
         {
             if (!collectionSidebar.Visible) return;
-            collectionInfo.EndEdit();   // 进入内容前放弃未保存的页内编辑
+            if (!string.IsNullOrEmpty(key) && FindCollectionByKey(key) == null) return;
+            if (!TryLeaveCollectionEdit()) return;
             if (string.IsNullOrEmpty(key))
             {
                 currentCollection = null;
@@ -4034,7 +4052,6 @@ namespace AppManager
             }
             else
             {
-                if (FindCollectionByKey(key) == null) return;
                 currentCollection = key;
                 collectionEntered = true;
                 revealActiveCollection = true;
@@ -4049,7 +4066,8 @@ namespace AppManager
         {
             if (!collectionSidebar.Visible) return;
             if (collectionInfo.IsEditing && !collectionInfo.IsCreating && key == currentCollection) return;
-            collectionInfo.EndEdit();   // 切换集合即放弃未保存的页内编辑
+            if (!string.IsNullOrEmpty(key) && FindCollectionByKey(key) == null) return;
+            if (!TryLeaveCollectionEdit()) return;
             if (string.IsNullOrEmpty(key))
             {
                 currentCollection = null;
@@ -4058,7 +4076,6 @@ namespace AppManager
             }
             else
             {
-                if (FindCollectionByKey(key) == null) return;
                 currentCollection = key;
                 collectionEntered = false;
                 revealActiveCollection = true;
@@ -4129,7 +4146,7 @@ namespace AppManager
             string key = CollectionKeys.GetKey(c);
             if (collectionInfo.IsEditing && !collectionInfo.IsCreating && key == currentCollection) return;
             if (search.Text.Length > 0 && textViewer.Visible && !textViewer.ConfirmLeave()) return;
-            collectionInfo.EndEdit();   // 先退出可能存在的页内编辑，避免把旧表单数据带到另一个集合
+            if (!TryLeaveCollectionEdit()) return;
             currentCollection = key;
             collectionEntered = false;
             revealActiveCollection = true;
@@ -7349,8 +7366,7 @@ namespace AppManager
                 importTip.Show("正在处理桌面文件，请在操作完成后打开设置。", this, settingsBtn.Left, settingsBtn.Bottom, 3500);
                 return;
             }
-            if (collectionInfo.HasUnsavedEdit && !ConfirmDialog.Show("打开设置",
-                "当前集合还有未保存的修改。打开设置会放弃这些修改。", "放弃并打开", "继续编辑")) return;
+            if (!TryLeaveCollectionEdit()) return;
             DiscardAddPage();   // 托盘菜单「设置」：放弃正在进行的添加；主内容区马上又要隐藏，不必先恢复
             DiscardCoverPage();   // 同样放弃正在进行的选封面
             settingsOpen = true;

@@ -539,7 +539,11 @@ namespace AppManager.Controls
         private void PaintItem(Graphics g, Item item, int index, Rectangle r)
         {
             bool active = item.Key == activeKey || (item.IsAll && activeKey.Length == 0);
-            if (active) Draw.FillRoundedRect(g, activeBrush, r, Radius);
+            if (active)
+            {
+                Draw.FillRoundedRect(g, activeBrush, r, Radius);
+                Draw.DrawRailMarker(g, r, DpiHelper.ForControl(this));
+            }
             else if (index == hoverIndex) Draw.FillRoundedRect(g, hoverBrush, r, Radius);
             if (index == externalDragIndex)
                 Draw.DrawRoundedRect(g, dropPen, r, Radius);

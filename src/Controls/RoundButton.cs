@@ -80,7 +80,7 @@ namespace AppManager.Controls
             }
             else if (_accent)
             {
-                Color bg = Pressed ? Theme.AccentPressed : (Hovered ? Theme.AccentHover : Theme.Accent);
+                Color bg = Pressed || menuOpen ? Theme.AccentPressed : (Hovered ? Theme.AccentHover : Theme.Accent);
                 using (SolidBrush b = new SolidBrush(bg)) Draw.FillRoundedRect(g, b, r, radius);
             }
             else

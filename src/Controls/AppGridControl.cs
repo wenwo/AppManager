@@ -26,7 +26,8 @@ namespace AppManager.Controls
         private readonly HashSet<int> selectedSet = new HashSet<int>();   // 多选命中判断 O(1)，列表仍保留选择顺序
         private int selectAnchor = -1;      // 连选锚点
         private bool collapseOnUp;          // 已选多项时普通点击：未拖动则在松手时收敛为单项
-        private readonly SolidBrush selectRowBrush = new SolidBrush(Theme.SelectionBg);
+        private readonly SolidBrush selectRowBrush = new SolidBrush(Theme.SelectedCard);
+        private readonly SolidBrush selectionHoverBrush = new SolidBrush(Theme.SelectionBg);
         private readonly Pen selectPen = new Pen(Theme.Accent, 2f);
 
         // 复用的绘制资源：避免每帧为每个条目新建画笔/字体/路径，降低 GDI 句柄抖动
@@ -40,6 +41,7 @@ namespace AppManager.Controls
         private string cellTipText = string.Empty;
         private readonly SolidBrush actionBlueBrush = new SolidBrush(Theme.AccentText);
         private readonly SolidBrush actionRedBrush = new SolidBrush(Theme.RowDangerText);
+        private readonly StringFormat gridTitleFormat = CreateGridTitleFormat();
         private Font subFont;
         private Font actionFont;
         private Font headerFont;   // 列表表头字体（与辅助信息同级，避免过度加粗）
@@ -260,12 +262,15 @@ namespace AppManager.Controls
 
         private Func<AppInfo, string> categoryTextProvider;
         private readonly Dictionary<AppInfo, string> categoryTextCache = new Dictionary<AppInfo, string>();
+        private readonly Dictionary<string, List<string>> categorySplitCache =
+            new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        private static readonly List<string> EmptyCategoryList = new List<string>();
 
         /// <summary>由外部提供：返回条目「所属」分类的显示文本（多个用逗号分隔）。</summary>
         public Func<AppInfo, string> CategoryTextProvider
         {
             get { return categoryTextProvider; }
-            set { categoryTextProvider = value; categoryTextCache.Clear(); }
+            set { categoryTextProvider = value; categoryTextCache.Clear(); categorySplitCache.Clear(); }
         }
 
         /// <summary>列表「大小/时间」列缓存项：显示文本与排序值一次读取，重绘不再读盘。</summary>
@@ -313,6 +318,7 @@ namespace AppManager.Controls
                 cellTip.Dispose();
                 actionBlueBrush.Dispose();
                 actionRedBrush.Dispose();
+                gridTitleFormat.Dispose();
                 // subFont/actionFont/headerFont 来自 Theme 字体缓存（应用生命周期共享），不得在此释放
                 if (gridItemPath != null) gridItemPath.Dispose();
                 accentPen.Dispose();
@@ -321,6 +327,7 @@ namespace AppManager.Controls
                 headerLinePen.Dispose();
                 cardBorderPen.Dispose();
                 selectRowBrush.Dispose();
+                selectionHoverBrush.Dispose();
                 selectPen.Dispose();
                 pathFormat.Dispose();
             }
@@ -345,6 +352,16 @@ namespace AppManager.Controls
             return sf;
         }
 
+        private static StringFormat CreateGridTitleFormat()
+        {
+            StringFormat sf = new StringFormat();
+            sf.Alignment = StringAlignment.Center;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            sf.FormatFlags = StringFormatFlags.LineLimit;
+            return sf;
+        }
+
         public void SetApps(List<AppInfo> list)
         {
             // 记录旧选中条目的稳定键，替换后按键恢复：后台重扫/刷新不应打断用户的多选
@@ -359,7 +376,8 @@ namespace AppManager.Controls
             apps.Clear();
             apps.AddRange(list);
             categoryTextCache.Clear();
-            for (int i = 0; i < apps.Count; i++) CategoryList(apps[i]);   // 预计算并缓存，绘制路径不再同步读库
+            categorySplitCache.Clear();
+            for (int i = 0; i < apps.Count; i++) CategoryText(apps[i]);   // 预热原始文本，拆分结果按需缓存
             selected.Clear();
             selectedSet.Clear();
             selectAnchor = -1;
@@ -811,12 +829,11 @@ namespace AppManager.Controls
             return actionReserveMax * (ActionBtnW + ActionBtnGap);
         }
 
-        /// <summary>条目所属分类拆分结果（去空白、忽略空项），供测量与绘制共用。</summary>
-        private List<string> CategoryList(AppInfo a)
+        /// <summary>读取并缓存条目所属分类原始文本；失败时回退条目自身分类。</summary>
+        private string CategoryText(AppInfo a)
         {
-            List<string> cats = new List<string>();
+            if (a == null) return string.Empty;
             string text;
-            if (a == null) return cats;
             if (!categoryTextCache.TryGetValue(a, out text))
             {
                 try { text = categoryTextProvider != null ? categoryTextProvider(a) : a.Category; }
@@ -826,15 +843,30 @@ namespace AppManager.Controls
                     Paths.LogError(ex);
                     text = a.Category;
                 }
-                categoryTextCache[a] = text ?? string.Empty;
+                text = text ?? string.Empty;
+                categoryTextCache[a] = text;
             }
-            if (string.IsNullOrEmpty(text)) return cats;
+            return text;
+        }
+
+        /// <summary>条目所属分类拆分结果（去空白、忽略空项），按原始文本按需共享。</summary>
+        private List<string> CategoryList(AppInfo a)
+        {
+            string text = CategoryText(a);
+            if (text.Length == 0) return EmptyCategoryList;
+            List<string> cats;
+            if (categorySplitCache.TryGetValue(text, out cats)) return cats;
+
+            cats = new List<string>();
             string[] raw = text.Split(',');
             for (int i = 0; i < raw.Length; i++)
             {
                 string s = raw[i].Trim();
                 if (s.Length > 0) cats.Add(s);
             }
+            if (cats.Count == 0) cats = EmptyCategoryList;
+            // 数据库分页外的列表也可能很长，达到上限后只做即时拆分。
+            if (categorySplitCache.Count < 512 && text.Length <= 512) categorySplitCache[text] = cats;
             return cats;
         }
 
@@ -1051,6 +1083,11 @@ namespace AppManager.Controls
             int last = Math.Min(apps.Count, (lastRow + 1) * cols) - 1;
             int iconSize = Dpi(Theme.IconSize), iconTop = Dpi(10), textTop = iconTop + iconSize + Dpi(6);
             int placeholderRadius = Dpi(Theme.CornerRadius), dot = Dpi(8);
+            int titleInset = Dpi(8);
+            int titleAreaHeight = GridItemHeight - textTop - Dpi(2);
+            int titleHeight = Math.Min(titleAreaHeight, (int)Math.Ceiling(Font.GetHeight(g.DpiY)) * 2);
+            Rectangle title = new Rectangle(titleInset, textTop + (titleAreaHeight - titleHeight) / 2,
+                GridItemWidth - titleInset * 2, titleHeight);
             for (int i = firstRow * cols; i <= last; i++)
             {
                 Rectangle r = GridRect(i);
@@ -1067,7 +1104,7 @@ namespace AppManager.Controls
 
                 g.TranslateTransform(shadowRect.X, shadowRect.Y);
                 bool selectedCard = IsSelected(i);
-                g.FillPath(selectedCard ? selectRowBrush : hover ? hoverBrush : cardBrush, gridItemPath);
+                g.FillPath(selectedCard ? (hover ? selectionHoverBrush : selectRowBrush) : hover ? hoverBrush : cardBrush, gridItemPath);
                 g.DrawPath(selectedCard ? selectPen : cardBorderPen, gridItemPath);
 
                 AppInfo a = apps[i];
@@ -1082,8 +1119,7 @@ namespace AppManager.Controls
                     using (SolidBrush pb = new SolidBrush(Theme.SegmentBg))
                         Draw.FillRoundedRect(g, pb, ir, placeholderRadius);
                 }
-                Rectangle tr = new Rectangle(0, textTop, r.Width, r.Height - textTop - Dpi(2));
-                Draw.DrawStringCenter(g, a.DisplayName(), Font, textBrush, tr);
+                g.DrawString(a.DisplayName(), Font, textBrush, title, gridTitleFormat);
                 if (a.IsFavorite)
                     g.FillEllipse(favoriteBrush, r.Width - dot * 2, Dpi(6), dot, dot);
 
@@ -1116,9 +1152,10 @@ namespace AppManager.Controls
 
                 // 独立卡片：白底圆角；选中强调色淡底 + 描边，悬停浅灰
                 bool sel = IsSelected(i);
+                bool hover = i == hoverIndex;
                 using (GraphicsPath cp = Draw.RoundedPath(r, ListCardRadius))
                 {
-                    g.FillPath(sel ? selectRowBrush : (i == hoverIndex ? rowHoverBrush : cardBrush), cp);
+                    g.FillPath(sel ? (hover ? selectionHoverBrush : selectRowBrush) : (hover ? rowHoverBrush : cardBrush), cp);
                     g.DrawPath(sel ? selectPen : cardBorderPen, cp);
                 }
 

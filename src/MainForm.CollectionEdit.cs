@@ -12,9 +12,7 @@ namespace AppManager
     /// </summary>
     public partial class MainForm
     {
-        // 新建页打开期间的上下文：在哪个分类、当时的搜索词、创建后要一起加入的资源（没有则为 null）。
-        private string collectionCreateCategory;
-        private string collectionCreateSearch;
+        private bool confirmingCollectionLeave;
         private List<AppInfo> collectionCreateJoin;
 
         private string SearchTextNow
@@ -59,17 +57,13 @@ namespace AppManager
                 collectionInfo.SetEditLocation(parentCollectionKey);
                 return;
             }
-            // 正在编辑别的集合且有没保存的改动：先问一句，不直接丢掉
-            if (collectionInfo.HasUnsavedEdit && !ConfirmDialog.Show("新建集合",
-                "正在编辑的集合还有没保存的修改，新建会放弃这些修改。", "放弃并新建", "继续编辑")) return;
+            if (!TryLeaveCollectionEdit()) return;
             // 和选中 / 编辑集合一样先退出查看器与播放器，不让它们被新建页盖在下面继续运行
             HideImageViewer();
             HideTextViewer();
             HideArchiveViewer();
             HideVideoPlayer();
             HideMusicPlayer();
-            collectionCreateCategory = currentCategory;
-            collectionCreateSearch = SearchTextNow;
             collectionCreateJoin = join;
             collectionInfo.Visible = true;
             collectionInfo.BringToFront();
@@ -77,27 +71,31 @@ namespace AppManager
             SyncContentVisibility();
         }
 
-        /// <summary>
-        /// 新建页开着时的后台刷新（自动重扫、图标回调等）不能把它关掉：只按最新数据重新校验。
-        /// 换了分类、搜索词变了或集合侧栏不可用时才放弃新建。返回 true 表示新建页继续保留。
-        /// </summary>
-        private bool KeepCollectionCreatePage()
+        /// <summary>主动导航先确认再改变选中项，后台刷新不参与草稿的去留。</summary>
+        private bool TryLeaveCollectionEdit()
         {
-            if (!collectionInfo.IsCreating)
+            if (collectionInfo == null || !collectionInfo.IsEditing) return true;
+            if (confirmingCollectionLeave) return false;
+            if (collectionInfo.HasUnsavedDraft)
             {
-                collectionCreateJoin = null;
-                return false;
-            }
-            if (collectionSidebarShown
-                && string.Equals(collectionCreateCategory, currentCategory, StringComparison.Ordinal)
-                && string.Equals(collectionCreateSearch, SearchTextNow, StringComparison.Ordinal))
-            {
-                collectionInfo.RefreshValidation();
-                return true;
+                collectionInfo.CaptureEditFocus(true);
+                confirmingCollectionLeave = true;
+                bool discard;
+                try { discard = ConfirmDialog.Show("离开集合编辑", "集合还有未保存的修改，离开会放弃这些修改。", "放弃并离开", "继续编辑"); }
+                finally { confirmingCollectionLeave = false; }
+                if (!discard)
+                {
+                    collectionSidebar.SetActive(currentCollection ?? string.Empty);
+                    sidebar.SetActive(currentCategory);
+                    sidebar.Mode = contentMode;
+                    RestoreAppliedSearch();
+                    collectionInfo.RestoreEditFocus();
+                    return false;
+                }
             }
             collectionCreateJoin = null;
             collectionInfo.EndEdit();
-            return false;
+            return true;
         }
 
         /// <summary>

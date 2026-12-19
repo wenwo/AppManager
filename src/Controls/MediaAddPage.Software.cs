@@ -28,6 +28,8 @@ namespace AppManager.Controls
         private SearchField appSearch;
         private ToggleSwitch systemToggle;
         private Rectangle systemLabelRect;
+        private bool softwareHeaderStacked;
+        private bool softwareHeaderUltraCompact;
         private readonly Dictionary<AppInfo, Bitmap> appIcons = new Dictionary<AppInfo, Bitmap>();
         private int iconGen;
         private bool iconsStarted;
@@ -105,8 +107,8 @@ namespace AppManager.Controls
             bool searching = (keyword ?? string.Empty).Trim().Length > 0;
             // 关着「显示系统工具」时，说明还有多少项没列出来，避免以为软件丢了
             string empty = hidden > 0 ? "没有" + (searching ? "匹配的" : "可添加的") + "已安装软件；打开「显示系统工具」还有 " + hidden + " 项。"
-                : installed.Count == 0 ? "没有可添加的已安装软件。便携程序可以从左侧的位置里找 .exe。"
-                : "没有匹配的软件。便携程序可以从左侧的位置里找 .exe。";
+                : installed.Count == 0 ? "暂无软件，可从左侧查找 .exe。"
+                : "未找到匹配的软件，可从左侧查找 .exe。";
             SetBrowseItems(null, rows, empty);
             folderSummary = (searching ? "找到 " : "共 ") + visible.Count + " 个" + (hidden > 0 ? " · 另有 " + hidden + " 个系统工具未显示" : string.Empty);
             RefreshState();
@@ -157,22 +159,56 @@ namespace AppManager.Controls
 
         private void LayoutSoftwareHeader()
         {
-            if (appSearch == null || browseFrame.Width <= 0) return;
+            softwareHeaderStacked = false;
+            softwareHeaderUltraCompact = false;
+            if (appSearch == null || browseFrame.Width <= 0 || !showingApps) return;
             int toggleW = Dpi(40);
-            Rectangle toggle = new Rectangle(allButton.Left - Dpi(12) - toggleW, browseFrame.Y + Dpi(10), toggleW, Dpi(24));
-            systemToggle.Bounds = toggle;
-            int labelW = Dpi(86);
-            systemLabelRect = new Rectangle(toggle.X - Dpi(6) - labelW, browseFrame.Y + Dpi(8), labelW, Dpi(28));
             int left = browseFrame.X + Dpi(8);
-            int searchW = Math.Max(Dpi(120), Math.Min(Dpi(260), systemLabelRect.X - Dpi(16) - left));
-            appSearch.Bounds = new Rectangle(left, browseFrame.Y + Dpi(6), searchW, Dpi(32));
+            int labelW = Dpi(86);
+            int toggleX = allButton.Left - Dpi(12) - toggleW;
+            int labelX = toggleX - Dpi(6) - labelW;
+            int searchW = labelX - Dpi(16) - left;
+            if (searchW < Dpi(120))
+            {
+                softwareHeaderStacked = true;
+                softwareHeaderUltraCompact = left + labelW + Dpi(6) + toggleW + Dpi(8) > allButton.Left;
+                appSearch.Bounds = new Rectangle(left, browseFrame.Y + Dpi(6),
+                    Math.Max(0, browseFrame.Width - Dpi(16)), Dpi(32));
+                int rowY = browseFrame.Y + Dpi(44);
+                if (softwareHeaderUltraCompact)
+                {
+                    Rectangle toggle = new Rectangle(browseFrame.Right - Dpi(8) - toggleW, rowY, toggleW, Dpi(24));
+                    systemToggle.Bounds = toggle;
+                    systemLabelRect = new Rectangle(left, rowY - Dpi(2), Math.Max(0, toggle.X - left - Dpi(6)), Dpi(28));
+                    allButton.Left = Math.Max(browseFrame.X + Dpi(8), browseFrame.Right - Dpi(8) - allButton.Width);
+                    allButton.Top = browseFrame.Y + Dpi(78);
+                }
+                else
+                {
+                    systemLabelRect = new Rectangle(left, rowY - Dpi(2), labelW, Dpi(28));
+                    systemToggle.Bounds = new Rectangle(systemLabelRect.Right + Dpi(6), rowY, toggleW, Dpi(24));
+                    allButton.Top = rowY;
+                }
+                return;
+            }
+            systemToggle.Bounds = new Rectangle(toggleX, browseFrame.Y + Dpi(10), toggleW, Dpi(24));
+            systemLabelRect = new Rectangle(labelX, browseFrame.Y + Dpi(8), labelW, Dpi(28));
+            appSearch.Bounds = new Rectangle(left, browseFrame.Y + Dpi(6), Math.Min(Dpi(260), searchW), Dpi(32));
         }
 
         /// <summary>数量独占一行，窄窗口也能看清隐藏的系统工具数。</summary>
         private void PaintInstalledHeader(Graphics g)
         {
             Rectangle browse = browseFrame;
-            Rectangle summary = new Rectangle(appSearch.Left, browse.Y + Dpi(40), Math.Max(0, browse.Width - Dpi(16)), Dpi(22));
+            Rectangle summary;
+            if (!softwareHeaderStacked)
+                summary = new Rectangle(appSearch.Left, browse.Y + Dpi(40), Math.Max(0, browse.Width - Dpi(16)), Dpi(22));
+            else if (softwareHeaderUltraCompact)
+                summary = new Rectangle(browse.X + Dpi(8), browse.Y + Dpi(78),
+                    Math.Max(0, allButton.Left - browse.X - Dpi(16)), Dpi(22));
+            else
+                summary = new Rectangle(browse.X + Dpi(8), browse.Y + Dpi(78),
+                    Math.Max(0, browse.Width - Dpi(16)), Dpi(22));
             if (summary.Width > 0 && !string.IsNullOrEmpty(folderSummary))
                 TextRenderer.DrawText(g, folderSummary, Theme.CaptionFont, summary, Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);

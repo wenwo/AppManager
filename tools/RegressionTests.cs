@@ -280,6 +280,7 @@ namespace AppManager
                 Run("credential picker clears stale previews, preserves choices and explains mixed formats", CredentialPicker);
                 Run("credential auto import reserves missing entries and stops when the same-volume target fails", CredentialImportTargets);
                 Run("add page for folders and software: checks folders, blocks drives, lists installed software with .exe files", MediaAddPageFolderAndSoftware);
+                Run("add page keeps header actions separate on narrow high-DPI screens", AddPageHeaderLayout);
                 Run("add page opens inside the main window, stays on top, follows resizes and restores the main content", MediaAddPageInMainWindow);
                 Run("embedded pages: cover page inside the main window keeps the edit, desktop backup list is a busy-aware settings section", EmbeddedPages);
                 Run("line icons scale with the display DPI, stay centred and ignore the size of their box", IconsScaleWithDpi);
@@ -3758,6 +3759,9 @@ namespace AppManager
                             Check(page.NavWidth == DpiHelper.Scale(220, dpi) && back.Right <= page.NavWidth
                                 && row.Left >= page.NavWidth && row.Right <= page.Width,
                                 "settings layout is not split into nav and content at " + dpi + " DPI: " + row + " / " + back.Bounds);
+                            Rectangle title = (Rectangle)ReadField(page, "paneTitleRect");
+                            Check(Math.Abs(title.Top + title.Bottom - back.Top - back.Bottom) <= 2,
+                                "settings header is not aligned with the back button at " + dpi);
                             page.Width += 20;   // 第二轮：普通改大小触发的重新布局
                         }
                     }
@@ -5059,7 +5063,9 @@ namespace AppManager
                 submit.Invoke(info, new object[] { false });
                 Check(info.IsCreating && config.DatabaseRevision == revision, "duplicate name was saved");
 
-                // 连续新建：建好后留在新建页，位置保留、其余清空
+                // 连续新建：新选的位置成为下一份草稿的初始位置
+                info.BeginCreate("照片", "", 0, null);
+                info.SetEditLocation(rootA);
                 nameBox().Text = " P十月 ";
                 descBox().Text = "国庆";
                 Check(issue.GetValue(info) == null, "free name was flagged");
@@ -5067,16 +5073,38 @@ namespace AppManager
                 ResourceCollection october = CollectionOps.FindByKey(config, rootA + "/P十月");
                 Check(october != null && october.Description == "国庆" && config.DatabaseRevision > revision,
                     "create-and-continue did not save the collection");
-                Check(info.IsCreating && nameBox().Text.Length == 0 && descBox().Text.Length == 0 && info.EditParentKey == rootA,
+                Check(info.IsCreating && !info.HasUnsavedDraft && nameBox().Text.Length == 0 && descBox().Text.Length == 0 && info.EditParentKey == rootA,
                     "create-and-continue did not reset the page for the next collection");
                 Check(current.GetValue(form) == null && expanded.Contains(rootA), "create-and-continue changed the selection or left the parent collapsed");
 
-                // 后台刷新不关新建页；搜索词一变就放弃
+                // 后台刷新不能提前应用搜索；继续编辑恢复原搜索词、内容和选区
                 nameBox().Text = "草稿";
                 Invoke(form, "RefreshGrid");
                 Check(info.IsCreating && nameBox().Text == "草稿", "a background refresh closed the create page");
+                descBox().Text = "保留简介";
+                descBox().Focus();
+                descBox().Select(1, 2);
+                search.Focus();
                 search.Text = "x";
-                Invoke(form, "RefreshGrid");
+                Invoke(form, "RefreshGrid", true);
+                Check(info.IsCreating && nameBox().Text == "草稿", "pending search discarded a draft on background refresh");
+                ClickConfirmation(delegate { Invoke(form, "ApplySearch"); }, false);
+                Check(info.IsCreating && search.Text == "" && nameBox().Text == "草稿" && descBox().Focused
+                    && descBox().SelectedText == "留简", "declining search lost the draft, focus or search state");
+                ClickConfirmation(delegate { Invoke(form, "OnSidebarSelect", "视频"); }, false);
+                Check(info.IsCreating && (string)ReadField(form, "currentCategory") == "照片", "declining category navigation left create");
+                ClickConfirmation(delegate { Invoke(form, "OnCollectionSelected", rootB); }, false);
+                Check(info.IsCreating && current.GetValue(form) == null, "declining selection left create");
+                form.Hide();
+                form.Show();
+                Check(info.IsCreating && nameBox().Text == "草稿", "temporarily hiding the window discarded a draft");
+                ClickConfirmation(delegate { Invoke(form, "ExitApp"); }, false);
+                Check(info.IsCreating && !form.IsDisposed && nameBox().Text == "草稿", "declining exit discarded a draft");
+                ClickConfirmation(delegate { Invoke(form, "PickFiles"); }, false);
+                Check(info.IsCreating && ReadField(form, "addPage") == null && nameBox().Text == "草稿",
+                    "opening the add page bypassed collection draft protection");
+                search.Text = "x";
+                ClickConfirmation(delegate { Invoke(form, "RefreshGrid"); }, true);
                 Check(!info.IsEditing, "starting a search kept the create page open");
                 search.Text = string.Empty;
                 Invoke(form, "RefreshGrid");
@@ -5427,6 +5455,8 @@ namespace AppManager
                 panel.RestoreEditFocus();
                 Check(desc.Focused && desc.SelectionStart == 1 && desc.SelectionLength == 2,
                     "description focus or selection was not restored");
+                panel.SetEditLocation("col:照片/旅行");
+                Check(desc.Focused && desc.SelectedText == "行简", "changing the location lost the description selection");
                 ClickConfirmation(delegate { panel.CancelEdit(); }, false);
                 Check(panel.IsEditing && desc.Focused && desc.Text == "一行简介"
                     && desc.SelectionStart == 1 && desc.SelectionLength == 2,
@@ -5456,9 +5486,28 @@ namespace AppManager
                 };
                 Check(ReadField(panel, "nameIssue") != null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
                     "empty-name edit actions were not clickable");
+                Check(hitCenter("coverRect") == 3 && hitCenter("btnAutoRect") == -1, "empty cover should offer file selection");
+                panel.SetEditCoverBitmap("custom.png", new Bitmap(80, 50));
+                Check(hitCenter("coverRect") == -1 && hitCenter("btnAutoRect") == 4, "custom cover confused with empty cover");
+                type.GetMethod("AutoCover", Private).Invoke(panel, null);
+                Check(hitCenter("coverRect") == 3, "automatic cover did not restore the empty state");
                 name.Text = "可保存";
                 Check(ReadField(panel, "nameIssue") == null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
                     "valid edit actions were not clickable");
+                int submitted = 0;
+                panel.EditSaveRequested += delegate { submitted++; };
+                Rectangle save = (Rectangle)ReadField(panel, "btnSaveRect");
+                Action<string, MouseButtons> mouse = (action, button) => type.GetMethod(action, Private).Invoke(panel,
+                    new object[] { new MouseEventArgs(button, 1, save.Left + 5, save.Top + 5, 0) });
+                mouse("OnMouseDown", MouseButtons.Left);
+                mouse("OnMouseUp", MouseButtons.Right);
+                Check(submitted == 0, "right release committed a left press");
+                type.GetMethod("OnMouseCaptureChanged", Private).Invoke(panel, new object[] { EventArgs.Empty });
+                mouse("OnMouseUp", MouseButtons.Left);
+                Check(submitted == 0, "lost capture left create pressed");
+                mouse("OnMouseDown", MouseButtons.Left);
+                mouse("OnMouseUp", MouseButtons.Left);
+                Check(submitted == 1, "matching click did not submit exactly once");
                 panel.DraftValidator = delegate { return "这个位置已经有「可保存」了，请换一个名称。"; };
                 panel.RefreshValidation();
                 Check(ReadField(panel, "nameIssue") != null && hitCenter("btnSaveRect") == 5 && hitCenter("btnContinueRect") == 7,
@@ -5607,7 +5656,9 @@ namespace AppManager
                 Check(name.Text == "本地草稿", "editing the same collection reset its draft");
                 Invoke(form, "OnCollectionSelected", CollectionKeys.GetKey(c));
                 Check(p.IsEditing && name.Text == "本地草稿", "selecting the same collection closed its draft");
-                Invoke(form, "EnterCollection", CollectionKeys.GetKey(c));
+                ClickConfirmation(delegate { Invoke(form, "EnterCollection", CollectionKeys.GetKey(c)); }, false);
+                Check(p.IsEditing && name.Text == "本地草稿", "declining enter discarded an edit");
+                ClickConfirmation(delegate { Invoke(form, "EnterCollection", CollectionKeys.GetKey(c)); }, true);
                 Check(!p.IsEditing && (bool)ReadField(form, "collectionEntered"), "explicit enter was blocked");
             }
         }
@@ -5952,16 +6003,51 @@ namespace AppManager
                     Rectangle notice = (Rectangle)ReadField(p, "noticeRect");
                     Check(p.ClientRectangle.Contains(((Panel)ReadField(p, "namePanel")).Bounds)
                         && notice.Width >= DpiHelper.Scale(260, dpi) && p.ClientRectangle.Contains(notice)
-                        && !notice.IntersectsWith(save), "name or feedback outside panel: " + size + " @" + dpi);
+                        && !notice.IntersectsWith(save) && !notice.IntersectsWith((Rectangle)ReadField(p, "hintRect")),
+                        "name or feedback outside panel: " + size + " @" + dpi);
                     foreach (string field in new[] { "btnContinueRect", "btnSaveRect", "btnCancelRect", "locationRect", "coverRect", "btnAutoRect" })
                         Check(p.ClientRectangle.Contains((Rectangle)ReadField(p, field)), field + " outside " + size + " @" + dpi);
                     Panel desc = (Panel)ReadField(p, "descPanel");
+                    Check(((Panel)ReadField(p, "namePanel")).Bottom <= ((Rectangle)ReadField(p, "locationRect")).Top,
+                        "the first focused field should come before the location");
+                    Check(((Rectangle)ReadField(p, "btnNextPageRect")).IsEmpty && ((Rectangle)ReadField(p, "btnPrevPageRect")).IsEmpty,
+                        "single page should not reserve navigation buttons");
                     Check(desc.Bottom <= save.Top && p.ClientRectangle.Contains(desc.Bounds) && (bool)ReadField(p, "pickerVisible"),
                         "description overlaps actions or picker disappeared at " + size + " @" + dpi);
                     Rectangle thumb = (Rectangle)p.GetType().GetMethod("ThumbRectFor", Private).Invoke(p, new object[] { 0 });
                     Check(!thumb.IsEmpty && ((Rectangle)ReadField(p, "cardRect")).Contains(thumb)
                         && thumb.Bottom <= save.Top && thumb.Top >= ((Rectangle)ReadField(p, "btnPasteRect")).Bottom,
                         "candidate image overlaps another control at " + size + " @" + dpi);
+                }
+                p.BeginCreate(new string('长', 80), "", 0, null);
+                foreach (int dpi in new[] { 96, 120, 144, 192 })
+                foreach (Size size in new[] { new Size(280, 300), new Size(240, 240), new Size(420, 190), new Size(180, 150),
+                    new Size(116, 500), new Size(325, 410), new Size(439, 479), new Size(440, 480), new Size(320, 320) })
+                {
+                    SetDpi(host, dpi, new Rectangle(0, 0, 800, 500));
+                    p.Size = new Size(DpiHelper.Scale(size.Width, dpi), DpiHelper.Scale(size.Height, dpi));
+                    p.GetType().GetMethod("EnsureLayout", Private).Invoke(p, null);
+                    List<Rectangle> occupied = new List<Rectangle> { ((Panel)ReadField(p, "namePanel")).Bounds };
+                    Check(occupied[0].Width > 0 && p.ClientRectangle.Contains(occupied[0]), "missing name at " + size);
+                    if (size.Height >= 240) Check(!((Rectangle)ReadField(p, "locationRect")).IsEmpty, "missing parent at " + size);
+                    if (size.Width >= 320 && size.Height >= 320)
+                        Check(!((Rectangle)ReadField(p, "coverRect")).IsEmpty && ((Panel)ReadField(p, "descPanel")).Height > 0,
+                            "optional fields disappeared at " + size + " @" + dpi);
+                    foreach (string field in new[] { "descPanel", "btnContinueRect", "btnSaveRect", "btnCancelRect", "locationRect",
+                        "coverRect", "btnFileRect", "btnPasteRect", "btnAutoRect", "hintRect", "noticeRect", "nameStatusRect" })
+                    {
+                        Rectangle r = field == "descPanel" ? ((Panel)ReadField(p, field)).Bounds : (Rectangle)ReadField(p, field);
+                        if (r.IsEmpty) continue;
+                        Check(p.ClientRectangle.Contains(r) && !occupied.Exists(other => other.IntersectsWith(r)),
+                            field + " overlaps or overflows at " + size + " @" + dpi);
+                        occupied.Add(r);
+                    }
+                    using (Bitmap probe = new Bitmap(1, 1))
+                    using (Graphics g = Graphics.FromImage(probe))
+                    {
+                        string fit = (string)p.GetType().GetMethod("FitLocationText", Private).Invoke(p, new object[] { g, 100 });
+                        Check(fit.Contains("…") && g.MeasureString(fit, Theme.BodyFont).Width <= 100, "single location segment overflow");
+                    }
                 }
             }
         }
@@ -10319,6 +10405,30 @@ namespace AppManager
                 // 正常图片：预览给出原始尺寸
                 select(1);
                 Check(box.Text == wide && picker.StatusText.StartsWith("16 × 10") && confirmButton.Enabled, "image preview is wrong: " + picker.StatusText);
+                // 不泵消息，确保旧检查回调排在修改路径、改选和切换目录之后。
+                picker.Confirm();
+                box.Text = sub;
+                Check(!(bool)field(picker, "checking") && confirmButton.Enabled && confirmButton.Text == "使用此封面",
+                    "editing the path did not cancel the old image check");
+                picker.Confirm();
+                select(2);
+                Check(picker.Visible && picker.ResultPath == null && box.Text == tall && confirmButton.Enabled,
+                    "an old check blocked the new grid selection");
+                picker.Confirm();
+                picker.Navigate(sub);
+                PumpUntil(delegate { return grid.EmptyText.Contains("没有图片"); }, 15000);
+                Check(picker.Visible && picker.ResultPath == null && !(bool)field(picker, "checking"),
+                    "navigation kept an old image check");
+                picker.DropPath(wide, true);
+                picker.Confirm();
+                box.Text = tall;
+                PumpUntil(delegate { return grid.Count == 4 && !(bool)field(picker, "previewLoading"); }, 15000);
+                Check(picker.Visible && grid.SelectedImage == tall && box.Text == tall && !picker.StatusText.Contains("只能选一张"),
+                    "a pending drop overwrote the newer typed path");
+                choose.Invoke(picker, new object[] { wide });
+                picker.Confirm();
+                picker.Navigate(sub);
+                Check(!(bool)field(picker, "confirmAfterPreview"), "navigation kept a deferred confirm");
                 // 预览还在读时确定：读完能用就继续确定并返回，记住位置
                 choose.Invoke(picker, new object[] { tall });
                 picker.Confirm();
@@ -10906,6 +11016,48 @@ namespace AppManager
                 PumpUntil(delegate { return confirmed != null; }, 15000);
                 Check(confirmed != null && confirmed.Count == 1 && confirmed[0] == tool && confirmedApps.Count == 1 && confirmedApps[0] == beta,
                     "installed software and programs were not handed over together");
+            }
+        }
+
+        private static void AddPageHeaderLayout()
+        {
+            foreach (bool software in new[] { false, true })
+            using (DpiAwareForm host = new DpiAwareForm { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000) })
+            using (Controls.MediaAddPage page = software
+                ? Controls.MediaAddPage.ForSoftware("添加软件", new List<AppInfo>(), false, root)
+                : new Controls.MediaAddPage("添加文档", "文档", new[] { ".txt" }, root))
+            {
+                host.Controls.Add(page);
+                host.Show();
+                foreach (int dpi in new[] { 96, 120, 144, 168, 192, 96 })
+                {
+                    SetDpi(host, dpi, host.Bounds);
+                    foreach (int width in new[] { DpiHelper.Scale(960, dpi), 1088, 1024, DpiHelper.Scale(640, dpi), DpiHelper.Scale(400, dpi) })
+                    {
+                        page.Size = new Size(width, DpiHelper.Scale(470, dpi));
+                        page.RefreshLayout();
+                        Rectangle browse = (Rectangle)ReadField(page, "browseFrame");
+                        Rectangle list = ((Control)ReadField(page, "fileList")).Bounds;
+                        Check(browse.Contains(list) && list.Height > 0 && !browse.IntersectsWith((Rectangle)ReadField(page, "previewFrame")),
+                            "no room for the file list at " + width + " / " + dpi);
+                        List<Rectangle> actions = new List<Rectangle> { ((Control)ReadField(page, "allButton")).Bounds };
+                        if (software)
+                        {
+                            actions.Add(((Control)ReadField(page, "appSearch")).Bounds);
+                            actions.Add(((Control)ReadField(page, "systemToggle")).Bounds);
+                            actions.Add((Rectangle)ReadField(page, "systemLabelRect"));
+                        }
+                        else actions.Add(((Control)ReadField(page, "upButton")).Bounds);
+                        for (int i = 0; i < actions.Count; i++)
+                        {
+                            Rectangle action = actions[i];
+                            Check(browse.Contains(action) && action.Width > 0 && action.Height > 0 && action.Bottom <= list.Top,
+                                "action escaped header at " + width + " / " + dpi + ": " + action + " in " + browse);
+                            for (int j = 0; j < i; j++)
+                                Check(!action.IntersectsWith(actions[j]), "add actions overlap: " + action + " / " + actions[j]);
+                        }
+                    }
+                }
             }
         }
 
@@ -11531,6 +11683,17 @@ namespace AppManager
                 Check(first.Count == 2 && first[0] == "甲" && first[1] == "乙", "provider text was not split");
                 Check(second.Count == 2, "cached provider text was lost");
                 Check(calls == 1, "category provider ran again after SetApps");
+                grid.CategoryTextProvider = delegate { return "丙, ,丁"; };
+                List<string> updated = (List<string>)categoryList.Invoke(grid, new object[] { apps[0] });
+                Check(updated.SequenceEqual(new[] { "丙", "丁" }), "provider change kept stale categories");
+                grid.CategoryTextProvider = delegate { return null; };
+                Check(((List<string>)categoryList.Invoke(grid, new object[] { apps[0] })).Count == 0, "null category should be empty");
+                grid.CategoryTextProvider = null;
+                grid.SetApps(apps);
+                apps[0].Category = "新分类";
+                grid.SetApps(apps);
+                Check(((List<string>)categoryList.Invoke(grid, new object[] { apps[0] })).SequenceEqual(new[] { "新分类" }),
+                    "refresh kept the previous page's categories");
             }
         }
 
@@ -12006,6 +12169,10 @@ namespace AppManager
                 Control mini = (Control)typeof(MainForm).GetField("miniMusic", Private).GetValue(form);
                 Control search = (Control)typeof(MainForm).GetField("search", Private).GetValue(form);
                 Control toggle = (Control)ReadField(form, "viewToggle"), settings = (Control)ReadField(form, "settingsBtn");
+                int layouts = 0;
+                form.Layout += delegate { layouts++; };
+                form.Width += 50;
+                Check(layouts < 10, "one resize caused " + layouts + " main form layouts");
                 foreach (Controls.SidebarControl.ContentMode mode in new[] { Controls.SidebarControl.ContentMode.Software, Controls.SidebarControl.ContentMode.Website })
                 {
                     Invoke(form, "OnModeChanged", mode);
@@ -14345,7 +14512,7 @@ namespace AppManager
             {
                 host.Controls.Add(gear);
                 host.Controls.Add(grid);
-                grid.SetApps(new List<AppInfo> { new AppInfo { Name = "测试", Key = "a", IsFavorite = true }, new AppInfo { Name = "B", Key = "b" } });
+                grid.SetApps(new List<AppInfo> { new AppInfo { Name = "测试", Key = "a", IsFavorite = true }, new AppInfo { Name = "项目归档与文件管理工具专业版", Key = "b" } });
                 foreach (int dpi in new[] { 96, 120, 144, 168, 192, 96 })
                 {
                     SetDpi(host, dpi, new Rectangle(0, 0, 800, 500));
@@ -14384,6 +14551,19 @@ namespace AppManager
                             && bitmap.GetPixel(x, top + scale(10) + 2).ToArgb() == Theme.SegmentBg.ToArgb(), "grid icon inset at " + dpi);
                         Check(bitmap.GetPixel(card.Right - scale(12), top + scale(10)).ToArgb() == Theme.Accent.ToArgb(), "favourite dot at " + dpi);
                         Check(bitmap.GetPixel(other.Left + scale(6), other.Top + scale(30)).ToArgb() == Theme.Card.ToArgb(), "empty clip skipped a card");
+                        if (dpi == 96)
+                        {
+                            int firstInk = other.Bottom, lastInk = 0;
+                            for (int y = other.Top + 70; y < other.Bottom - 1; y++)
+                                for (int tx = other.Left + 1; tx < other.Right - 1; tx++)
+                                    if (IsInk(bitmap.GetPixel(tx, y)))
+                                    {
+                                        firstInk = Math.Min(firstInk, y);
+                                        lastInk = Math.Max(lastInk, y);
+                                        Check(tx >= other.Left + 4 && tx < other.Right - 4, "long grid title touches the border");
+                                    }
+                            Check(lastInk - firstInk > 20, "long grid title was cut to a single line");
+                        }
                     }
                 }
             }
@@ -14782,6 +14962,18 @@ namespace AppManager
                     && !string.IsNullOrEmpty(close.AccessibleName), "top bar buttons have no accessible name");
                 Label toggleLabel = (Label)typeof(MainForm).GetField("toggleLabel", Private).GetValue(form);
                 Check(!toggleLabel.TabStop, "the toggle caption steals a tab stop from the switch itself");
+                Controls.RoundButton primary = (Controls.RoundButton)add;
+                Check(primary.Accent && !((Controls.RoundButton)organize).Accent, "add is not the primary action");
+                using (Bitmap bitmap = new Bitmap(add.Width, add.Height))
+                {
+                    primary.MenuOpen = true;
+                    primary.DrawToBitmap(bitmap, primary.ClientRectangle);
+                    Check(bitmap.GetPixel(6, add.Height / 2).ToArgb() == Theme.AccentPressed.ToArgb(), "open add menu lost its anchor");
+                    primary.MenuOpen = false;
+                    primary.Dimmed = true;
+                    primary.DrawToBitmap(bitmap, primary.ClientRectangle);
+                    Check(bitmap.GetPixel(6, add.Height / 2).ToArgb() == Theme.SegmentBg.ToArgb(), "read-only add still looks active");
+                }
             }
 
             // 下拉菜单：同一个按钮已展开时再点一次是收起

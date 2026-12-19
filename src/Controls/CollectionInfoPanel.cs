@@ -515,6 +515,7 @@ namespace AppManager.Controls
                 Submit(e.Control);   // Enter 保存 / 创建；Ctrl+Enter 创建后接着建下一个
             };
             nameBox.GotFocus += delegate { nameBox.BackColor = Color.White; namePanel.Invalidate(); };
+            nameBox.Leave += delegate { RememberEditSelection(nameBox); };
             nameBox.LostFocus += delegate { nameBox.BackColor = Theme.SearchBg; namePanel.Invalidate(); };
             nameBox.TextChanged += delegate { if (editing) OnDraftChanged(); };   // 边输入边校验
             namePanel.Controls.Add(nameBox);
@@ -535,6 +536,7 @@ namespace AppManager.Controls
                 Submit(true);
             };
             descBox.GotFocus += delegate { descBox.BackColor = Color.White; descPanel.Invalidate(); };
+            descBox.Leave += delegate { RememberEditSelection(descBox); };
             descBox.LostFocus += delegate { descBox.BackColor = Theme.SearchBg; descPanel.Invalidate(); };
             descPanel.Controls.Add(descBox);
 
@@ -714,9 +716,9 @@ namespace AppManager.Controls
             }
 
             if (coverRect.Width > 0 && coverRect.Height > 0)
-            using (GraphicsPath cp = Draw.RoundedPath(coverRect, Dpi(16)))
+            using (GraphicsPath cp = Draw.RoundedPath(coverRect, Dpi(Theme.RadiusCard)))
             {
-                Draw.DrawShadow(g, coverRect, Dpi(16), 0.7f, layoutDpi);
+                Draw.DrawShadow(g, coverRect, Dpi(Theme.RadiusCard), 0.25f, layoutDpi);
                 using (SolidBrush bg = new SolidBrush(Theme.Card))
                     g.FillPath(bg, cp);
                 GraphicsState st = g.Save();
@@ -753,18 +755,19 @@ namespace AppManager.Controls
             int perPage = thumbPerPage;
             int pages = ThumbPageCount();
             bool pageLoading = ThumbsLoading && CurrentPageMissing();
-            string caption = creating ? "从要添加的图片里选" : "从集合里的图片选";
-            PaintCaption(g, pageLoading ? caption + " · 加载中…" : caption,
-                new Rectangle(thumbStartX, pickerCaptionY, Math.Max(0, thumbAreaWidth - Dpi(104)), Dpi(20)));
-
-            // 翻页控件：‹ 页码 ›
-            PaintPageArrow(g, btnPrevPageRect, false, thumbPage > 0);
-            PaintPageArrow(g, btnNextPageRect, true, thumbPage < pages - 1);
-            string pageText = (thumbPage + 1) + " / " + pages;
-            using (SolidBrush pb = new SolidBrush(pages > 1 ? Theme.TextSecondary : Theme.Separator))
-                Draw.DrawStringCenter(g, pageText, Theme.CaptionFont, pb,
-                    new Rectangle(btnPrevPageRect.Right, pickerCaptionY,
-                        btnNextPageRect.Left - btnPrevPageRect.Right, btnPrevPageRect.Height));
+            int captionWidth = pages > 1 ? btnPrevPageRect.Left - thumbStartX : thumbAreaWidth;
+            string caption = captionWidth < Dpi(68) ? "图片" : (creating ? "待添加图片" : "集合图片");
+            if (pageLoading && captionWidth >= Dpi(140)) caption += " · 加载中…";
+            PaintCaption(g, caption, new Rectangle(thumbStartX, pickerCaptionY, captionWidth, Dpi(20)));
+            if (pages > 1)
+            {
+                PaintPageArrow(g, btnPrevPageRect, false, thumbPage > 0);
+                PaintPageArrow(g, btnNextPageRect, true, thumbPage < pages - 1);
+                using (SolidBrush pb = new SolidBrush(Theme.TextSecondary))
+                    Draw.DrawStringCenter(g, (thumbPage + 1) + "/" + pages, Theme.CaptionFont, pb,
+                        new Rectangle(btnPrevPageRect.Right, pickerCaptionY,
+                            btnNextPageRect.Left - btnPrevPageRect.Right, btnPrevPageRect.Height));
+            }
 
             int start = thumbPage * perPage;
             for (int i = 0; i < perPage; i++)
@@ -773,7 +776,7 @@ namespace AppManager.Controls
                 if (idx >= memberPaths.Count) break;
                 Rectangle r = ThumbRectFor(idx);
                 if (r.Width <= 0 || r.Height <= 0) continue;
-                using (GraphicsPath cp = Draw.RoundedPath(r, Dpi(10)))
+                using (GraphicsPath cp = Draw.RoundedPath(r, Dpi(Theme.RadiusControl)))
                 {
                     using (SolidBrush bg = new SolidBrush(Theme.SearchBg))
                         g.FillPath(bg, cp);
@@ -855,13 +858,15 @@ namespace AppManager.Controls
 
         private static void PaintCaption(Graphics g, string text, Rectangle r)
         {
-            using (SolidBrush b = new SolidBrush(Theme.TextSecondary))
-                Draw.DrawStringLeft(g, text, Theme.CaptionFont, b, r);
+            if (r.Width <= 0 || r.Height <= 0) return;
+            using (SolidBrush b = new SolidBrush(Theme.TextPrimary))
+                Draw.DrawStringLeft(g, text, Theme.ButtonFont, b, r);
         }
 
         /// <summary>统一按钮绘制：主按钮强调色实底，次按钮白底细描边 + 正文文字；停用时主按钮变浅、次按钮变灰。</summary>
         private void DrawButton(Graphics g, Rectangle r, string text, bool primary, int id, bool enabled)
         {
+            if (r.Width <= 0 || r.Height <= 0) return;
             Color fill;
             if (!enabled) fill = Theme.SegmentBg;
             else if (primary)
@@ -1039,7 +1044,7 @@ namespace AppManager.Controls
             if (ov.Y > 0) fy = coverDragFocusY - (float)(p.Y - coverDragStart.Y) / ov.Y;
             editFocusX = ClampFocus(fx);
             editFocusY = ClampFocus(fy);
-            Invalidate();
+            Invalidate(coverRect);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -1060,7 +1065,7 @@ namespace AppManager.Controls
                 Invalidate();
             }
             if (CanPanCover && coverRect.Contains(e.Location)) Cursor = Cursors.SizeAll;
-            else Cursor = Cursors.Default;
+            else Cursor = id >= 0 || thumb >= 0 ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -1103,9 +1108,20 @@ namespace AppManager.Controls
             Invalidate();
         }
 
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (Capture || (!coverDragging && pressBtn < 0 && thumbPress < 0)) return;
+            coverDragging = false;
+            pressBtn = thumbPress = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
             EnsureLayout();
             if (coverDragging)
             {

@@ -6,36 +6,36 @@ using System.Drawing.Text;
 namespace AppManager
 {
     /// <summary>
-    /// 桌面效率工具主题：中性灰明暗分层（导航层暗 → 内容层 → 顶栏 → 卡片最亮）、蓝色强调、轻量圆角与语义化字体。
+    /// 桌面效率工具主题：蓝灰明暗分层（导航层暗 → 内容层 → 顶栏 → 卡片最亮）、蓝色强调、轻量圆角与语义化字体。
     /// </summary>
     internal static class Theme
     {
         // 背景与卡片
-        public static readonly Color Background = Color.FromArgb(247, 248, 250); // #F7F8FA 内容区底色
+        public static readonly Color Background = Color.FromArgb(247, 249, 252); // #F7F9FC 内容区底色
         public static readonly Color Card = Color.White;
-        public static readonly Color TopBarBg = Color.FromArgb(251, 252, 253); // 顶栏比内容区亮半档，避免上深下浅的压迫感
-        public static readonly Color CardHover = Color.FromArgb(245, 247, 250);
-        public static readonly Color SearchBg = Color.FromArgb(240, 242, 245); // 空闲输入框的浅灰控件层，位于导航层与内容区之间
-        public static readonly Color RowHover = Color.FromArgb(233, 237, 243);
-        public static readonly Color SelectionBg = Color.FromArgb(230, 240, 255);
-        public static readonly Color SelectedCard = Color.FromArgb(246, 250, 255); // 选中的卡片底色（配强调色描边），比 SelectionBg 更浅
+        public static readonly Color TopBarBg = Color.FromArgb(251, 253, 255); // 顶栏比内容区亮半档，避免上深下浅的压迫感
+        public static readonly Color CardHover = Color.FromArgb(242, 246, 252);
+        public static readonly Color SearchBg = Color.FromArgb(241, 245, 250); // 空闲输入框的浅蓝灰控件层，位于导航层与内容区之间
+        public static readonly Color RowHover = Color.FromArgb(229, 238, 249);
+        public static readonly Color SelectionBg = Color.FromArgb(229, 239, 255);
+        public static readonly Color SelectedCard = Color.FromArgb(243, 248, 255); // 选中的卡片底色（配强调色描边），比 SelectionBg 更浅
 
         // 强调色
-        public static readonly Color Accent = Color.FromArgb(13, 100, 224); // #0D64E0，图标/描边/实底按钮
-        public static readonly Color AccentText = Color.FromArgb(9, 88, 217); // #0958D9，浅底小字号文字专用高对比蓝
+        public static readonly Color Accent = Color.FromArgb(37, 99, 235); // #2563EB，图标/描边/实底按钮
+        public static readonly Color AccentText = Color.FromArgb(29, 78, 216); // #1D4ED8，浅底小字号文字专用高对比蓝
         public static readonly Color AccentRipple = Color.FromArgb(32, Accent);
-        public static readonly Color AccentDisabled = Color.FromArgb(150, 194, 255);
+        public static readonly Color AccentDisabled = Color.FromArgb(169, 195, 245);
         // 实底主按钮的悬停 / 按下色：所有自绘主按钮共用，悬停略亮、按下略暗
-        public static readonly Color AccentHover = Color.FromArgb(19, 109, 239);
-        public static readonly Color AccentPressed = Color.FromArgb(9, 88, 217);
+        public static readonly Color AccentHover = Color.FromArgb(29, 95, 229);
+        public static readonly Color AccentPressed = Color.FromArgb(29, 78, 216);
 
-        // 文字：主文字近黑；次文字保证小字号可读；第三级仅用于占位与禁用
-        public static readonly Color TextPrimary = Color.FromArgb(32, 33, 36);
-        public static readonly Color TextSecondary = Color.FromArgb(95, 99, 104);
-        public static readonly Color TextTertiary = Color.FromArgb(143, 149, 158);
-        public static readonly Color IconColor = Color.FromArgb(70, 74, 80);
-        public static readonly Color ControlBorder = Color.FromArgb(216, 221, 229);
-        public static readonly Color Separator = Color.FromArgb(229, 232, 238);
+        // 文字：主文字深蓝灰；次文字保证小字号可读；第三级仅用于占位与禁用
+        public static readonly Color TextPrimary = Color.FromArgb(23, 32, 51);
+        public static readonly Color TextSecondary = Color.FromArgb(75, 85, 99);
+        public static readonly Color TextTertiary = Color.FromArgb(138, 150, 168);
+        public static readonly Color IconColor = Color.FromArgb(71, 85, 105);
+        public static readonly Color ControlBorder = Color.FromArgb(211, 221, 234);
+        public static readonly Color Separator = Color.FromArgb(227, 234, 242);
 
         // 语义色：危险/成功/状态等，集中管理避免魔法值散落
         public static readonly Color DeleteRed = Color.FromArgb(193, 37, 33);
@@ -56,7 +56,7 @@ namespace AppManager
         public static readonly Color ToggleOn = Accent;
         public static readonly Color SegmentBg = Color.FromArgb(233, 236, 241);
         public static readonly Color ChipBg = Color.FromArgb(239, 241, 245);
-        public static readonly Color StatusBarBg = Color.FromArgb(250, 251, 252);
+        public static readonly Color StatusBarBg = Color.FromArgb(250, 252, 255);
         public static readonly Color TooltipBg = Color.FromArgb(235, 30, 30, 32); // 悬浮信息卡深底
         // 自绘细滚动条的滑块：平时浅，指针移上去或拖动时加深
         public static readonly Color ScrollThumb = Color.FromArgb(115, 60, 60, 67);
@@ -70,18 +70,18 @@ namespace AppManager
         // ===== 导航层（分类栏 / 集合栏 / 设置页目录）=====
         // 明暗阶梯固定为：导航层（暗）→ 内容层 → 顶栏 → 卡片（最亮）。
         // 导航面比内容区明显暗一档，两栏之间再差一档，边界靠「更暗的结构线 + 内侧短投影」表达内容面更高。
-        public static readonly Color SidebarBg = Color.FromArgb(226, 231, 237);      // #E2E7ED 一级导航（分类栏、设置页目录）
-        public static readonly Color SidebarSubBg = Color.FromArgb(235, 238, 243);   // #EBEEF3 二级导航（集合栏）：比一级亮一档、比内容暗一档
+        public static readonly Color SidebarBg = Color.FromArgb(231, 238, 249);      // #E7EEF9 一级导航（分类栏、设置页目录）
+        public static readonly Color SidebarSubBg = Color.FromArgb(239, 244, 250);   // #EFF4FA 二级导航（集合栏）：比一级亮一档、比内容暗一档
         // 导航面内的分隔线必须比导航底色「暗」才看得见（内容面的 Separator 比底色亮，不能用在导航面上）
-        public static readonly Color NavDivider = Color.FromArgb(207, 213, 221);      // #CFD5DD 导航面内的分隔线
-        public static readonly Color NavEdge = Color.FromArgb(195, 202, 212);         // #C3CAD4 导航↔内容边界线：全局最强结构线
-        public static readonly Color NavHover = Color.FromArgb(217, 222, 230);        // #D9DEE6 导航面悬停：比底色暗一档，两栏都可见
-        public static readonly Color NavSelected = Color.FromArgb(211, 227, 255);     // #D3E3FF 导航面选中：蓝调更浓，配 AccentText 文字/图标
-        public static readonly Color SidebarSelected = Color.FromArgb(194, 215, 248); // #C2D7F8 分类栏选中：同色系加深，与普通/悬停态拉开层级
-        public static readonly Color SidebarSelectedText = Color.FromArgb(8, 74, 173); // #084AAD 分类栏选中文字/图标：加深后仍保持高对比
-        public static readonly Color NavSegmentBg = Color.FromArgb(213, 218, 226);    // #D5DAE2 导航面分段控件底（激活段仍为白底）
+        public static readonly Color NavDivider = Color.FromArgb(211, 222, 236);      // #D3DEEC 导航面内的分隔线
+        public static readonly Color NavEdge = Color.FromArgb(193, 206, 224);         // #C1CEE0 导航↔内容边界线：全局最强结构线
+        public static readonly Color NavHover = Color.FromArgb(220, 231, 245);        // #DCE7F5 导航面悬停：比底色暗一档，两栏都可见
+        public static readonly Color NavSelected = Color.FromArgb(221, 234, 252);     // #DDEAFC 导航面选中：蓝调更浓，配 AccentText 文字/图标
+        public static readonly Color SidebarSelected = Color.FromArgb(201, 220, 247); // #C9DCF7 分类栏选中：同色系加深，与普通/悬停态拉开层级
+        public static readonly Color SidebarSelectedText = Color.FromArgb(29, 78, 216); // #1D4ED8 分类栏选中文字/图标：深蓝且保持高对比
+        public static readonly Color NavSegmentBg = Color.FromArgb(216, 227, 242);    // #D8E3F2 导航面分段控件底（激活段仍为白底）
         // 导航↔内容边界内侧的短投影：右侧最暗、向内渐隐到全透明，表达内容面高于导航面
-        public static readonly Color NavShadow = Color.FromArgb(26, 15, 23, 42);
+        public static readonly Color NavShadow = Color.FromArgb(18, 29, 55, 92);
         // 投影条宽度（96 DPI 设计值，使用处按当前 DPI 换算）
         public const int NavShadowWidth = 10;
 

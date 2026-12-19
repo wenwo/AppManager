@@ -70,7 +70,6 @@ namespace AppManager
         private string folderSummary = string.Empty;
         private int loadGen;
         private string pendingSelect;       // 文件夹读完后要选中的图片
-        private string pendingNotice;       // 文件夹读完、选中图片后再显示的提示（选中会清掉之前的提示）
 
         // 底部预览
         private Bitmap previewSource;
@@ -87,6 +86,7 @@ namespace AppManager
         private bool checking;
         private int checkVersion;
         private bool settingText;
+        private volatile bool closed;
 
         /// <summary>确定后的图片完整路径。</summary>
         internal string ResultPath;
@@ -168,6 +168,7 @@ namespace AppManager
             pathBox.TextChanged += delegate
             {
                 if (settingText) return;
+                CancelPendingSelection();
                 notice = null;
                 grid.SelectPath(pathBox.Text.Trim().Trim('"'));
                 SyncPreviewWithText();
@@ -399,7 +400,7 @@ namespace AppManager
         {
             string full = LocalScanScope.NormalizePath(folder);
             if (full == null) return;
-            if (!string.Equals(full, currentFolder, StringComparison.OrdinalIgnoreCase)) { pendingSelect = null; pendingNotice = null; }
+            CancelPendingSelection();
             currentFolder = full;
             LoadFolder();
         }
@@ -465,19 +466,17 @@ namespace AppManager
             folderSummary = string.Join(" · ", parts.ToArray());
             if (omittedMore) folderSummary += "（还有更多未列出）";
             else if (omitted > 0) folderSummary += "（还有 " + omitted + " 项未列出）";
-            string select = pendingSelect, later = pendingNotice;
+            string select = pendingSelect;
             pendingSelect = null;
-            pendingNotice = null;
             if (select != null)
             {
-                // 上次用的或刚拖进来的图片：选中并填好路径、显示预览
+                // 上次用的图片：选中并填好路径、显示预览
                 grid.SelectPath(select);
                 if (grid.SelectedImage != null) ChooseImage(grid.SelectedImage);
             }
             else grid.SelectPath(pathBox.Text.Trim().Trim('"'));
             // 子文件夹列出来了、图片却读取失败：网格不是空的，空白提示显示不出来，改在预览区说明
             if (error != null && items.Count > 0) SetNotice("无法读取这个文件夹里的图片：" + error, true);
-            else if (later != null) SetNotice(later, false);
             Invalidate(BrowseHeaderRect());
             RefreshState();
         }
@@ -506,10 +505,22 @@ namespace AppManager
             catch (PathTooLongException) { return null; }
         }
 
+        // 用户已有新操作，目录加载、预览和路径检查都不能再替旧选择做决定。
+        private void CancelPendingSelection()
+        {
+            pendingSelect = null;
+            confirmAfterPreview = false;
+            if (!checking) return;
+            checkVersion++;
+            checking = false;
+            confirmButton.Text = "使用此封面";
+        }
+
         /// <summary>网格里点了一张图片：写进输入框并开始预览。</summary>
         private void ChooseImage(string path)
         {
-            if (checking || string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path)) return;
+            CancelPendingSelection();
             notice = null;
             SetPathText(path);
             StartPreview(path);
@@ -631,7 +642,7 @@ namespace AppManager
             bool ready = !checking && !confirmAfterPreview && pathBox.Text.Trim().Length > 0 && !PreviewBlocksConfirm();
             confirmButton.Enabled = ready;
             confirmButton.Accent = ready;
-            upButton.Enabled = !checking && ParentFolder(currentFolder) != null;
+            upButton.Enabled = ParentFolder(currentFolder) != null;
             Invalidate(PreviewRect());
         }
 
@@ -921,6 +932,7 @@ namespace AppManager
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            closed = true;
             checkVersion++;   // 还在后台检查的结果作废
             loadGen++;
             previewGen++;
@@ -931,6 +943,7 @@ namespace AppManager
         {
             if (disposing)
             {
+                closed = true;
                 checkVersion++;
                 loadGen++;
                 previewGen++;
@@ -962,23 +975,20 @@ namespace AppManager
 
         internal void DropPath(string path, bool more)
         {
-            if (checking || string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path)) return;
             if (PathPickerDialog.HasExtension(path, MediaRules.ImageExt))
             {
                 string folder = SafeDirectory(path);
                 ChooseImage(path);
                 string tooMany = more ? "一次只能选一张，已使用第一张。" : null;
-                if (folder != null && !string.Equals(folder, currentFolder, StringComparison.OrdinalIgnoreCase))
-                {
-                    Navigate(folder);
-                    pendingSelect = path;
-                    pendingNotice = tooMany;   // 读完文件夹选中图片时会清掉提示，届时再显示
-                }
+                // 路径已经填好，目录读完后按输入框的最新内容定位。
+                if (folder != null && !string.Equals(folder, currentFolder, StringComparison.OrdinalIgnoreCase)) Navigate(folder);
                 else grid.SelectPath(path);
                 if (tooMany != null) SetNotice(tooMany, false);
                 return;
             }
             // 不是图片：当作文件夹路径交给确定流程在后台检查，是文件夹就进入
+            CancelPendingSelection();
             ClearPreview();
             SetPathText(path);
             Confirm();
@@ -993,12 +1003,12 @@ namespace AppManager
         /// <summary>同上；结果被丢弃时调用 dropped 释放随结果带回的资源（如位图）。</summary>
         private void Post(Action action, Action dropped)
         {
-            if (IsDisposed || !IsHandleCreated) { if (dropped != null) dropped(); return; }
+            if (closed || IsDisposed || !IsHandleCreated) { if (dropped != null) dropped(); return; }
             try
             {
                 BeginInvoke((Action)delegate
                 {
-                    if (!IsDisposed && !Disposing) action();
+                    if (!closed && !IsDisposed && !Disposing) action();
                     else if (dropped != null) dropped();
                 });
             }

@@ -133,6 +133,7 @@ namespace AppManager.Controls
 
         // 布局（像素，RefreshLayout 按当前 DPI 计算）
         private Rectangle titleRect, hintRect, placeFrame, browseFrame, previewFrame, statusRect, pathFrame;
+        private bool browseHeaderStacked;
 
         /// <summary>点了「添加」并且检查通过：参数是勾选的文件（按勾选先后）。</summary>
         internal event Action<List<string>> Confirmed;
@@ -521,7 +522,7 @@ namespace AppManager.Controls
                 if (item.Kind == PlaceKind.Header || item.Kind == PlaceKind.Note)
                 {
                     Font font = item.Kind == PlaceKind.Header ? Theme.FontOf(9F, FontStyle.Bold) : Theme.CaptionFont;
-                    Color color = item.Kind == PlaceKind.Header ? Theme.TextSecondary : Theme.TextTertiary;
+                    Color color = Theme.TextSecondary;
                     using (SolidBrush brush = new SolidBrush(color))
                         Draw.DrawStringLeft(g, item.Title, font, brush,
                             new Rectangle(row.X + Dpi(12), row.Y + Dpi(4), row.Width - Dpi(24), row.Height - Dpi(4)));
@@ -1680,25 +1681,37 @@ namespace AppManager.Controls
         internal void RefreshLayout()
         {
             if (Width <= 0 || Height <= 0) return;
-            int pad = Dpi(20), gap = Dpi(12);
-            backButton.Bounds = new Rectangle(pad, Dpi(16), Dpi(74), Dpi(30));
+            bool compact = Width < Dpi(960);
+            bool narrow = Width < Dpi(560);
+            int pad = Dpi(narrow ? 12 : compact ? 16 : 20);
+            int gap = Dpi(narrow ? 8 : compact ? 10 : 12);
+            int rowH = Dpi(narrow ? 32 : compact ? 34 : 36);
+            int backW = Dpi(narrow ? 64 : compact ? 70 : 74);
+            backButton.Bounds = new Rectangle(pad, Dpi(narrow ? 12 : 16), backW, Dpi(narrow ? 28 : 30));
             titleRect = new Rectangle(backButton.Right + Dpi(14), Dpi(14), Math.Max(0, Width - backButton.Right - Dpi(14) - pad), Dpi(34));
-            hintRect = new Rectangle(pad, Dpi(54), Math.Max(0, Width - pad * 2), Dpi(22));
+            hintRect = new Rectangle(pad, Dpi(narrow ? 50 : 54), Math.Max(0, Width - pad * 2), Dpi(22));
 
-            int rowH = Dpi(36);
-            int buttonsY = Height - Dpi(18) - rowH;
+            int buttonsY = Height - Dpi(narrow ? 12 : 18) - rowH;
             statusRect = new Rectangle(pad, buttonsY - Dpi(32), Math.Max(0, Width - pad * 2), Dpi(26));
-            int bodyTop = Dpi(84);
+            int bodyTop = Dpi(narrow ? 76 : 84);
             int bodyH = Math.Max(0, statusRect.Y - Dpi(6) - bodyTop);
-            int placeW = Dpi(210);
-            int previewW = Math.Max(Dpi(250), Math.Min(Dpi(340), Width / 4));
+            // 工作区小于窗口最小宽度时，给中栏保留至少 46%，400 逻辑像素下仍能放下两个按钮。
+            int available = Math.Max(0, Width - pad * 2 - gap * 2);
+            int placeW = compact ? Math.Min(Dpi(210), available * 23 / 100) : Dpi(210);
+            int previewW = compact ? Math.Min(Dpi(250), available * 31 / 100)
+                : Math.Max(Dpi(250), Math.Min(Dpi(340), Width / 4));
+            int browseW = available - placeW - previewW;
             placeFrame = new Rectangle(pad, bodyTop, placeW, bodyH);
-            previewFrame = new Rectangle(Math.Max(placeFrame.Right + gap, Width - pad - previewW), bodyTop, previewW, bodyH);
-            browseFrame = new Rectangle(placeFrame.Right + gap, bodyTop, Math.Max(0, previewFrame.X - gap - placeFrame.Right - gap), bodyH);
+            browseFrame = new Rectangle(placeFrame.Right + gap, bodyTop, browseW, bodyH);
+            previewFrame = new Rectangle(browseFrame.Right + gap, bodyTop, previewW, bodyH);
 
             placeList.Bounds = new Rectangle(placeFrame.X + Dpi(4), placeFrame.Y + Dpi(4), Math.Max(0, placeFrame.Width - Dpi(8)), Math.Max(0, placeFrame.Height - Dpi(8)));
-            upButton.Bounds = new Rectangle(browseFrame.X + Dpi(8), browseFrame.Y + Dpi(8), Dpi(92), Dpi(28));
-            allButton.Bounds = new Rectangle(Math.Max(upButton.Right, browseFrame.Right - Dpi(8) - Dpi(96)), browseFrame.Y + Dpi(8), Dpi(96), Dpi(28));
+            int headerButtonW = Dpi(narrow ? 68 : compact ? 80 : 96);
+            int upButtonW = Dpi(narrow ? 68 : compact ? 80 : 92);
+            int headerButtonH = Dpi(narrow ? 26 : 28);
+            upButton.Bounds = new Rectangle(browseFrame.X + Dpi(8), browseFrame.Y + Dpi(8), upButtonW, headerButtonH);
+            allButton.Bounds = new Rectangle(browseFrame.Right - Dpi(8) - headerButtonW, browseFrame.Y + Dpi(8), headerButtonW, headerButtonH);
+            browseHeaderStacked = !showingApps && browseFrame.Width < Dpi(300);
             LayoutSoftwareHeader();
             int contentTop = BrowseHeaderRect().Bottom + Dpi(2);
             Rectangle content = new Rectangle(browseFrame.X + Dpi(4), contentTop, Math.Max(0, browseFrame.Width - Dpi(8)), Math.Max(0, browseFrame.Bottom - contentTop - Dpi(4)));
@@ -1710,8 +1723,10 @@ namespace AppManager.Controls
             }
             checkButton.Bounds = new Rectangle(previewFrame.X + Dpi(14), Math.Max(previewFrame.Y, previewFrame.Bottom - Dpi(14) - Dpi(34)), Math.Max(0, previewFrame.Width - Dpi(28)), Dpi(34));
 
-            cancelButton.Bounds = new Rectangle(Width - pad - Dpi(90), buttonsY, Dpi(90), rowH);
-            confirmButton.Bounds = new Rectangle(cancelButton.Left - Dpi(10) - Dpi(130), buttonsY, Dpi(130), rowH);
+            int cancelW = Dpi(narrow ? 76 : compact ? 82 : 90);
+            int confirmW = Dpi(narrow ? 112 : compact ? 120 : 130);
+            cancelButton.Bounds = new Rectangle(Width - pad - cancelW, buttonsY, cancelW, rowH);
+            confirmButton.Bounds = new Rectangle(cancelButton.Left - Dpi(10) - confirmW, buttonsY, confirmW, rowH);
             pathFrame = new Rectangle(pad, buttonsY, Math.Max(0, confirmButton.Left - Dpi(16) - pad), rowH);
             pathBox.SetBounds(pathFrame.X + Dpi(12), pathFrame.Y + (pathFrame.Height - pathBox.Height) / 2, Math.Max(0, pathFrame.Width - Dpi(24)), pathBox.Height);
 
@@ -1723,7 +1738,8 @@ namespace AppManager.Controls
 
         private Rectangle BrowseHeaderRect()
         {
-            return new Rectangle(browseFrame.X, browseFrame.Y, browseFrame.Width, Dpi(showingApps ? 66 : 44));
+            int height = showingApps ? (softwareHeaderStacked ? 110 : 66) : (browseHeaderStacked ? 88 : 44);
+            return new Rectangle(browseFrame.X, browseFrame.Y, browseFrame.Width, Dpi(height));
         }
 
         // ===== 绘制 =====
@@ -1767,10 +1783,30 @@ namespace AppManager.Controls
             Rectangle browse = browseFrame;
             if (browse.Width <= 0 || browse.Height <= 0) return;
             if (showingApps) { PaintInstalledHeader(g); return; }
+            if (browseHeaderStacked)
+            {
+                string stackedHeading = showingChecked ? "已选的" + ItemNoun : currentFolder ?? "未选择位置";
+                Rectangle stackedPath = new Rectangle(browse.X + Dpi(8), browse.Y + Dpi(40),
+                    Math.Max(0, browse.Width - Dpi(16)), Dpi(22));
+                TextRenderer.DrawText(g, stackedHeading, Theme.FontOf(9.5F, FontStyle.Bold), stackedPath, Theme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis | TextFormatFlags.SingleLine
+                    | TextFormatFlags.NoPrefix);
+                if (!string.IsNullOrEmpty(folderSummary))
+                {
+                    Rectangle stackedSummary = new Rectangle(browse.X + Dpi(8), browse.Y + Dpi(62),
+                        Math.Max(0, browse.Width - Dpi(16)), Dpi(20));
+                    TextRenderer.DrawText(g, folderSummary, Theme.CaptionFont, stackedSummary, Theme.TextSecondary,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine
+                        | TextFormatFlags.NoPrefix);
+                }
+                using (Pen line = new Pen(Theme.Separator, 1))
+                    g.DrawLine(line, browse.X + 1, BrowseHeaderRect().Bottom - 1, browse.Right - 2, BrowseHeaderRect().Bottom - 1);
+                return;
+            }
             int left = upButton.Right + Dpi(10);
             int right = allButton.Left - Dpi(10);
             int summaryWidth = string.IsNullOrEmpty(folderSummary) ? 0
-                : Math.Min(Dpi(220), TextRenderer.MeasureText(folderSummary, Theme.CaptionFont).Width + Dpi(4));
+                : Math.Min(Math.Max(0, right - left - Dpi(64)), TextRenderer.MeasureText(folderSummary, Theme.CaptionFont).Width + Dpi(4));
             Rectangle summary = new Rectangle(right - summaryWidth, browse.Y + Dpi(8), summaryWidth, Dpi(28));
             Rectangle path = new Rectangle(left, browse.Y + Dpi(8), Math.Max(0, summary.X - left - Dpi(10)), Dpi(28));
             string heading = showingChecked ? "已选的" + ItemNoun : currentFolder ?? "未选择位置";
@@ -1840,7 +1876,7 @@ namespace AppManager.Controls
                     : typeName == "证件" ? "单击文件查看证件照或文件信息。\n文档可在添加后打开。"
                     : "单击中间的文件，这里会显示预览和文件信息。";
                 TextRenderer.DrawText(g, placeholder, Theme.CaptionFont,
-                    new Rectangle(textX, y, textW, Math.Max(0, bottom - y)), Theme.TextTertiary,
+                    new Rectangle(textX, y, textW, Math.Max(0, bottom - y)), Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                 return;
             }
@@ -1866,7 +1902,7 @@ namespace AppManager.Controls
             foreach (KeyValuePair<string, string> pair in previewInfo)
             {
                 if (y + Dpi(20) > bottom) break;
-                TextRenderer.DrawText(g, pair.Key, Theme.CaptionFont, new Rectangle(textX, y, labelW, Dpi(20)), Theme.TextTertiary,
+                TextRenderer.DrawText(g, pair.Key, Theme.CaptionFont, new Rectangle(textX, y, labelW, Dpi(20)), Theme.TextSecondary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                 TextFormatFlags valueFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix
                     | (pair.Key == "位置" ? TextFormatFlags.PathEllipsis : TextFormatFlags.EndEllipsis);
@@ -1923,8 +1959,10 @@ namespace AppManager.Controls
                 // 缓冲区带有平移变换，TextRenderer 不认它（文字会画到第一行的位置），行内文字一律用 GDI+ 绘制
                 if (item.Kind == FileKind.Note)
                 {
-                    using (SolidBrush brush = new SolidBrush(Theme.TextTertiary))
-                        Draw.DrawStringLeft(g, item.Name, Theme.CaptionFont, brush, new Rectangle(row.X + Dpi(12), row.Y, Math.Max(0, row.Width - Dpi(24)), row.Height));
+                    using (SolidBrush brush = new SolidBrush(Theme.TextSecondary))
+                    using (StringFormat format = new StringFormat { LineAlignment = StringAlignment.Center,
+                        FormatFlags = StringFormatFlags.LineLimit, Trimming = StringTrimming.EllipsisCharacter })
+                        g.DrawString(item.Name, Theme.CaptionFont, brush, new Rectangle(row.X + Dpi(12), row.Y, Math.Max(0, row.Width - Dpi(24)), row.Height), format);
                     buffer.Render(e.Graphics);
                     return;
                 }
@@ -1974,7 +2012,7 @@ namespace AppManager.Controls
                 if (item.Detail != null)
                 {
                     nameRect = new Rectangle(textX, row.Y + Dpi(2), Math.Max(0, right - textX), row.Height / 2);
-                    using (SolidBrush brush = new SolidBrush(Theme.TextTertiary))
+                    using (SolidBrush brush = new SolidBrush(Theme.TextSecondary))
                         Draw.DrawStringLeft(g, item.Detail, Theme.CaptionFont, brush, new Rectangle(textX, row.Y + row.Height / 2 - Dpi(1), nameRect.Width, row.Height / 2));
                 }
                 using (SolidBrush brush = new SolidBrush(isChecked ? Theme.AccentText : Theme.TextPrimary))

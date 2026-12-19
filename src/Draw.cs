@@ -232,6 +232,15 @@ namespace AppManager
             using (SolidBrush fill = new SolidBrush(Theme.Card)) FillRoundedRect(g, fill, part, radius);
         }
 
+        /// <summary>分类、集合及设置目录共用的当前项标记。</summary>
+        public static void DrawRailMarker(Graphics g, Rectangle row, int dpi)
+        {
+            int height = DpiHelper.Scale(18, dpi), width = DpiHelper.Scale(3, dpi);
+            Rectangle bar = new Rectangle(row.X + DpiHelper.Scale(2, dpi), row.Y + (row.Height - height) / 2, width, height);
+            using (SolidBrush accent = new SolidBrush(Theme.Accent))
+                FillRoundedRect(g, accent, bar, width / 2);
+        }
+
         /// <summary>
         /// 导航栏（分类栏 / 集合栏 / 设置页目录）右缘的边界处理：在 rail 右缘内侧画 1px 结构线。
         /// elevated 为 true（这一侧直接邻接内容区）时用最强的边界线，并再画一条由边界向内渐隐的短投影，

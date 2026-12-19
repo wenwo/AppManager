@@ -354,6 +354,7 @@ namespace AppManager.Controls
             {
                 using (SolidBrush b = new SolidBrush(Theme.SidebarSelected))
                     Draw.FillRoundedRect(g, b, r, Dpi(Theme.RadiusControl));
+                Draw.DrawRailMarker(g, r, DpiHelper.ForControl(this));
             }
             else if (index == hoverIndex)
             {
